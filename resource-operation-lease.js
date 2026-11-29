@@ -89,10 +89,50 @@ function normalizeResourceTarget(value) {
     const project = normalizedPath(value.project), target = normalizedPath(value.target || value.project);
     if (!within(project, target))
         throw new Error("资源锁目标不在对应项目内。");
-    return { server, project, target, ...(value.access === "read" ? { access: "read" } : {}) };
+    return { server, project, target, ...(value.access === "read" ? { access: "read" } : {}),
+        ...(value.endpointResolved === true ? { endpointResolved: true } : {}),
+        ...(value.targetType === "file" ? { targetType: "file" } : {}),
+        ...(value.access === "read" && value.codeScope ? { codeScope: value.codeScope } : {}) };
 }
-function resourceTargetsConflict(a, b) {
-    return a.some(x => b.some(y => !(x.access === "read" && y.access === "read") && x.server === y.server && (within(x.target, y.target) || within(y.target, x.target))));
+function codeScopeIntersects(reader, other) {
+    const filter = reader.codeScope;
+    if (!filter || reader.access !== "read" || !within(reader.target, other.target) || reader.target === other.target) return true;
+    if (!Array.isArray(filter.scopes) || !Array.isArray(filter.includes) || !Array.isArray(filter.held)
+        || !Array.isArray(filter.topExcluded) || !Array.isArray(filter.nestedExcluded) || !Array.isArray(filter.generated)
+        || typeof filter.explicitOnly !== "boolean") return true;
+    const safePath = value => typeof value === "string" && value !== "" && !value.startsWith("/")
+        && !value.includes("\\") && !value.split("/").some(part => !part || part === ".." || part === ".");
+    if (!filter.scopes.every(value => value === "." || safePath(value)) || !filter.includes.every(safePath)
+        || !filter.held.every(value => value && safePath(value.path) && typeof value.directory === "boolean")
+        || ![filter.topExcluded, filter.nestedExcluded, filter.generated].every(values => values.every(value => safePath(value) && !value.includes("/")))) return true;
+    const relative = other.target.slice(reader.target.length).replace(/^\/+/, "");
+    const overlap = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+    if (filter.held.some(item => item.directory === true && (relative === item.path || relative.startsWith(item.path + "/")))) return false;
+    if (other.targetType === "file" && filter.held.some(item => item.directory === false && item.path === relative)) return false;
+    const parts = relative.toLowerCase().split("/");
+    if (parts.slice(0, -1).some(part => filter.generated.includes(part))) return false;
+    const explicit = filter.includes.some(value => overlap(relative, value));
+    if (!filter.explicitOnly && !explicit && (filter.topExcluded.includes(parts[0]) || parts.slice(1, -1).some(part => filter.nestedExcluded.includes(part)))) return false;
+    return filter.scopes.includes(".") || filter.scopes.some(value => overlap(relative, value));
+}
+// The optional comparison is directional: a is the new resolved target and b
+// is an older, unresolved pending transfer from the same evidenced project.
+function resourceTargetsConflict(a, b, unresolvedEndpoint = false) {
+    return a.some(x => b.some(y => !(x.access === "read" && y.access === "read") && (x.server === y.server ||
+        unresolvedEndpoint && x.server !== "local" && y.server !== "local" && !x.server.startsWith("artifact-admission:") && !y.server.startsWith("artifact-admission:")
+          && x.endpointResolved === true && y.endpointResolved !== true)
+        && (within(x.target, y.target) || within(y.target, x.target)) && codeScopeIntersects(x, y) && codeScopeIntersects(y, x)));
+}
+function sameLeaseProject(a, b) {
+    const key = value => {
+        const raw = String(value || "").replace(/\\/g, "/");
+        const text = raw.replace(/\/+$/, "") || (raw.startsWith("/") ? "/" : "");
+        return /^[a-z]:\//i.test(text) ? text.toLowerCase() : text;
+    };
+    const project = value => value.consumerRoot || (value.pluginId === "simple-local.simple-experiment"
+        || /^(?:[a-z]:[\\/]|\\\\)/i.test(String(value.hostProjectPath || "")) ? value.hostProjectPath : "");
+    const first = key(project(a)), second = key(project(b));
+    return Boolean(first && second && first === second);
 }
 async function canonicalResourceTarget(value) {
     const normalized = normalizeResourceTarget(value);
@@ -118,11 +158,21 @@ async function canonicalResourceTarget(value) {
             }
         }
     }
-    return normalizeResourceTarget({ server: "local", project: await physical(normalized.project), target: await physical(normalized.target), access: normalized.access });
+    return normalizeResourceTarget({ server: "local", project: await physical(normalized.project), target: await physical(normalized.target), access: normalized.access, targetType: normalized.targetType });
 }
 /** Per-window bakery admission protects only registry writes, never business operations.
  * Registry release and crash recovery are logical: no filesystem cleanup is required.
  */
+function allowsTransferConflict(input, lease) {
+    if (input.actionType === "transfer-reconcile" && lease.pendingTransfer === true && lease.pendingCleanup !== true)
+        return input.settlementKeys?.includes(lease.leaseId) === true;
+    if (input.actionType !== "上传受管理代码文件" || lease.actionType !== "上传受管理代码文件" || lease.pendingCleanup === true) return false;
+    if (lease.pendingTransfer === true) return input.settlementKeys?.includes(lease.leaseId) === true;
+    const owner = lease.codeUploadOwner;
+    return Boolean(owner?.operationId && owner?.instanceId && input.codeTakeoverOwners?.some(item =>
+        item.operationId === owner.operationId && item.instanceId === owner.instanceId));
+}
+
 class ResourceOperationLeaseManager {
     options;
     leasePath;
@@ -354,9 +404,10 @@ class ResourceOperationLeaseManager {
             const parents = contexts.getStore() || [];
             for (const row of rows) for (const lease of row.leases) {
                 if (kind === "transfer" && parents.some(parent => parent.leaseId === lease.leaseId && parent.resourceFile === lease.resourceFile)) continue;
-                if ((lease.pendingCleanup === true || lease.pendingTransfer === true || Date.parse(lease.expiresAt) > this.now() && this.ownerAlive(lease)) && resourceTargetsConflict(targets, lease.resources)) {
+                if (kind === "transfer" && allowsTransferConflict(input, lease)) continue;
+                if ((lease.pendingCleanup === true || lease.pendingTransfer === true || Date.parse(lease.expiresAt) > this.now() && this.ownerAlive(lease)) && resourceTargetsConflict(targets, lease.resources, lease.pendingTransfer === true && sameLeaseProject(input, lease))) {
                     const error = this.options.conflictError?.(lease) || new Error("清理目标与正在执行的文件操作冲突。");
-                    error.message = `目标与在途操作冲突：${lease.resources.map(resource => resource.target).join("、")}；操作 ${lease.actionLabel || lease.actionType}。`;
+                    error.message = `目标与在途操作冲突：${lease.resources.map(resource => `${resource.server} ${resource.target}`).join("、")}；操作 ${lease.actionLabel || lease.actionType}。旧端点未解析时无法证明独立，请核实原操作。`;
                     error.code = "RESOURCE_CONFLICT"; throw error;
                 }
             }
@@ -376,7 +427,7 @@ class ResourceOperationLeaseManager {
         const targets = await Promise.all(input.resources.map(canonicalResourceTarget));
         const parents = contexts.getStore() || [];
         const parent = parents.find(row => row.pendingTransfer === true && targets.every(target => row.resources.some(held =>
-            held.server === target.server && (held.access !== "read" || target.access === "read") && within(held.target, target.target))));
+            !held.codeScope && held.server === target.server && (held.access !== "read" || target.access === "read") && within(held.target, target.target))));
         if (parent) return { borrowed: true, value: await work() };
         const record = await this.reservePendingTransfer(key, input);
         onAdmitted();
@@ -423,7 +474,7 @@ class ResourceOperationLeaseManager {
             if (!String(input[field] || "").trim())
                 throw new Error(`资源锁缺少 ${field}。`);
         const parents = contexts.getStore() || [];
-        const parent = parents.find(row => row.windowId === this.windowId && row.resourceFile === this.file && targets.every((target) => row.resources.some((held) => held.server === target.server && (held.access !== "read" || target.access === "read") && within(held.target, target.target))));
+        const parent = parents.find(row => row.windowId === this.windowId && row.resourceFile === this.file && targets.every((target) => row.resources.some((held) => !held.codeScope && held.server === target.server && (held.access !== "read" || target.access === "read") && within(held.target, target.target))));
         if (parent)
             return { record: parent, assertHeld: () => this.assertOwned(parent), release: async () => undefined };
         const time = this.now();
@@ -437,8 +488,8 @@ class ResourceOperationLeaseManager {
                     input.signal?.throwIfAborted();
                     for (const row of rows)
                         for (const lease of row.leases) {
-                            if (lease.pendingTransfer === true && input.settlementKeys?.includes(lease.leaseId)) continue;
-                            if ((lease.pendingCleanup === true || lease.pendingTransfer === true || Date.parse(lease.expiresAt) > this.now() && this.ownerAlive(lease)) && resourceTargetsConflict(targets, lease.resources)) {
+                            if (allowsTransferConflict(input, lease)) continue;
+                            if ((lease.pendingCleanup === true || lease.pendingTransfer === true || Date.parse(lease.expiresAt) > this.now() && this.ownerAlive(lease)) && resourceTargetsConflict(targets, lease.resources, lease.pendingTransfer === true && sameLeaseProject(input, lease))) {
                                 const conflict = this.options.conflictError?.(lease) || new Error(`目标正在由 ${lease.windowId} 的“${lease.actionLabel}”修改，请等待该操作完成后重试。`);
                                 if (lease.pendingCleanup === true || lease.pendingTransfer === true) conflict.message = `目标与未结算操作冲突：${lease.resources.map(resource => resource.target).join("、")}；请求 ${lease.leaseId}。请查询该操作的实际状态后重试。`;
                                 conflict.code = "RESOURCE_CONFLICT";

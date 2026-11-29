@@ -31,12 +31,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { READ_ONLY_SETTLEMENT_METHODS, clientRequestKey, retryIdentity, localTransferExitProof, settlementProbeCommand } = require("./transfer-settlement");
+const { READ_ONLY_SETTLEMENT_METHODS, clientRequestKey, simpleExperimentRequestKey, retryIdentity, localTransferExitProof, settlementProbeCommand } = require("./transfer-settlement");
 let transferRecoveryTestHooks = null;
 const transferRecoveries = new Map();
 const { execFile, spawn } = require("child_process");
 const { resolveWorkspaceLocation } = require("./workspace-path.js");
 const { toTarPath: tarEntryPath, writeTarEntriesToStream } = require("./tar-writer.js");
+const { guardedRemoteWrite, script: remoteAdmissionScript } = require("./remote-transfer-admission.js");
 const { LocalApiServer, confirmationRequired, currentApiRequestContext } = require("./api-server.js");
 const { CleanupFileApi, fail: cleanupFail, transferBusySnapshot, runtimePrepareRequest, remoteRuntimePrepareCommand, remoteRuntimeCommand } = require("./cleanup-file-api");
 let cleanupFileApi;
@@ -156,6 +157,8 @@ const activeTransfers = new Map();
 const cancelledTransferOperations = new Map();
 const activeUploadOperations = new Map();
 const transferOperationLedger = new Map();
+// One-round approvals are issued only by the native confirmation below.
+const codeTakeoverApprovals = new Map();
 const activeTransferResources = new Map();
 const SAVE_UPLOAD_STATE = "simple-sftp-upload-state.json";
 const TARGET_DOWNLOAD_SCOPE_STATE = "sftp-download-scopes.json";
@@ -373,7 +376,7 @@ function emptySharedServers() {
   return { version: 1, updatedAt: new Date().toISOString(), updatedBy: "simple-sftp", activeServerId: "", servers: [] };
 }
 
-function readSharedServers() {
+function readSharedServers(includeDisabled = false) {
   try {
     if (!fs.existsSync(SHARED_SERVER_FILE)) return emptySharedServers();
     const parsed = JSON.parse(fs.readFileSync(SHARED_SERVER_FILE, "utf8"));
@@ -382,7 +385,7 @@ function readSharedServers() {
       updatedAt: parsed.updatedAt || new Date().toISOString(),
       updatedBy: parsed.updatedBy || "simple-sftp",
       activeServerId: parsed.activeServerId || "",
-      servers: Array.isArray(parsed.servers) ? parsed.servers.filter((item) => item && item.enabled !== false) : [],
+      servers: Array.isArray(parsed.servers) ? parsed.servers.filter((item) => item && (includeDisabled || item.enabled !== false)) : [],
     };
   } catch {
     return emptySharedServers();
@@ -841,15 +844,82 @@ async function syncFromRemote(options = {}) {
   return withHostOperationLease("sync-from-remote", "远端同步到本地", localPath, () => syncFromRemoteCore({ ...options, localPath }));
 }
 
-function directSyncTarget(value, label) {
+function boundSshIdentity(binding, host, username, port) {
+  if (!binding || binding.alias !== host || binding.user !== username || Number(binding.port) !== port
+      || typeof binding.hostname !== "string" || !binding.hostname || binding.hostname.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(binding.hostname)
+      || typeof binding.requestedUser !== "string" || binding.requestedUser.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(binding.requestedUser)
+      || !Number.isInteger(binding.requestedPort) || binding.requestedPort < 1 || binding.requestedPort > 65535
+      || !Array.isArray(binding.authentication) || binding.authentication.some(row => !Array.isArray(row) || row.length !== 2
+        || typeof row[0] !== "string" || !/^[a-f0-9]{64}$/.test(row[1])))
+    throw new Error("PROJECT_SSH_BINDING_INVALID：有效 SSH 目标不完整或不一致。");
+  return { alias: binding.alias, requestedUser: binding.requestedUser, requestedPort: binding.requestedPort,
+    hostname: binding.hostname, user: binding.user, port: Number(binding.port), authentication: binding.authentication };
+}
+
+let sshConfigInspectionTransport;
+function parsedSshConfiguration(output) {
+  const values = new Map(), authentication = [];
+  const keys = new Set(["identityfile", "identityagent", "identitiesonly", "certificatefile", "proxyjump", "proxycommand", "pkcs11provider", "securitykeyprovider",
+    "preferredauthentications", "pubkeyauthentication", "passwordauthentication", "kbdinteractiveauthentication", "hostkeyalias", "userknownhostsfile",
+    "globalknownhostsfile", "stricthostkeychecking", "controlmaster", "controlpath", "canonicalizehostname"]);
+  for (const line of String(output).split(/\r?\n/)) {
+    const match = /^(\S+)\s+(.+)$/.exec(line.trim());
+    if (!match) continue;
+    const key = match[1].toLowerCase(), value = match[2].trim();
+    if (!values.has(key)) values.set(key, value);
+    if (keys.has(key)) authentication.push([key, crypto.createHash("sha256").update(value).digest("hex")]);
+  }
+  for (const [key, variable] of [["envsshauthsock", "SSH_AUTH_SOCK"], ["envsshaskpass", "SSH_ASKPASS"], ["envsshskprovider", "SSH_SK_PROVIDER"]])
+    if (process.env[variable]) authentication.push([key, crypto.createHash("sha256").update(process.env[variable]).digest("hex")]);
+  return { values, authentication };
+}
+async function assertBoundSshIdentity(binding) {
+  const target = binding.requestedUser ? `${binding.requestedUser}@${binding.alias}` : binding.alias;
+  const args = ["-G", ...(binding.requestedPort !== 22 ? ["-p", String(binding.requestedPort)] : []), "--", target];
+  const stdout = sshConfigInspectionTransport ? await sshConfigInspectionTransport(args)
+    : await new Promise((resolve, reject) => execFile("ssh", args, { windowsHide: true, timeout: 5000, encoding: "utf8" },
+      (error, out) => error ? reject(new Error(`SSH 配置解析失败：${error.message}`)) : resolve(out)));
+  const { values, authentication } = parsedSshConfiguration(stdout);
+  if (values.get("hostname") !== binding.hostname || values.get("user") !== binding.user || Number(values.get("port")) !== binding.port
+      || JSON.stringify(authentication) !== JSON.stringify(binding.authentication))
+    throw new Error("SSH_BINDING_CHANGED：有效 SSH 目标或认证来源已变化，请重新确认。");
+}
+
+function directSyncTarget(value, label, allowDefaultUsername = false) {
   const item = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const host = String(item.host || "").trim();
   const username = String(item.user || item.username || "").trim();
   const remotePath = String(item.remotePath || "").trim().replace(/\/+$/, "");
   const port = normalizeSshPort(item.port || item.sshPort, 22);
-  if (!/^[A-Za-z0-9._-]+$/.test(host) || !/^[A-Za-z0-9._-]+$/.test(username)) throw new Error(`${label} SSH 主机或用户名无效。`);
+  const validHost = item.projectBoundTarget === true
+    ? host && !host.startsWith("-") && !/[\s\x00-\x1f@\\/]/.test(host)
+    : /^[A-Za-z0-9._-]+$/.test(host);
+  const validUser = item.projectBoundTarget === true
+    ? !username || (!username.startsWith("-") && !/[\s\x00-\x1f@\\/]/.test(username))
+    : (!username && allowDefaultUsername) || (!!username && !username.startsWith("-") && /^[A-Za-z0-9._-]+$/.test(username));
+  if (!validHost || !validUser) throw new Error(`${label} SSH 主机或用户名无效。`);
   if (!remotePath.startsWith("/") || remotePath === "/" || remotePath.split("/").includes("..")) throw new Error(`${label} 项目根目录不安全。`);
-  return { host, username, remotePath, port };
+  if (item.projectBoundTarget === true) {
+    if (!Number.isInteger(Number(item.port)) || Number(item.port) !== port || port < 1 || port > 65535
+        || item.sshPort != null && Number(item.sshPort) !== port
+        || item.user && item.username && String(item.user).trim() !== String(item.username).trim()
+        || path.posix.normalize(remotePath) !== remotePath || item.taskObservationRoot !== remotePath)
+      throw new Error(`${label} 项目服务器绑定不完整或不一致。`);
+    if (!item.sshBinding && !allowDefaultUsername) throw new Error(`${label} 缺少经确认的 SSH 有效目标。`);
+    const sshBinding = item.sshBinding ? boundSshIdentity(item.sshBinding, host, username, port) : undefined;
+    return { host, username, remotePath, port, taskObservationRoot: remotePath, taskObservationSocket: item.taskObservationSocket, projectBoundTarget: true, ...(sshBinding ? { sshBinding } : {}) };
+  }
+  const shared = sharedServerForOptions(item, item);
+  const sharedHost = firstNonEmpty(shared.transferHost, shared.resolvedHost, shared.sftpHost, shared.sshHost, shared.host);
+  const sharedRoot = String(shared.remotePath || shared.remoteBase || "").replace(/\/+$/, "");
+  const boundRoot = shared.source === "simple-experiment" && String(sharedHost).toLowerCase() === host.toLowerCase()
+    && normalizeSshPort(shared.sshPort || shared.port, 22) === port
+    && String(shared.user || shared.username || "").trim() === username && sharedRoot.startsWith("/")
+    ? path.posix.normalize(sharedRoot) : "";
+  const inheritedRoot = typeof item.taskObservationRoot === "string" && item.taskObservationRoot.startsWith("/")
+    && item.taskObservationRoot !== "/" && path.posix.normalize(item.taskObservationRoot) === item.taskObservationRoot ? item.taskObservationRoot : "";
+  const taskObservationRoot = boundRoot || inheritedRoot;
+  return { host, username, remotePath, port, taskObservationSocket: item.taskObservationSocket, ...(taskObservationRoot ? { taskObservationRoot } : {}) };
 }
 
 function directSyncRelativePath(value) {
@@ -956,24 +1026,31 @@ const BATCH_HASH_QUIET_SECONDS = 15;
 const BATCH_HASH_POLL_SECONDS = 0.25;
 
 async function inspectRemoteScope(target, relativePath, directory, timeoutMs, required = false) {
-  const script = scopeInventoryScript();
-  const stdout = await runSsh(target, `python3 -c ${shellQuote(script)} ${shellQuote(target.remotePath)} ${shellQuote(relativePath)} ${directory ? "1" : "0"} ${required ? "1" : "0"} ${BATCH_HASH_QUIET_SECONDS} ${BATCH_HASH_POLL_SECONDS}`, timeoutMs);
-  return scopeHashPayload(JSON.parse(stdout));
+  return withFileResourceLeases([fileResourceInput("读取同步范围", target.remotePath, [relativePath], remoteResourceServer(target), "read")], async () => {
+    const script = scopeInventoryScript();
+    const stdout = await runSsh(target, `python3 -c ${shellQuote(script)} ${shellQuote(target.remotePath)} ${shellQuote(relativePath)} ${directory ? "1" : "0"} ${required ? "1" : "0"} ${BATCH_HASH_QUIET_SECONDS} ${BATCH_HASH_POLL_SECONDS}`, timeoutMs);
+    return scopeHashPayload(JSON.parse(stdout));
+  });
 }
 
 function relayTarFiles(source, destination, paths, timeoutMs, options = {}) {
   if (!paths.length) return Promise.resolve();
-  return withFileResourceLease("Worker 流传输", destination.remotePath, paths, remoteResourceServer(destination),
+  return withFileResourceLeases([fileResourceInput("Worker 流传输", source.remotePath, paths, remoteResourceServer(source), "read"),
+    fileResourceInput("Worker 流传输", destination.remotePath, paths, remoteResourceServer(destination))],
     () => relayTarFilesCore(source, destination, paths, timeoutMs, options));
 }
-function relayTarFilesCore(source, destination, paths, timeoutMs, options = {}) {
-  if (!paths.length) return Promise.resolve();
+async function relayTarFilesCore(source, destination, paths, timeoutMs, options = {}) {
+  if (!paths.length) return;
   const compression = transferCompression(options);
   const sourceCommand = options.sourceCommand || `bash -o pipefail -c ${shellQuote(`cd ${shellQuote(source.remotePath)} && ${tarPackingCommand(compression)}`)}`;
   const destinationCommand = options.destinationCommand || `bash -o pipefail -c ${shellQuote(stagedTarUnpackingCommand(destination, compression, options, options.expectedFiles, paths) )}`;
+  const guarded = currentRemoteTransferGuard(destination, paths, destinationCommand);
+  await Promise.all([source, destination].filter(target => target.sshBinding).map(target => assertBoundSshIdentity(target.sshBinding)));
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
   return new Promise((resolve, reject) => {
     const reader = spawn("ssh", getSshArgs(source, sourceCommand), { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-    const writer = spawn("ssh", getSshArgs(destination, destinationCommand), { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+    const writer = spawn("ssh", getSshArgs(destination, guarded.command), { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
     let sourceCode;
     let destinationCode;
     const sourceErrors = transferErrorLog(paths), destinationErrors = transferErrorLog(paths);
@@ -997,8 +1074,9 @@ function relayTarFilesCore(source, destination, paths, timeoutMs, options = {}) 
     const failure = () => new Error(`内存转发失败（来源退出码 ${sourceCode} / 目标退出码 ${destinationCode}）：${[sourceErrors.text(), destinationErrors.text()].filter(Boolean).join("\n") || "SSH 不可用"}`);
     reader.on("close", (code) => { sourceCode = code; if (destinationCode !== undefined) finish(sourceCode === 0 && destinationCode === 0 ? null : failure()); });
     writer.on("close", (code) => { destinationCode = code; if (sourceCode !== undefined) finish(sourceCode === 0 && destinationCode === 0 ? null : failure()); });
-    reader.stdout.pipe(writer.stdin);
     writer.stdin.on("error", () => {});
+    writer.stdin.write(guarded.header);
+    reader.stdout.pipe(writer.stdin);
     reader.stdin.on("error", () => {});
     reader.stdin.end(Buffer.from(paths.map((name) => `${name}\0`).join(""), "utf8"));
   });
@@ -1059,19 +1137,87 @@ function planLogPathsFromState(state, planFile) {
 
 async function projectInventory(options = {}) {
   const source = directSyncTarget(options.source, "来源");
+  if (options.managedCodeManifest === true) {
+    const previous = await withFileResourceLeases([fileResourceInput("读取代码同步清单", source.remotePath,
+      ["simple_cluster/code_sync_manifest.json", "zlk_cluster/code_sync_manifest.json"], remoteResourceServer(source), "read")],
+      () => readRemoteCodeManifest(source));
+    if (previous && (!previous.manifest || typeof previous.manifest !== "object"
+      || !previous.manifest.files || typeof previous.manifest.files !== "object" || Array.isArray(previous.manifest.files)
+      || Object.keys(previous.manifest.files).some(file => !isSafeRemoteManagedPath(file))))
+      throw new Error("远端旧代码清单无效，无法核实同步范围。");
+    return { ok: true, remotePath: source.remotePath, managedCodeManifest: previous ? previous.manifest.files : null };
+  }
   const relativePath = options.relativePath === undefined ? "." : String(options.relativePath) === "." ? "." : directSyncRelativePath(options.relativePath);
   const recursive = options.recursive !== false;
   if (options.scopePaths !== undefined && !Array.isArray(options.scopePaths)) throw new Error("清单范围必须是路径数组。");
   const scopePaths = options.scopePaths === undefined ? null : options.scopePaths.map((item) => String(item) === "." ? "." : directSyncRelativePath(item));
   if (scopePaths && scopePaths.length > 5000) throw new Error("一次清单最多 5000 个范围路径。");
   if (scopePaths && Buffer.byteLength(JSON.stringify(scopePaths), "utf8") > 1048576) throw new Error("清单范围超过 1 MiB。");
-  if (relativePath !== "." && !projectTreePathAllowed(relativePath)) throw new Error("清单目录属于机器状态。");
-  const script = projectInventoryScript(options.metadataOnly === true);
-  const command = `python3 -c ${shellQuote(script)} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)} ${recursive ? "1" : "0"} ${shellQuote(scopePaths ? "@stdin" : "null")}`;
-  const output = scopePaths ? await runRemoteBatchSsh(source, command, scopePaths, transferTimeoutMs(source, options), { remoteMutation: false, stage: "产物清单校验" })
-    : await runSsh(source, command, transferTimeoutMs(source, options));
+  const artifactFiles = options.inventoryPurpose === "declared-artifacts";
+  const artifactExcluded = options.excludedPaths === undefined ? [] : options.excludedPaths;
+  if (!Array.isArray(artifactExcluded) || artifactExcluded.length > 5000
+      || artifactExcluded.some(item => typeof item !== "string" || !isSafeRemoteManagedPath(item) || directSyncRelativePath(item) !== item)
+      || Buffer.byteLength(JSON.stringify(artifactExcluded), "utf8") > 1048576
+      || artifactExcluded.length && !artifactFiles) throw new Error("声明产物排除范围无效。");
+  const workerOutputs = options.inventoryPurpose === "worker-sync";
+  const codeResidual = options.inventoryPurpose === "code-residual";
+  const filter = options.codeFilter && { ...options.codeFilter, held: options.codeFilter.held === undefined ? [] : options.codeFilter.held };
+  if (codeResidual && (options.metadataOnly !== true || !Array.isArray(scopePaths) || !filter || typeof filter.explicitOnly !== "boolean"
+    || ![filter.includes, filter.topExcluded, filter.nestedExcluded, filter.generated, filter.held].every(Array.isArray)
+    || filter.includes.some(item => typeof item !== "string" || !isSafeRemoteManagedPath(item))
+    || filter.held.some(item => !item || typeof item.path !== "string" || !isSafeRemoteManagedPath(item.path) || typeof item.directory !== "boolean")
+    || [...filter.topExcluded, ...filter.nestedExcluded, ...filter.generated].some(item =>
+      typeof item !== "string" || !item || item === "." || item === ".." || /[\\/:\0\r\n]/.test(item))))
+    throw new Error("旧代码查询范围无效。");
+  if (artifactFiles && (!scopePaths?.length || scopePaths.includes("."))) throw new Error("声明产物清单必须限定明确的项目内范围。");
+  const outputPath = /^(?:work_dirs|work_dir)(?:\/|$)/i.test(relativePath);
+  if (relativePath !== "." && !projectTreePathAllowed(relativePath, artifactFiles || workerOutputs && outputPath)) throw new Error("清单目录属于机器状态。");
+  const script = projectInventoryScript(options.metadataOnly === true, artifactFiles, workerOutputs, codeResidual ? filter : undefined, artifactExcluded.length > 0);
+  const command = `python3 -c ${shellQuote(script)} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)} ${recursive ? "1" : "0"} ${shellQuote(codeResidual ? "@stdin-code" : artifactExcluded.length ? "@stdin-artifact" : scopePaths ? "@stdin" : "null")}`;
+  const readPaths = scopePaths?.length && !scopePaths.includes(".") ? scopePaths : [relativePath];
+  const read = () => scopePaths ? runRemoteBatchSsh(source, command, scopePaths, transferTimeoutMs(source, options), { remoteMutation: false, stage: "产物清单校验",
+    ...(codeResidual ? { completeCodeInventory: true, stdinData: Buffer.from(JSON.stringify(filter) + "\n" + scopePaths.map(value => value + "\0").join(""), "utf8") }
+      : artifactExcluded.length ? { stdinData: Buffer.from(JSON.stringify(artifactExcluded) + "\n" + scopePaths.map(value => value + "\0").join(""), "utf8") } : {}) })
+    : runSsh(source, command, transferTimeoutMs(source, options));
+  let output;
+  if (codeResidual) {
+    const checkResources = async () => {
+      const inspection = await hostOperationLease.inspect();
+      if (!inspection || !Array.isArray(inspection.records)) throw new Error("文件操作状态未核实，无法确认代码范围。");
+      const server = remoteResourceServer(source), root = path.posix.normalize(source.remotePath);
+      const overlap = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+      const selected = scopePaths || ["."];
+      const relevant = (relative, targetType) => {
+        if (filter.held.some(item => item.directory && (relative === item.path || relative.startsWith(item.path + "/")))) return false;
+        if (targetType === "file" && filter.held.some(item => !item.directory && relative === item.path)) return false;
+        const parts = relative.toLowerCase().split("/");
+        if (parts.slice(0, -1).some(part => filter.generated.includes(part))) return false;
+        const explicit = filter.includes.some(value => overlap(relative, value));
+        if (!filter.explicitOnly && !explicit && (filter.topExcluded.includes(parts[0]) || parts.slice(1, -1).some(part => filter.nestedExcluded.includes(part)))) return false;
+        return selected.includes(".") || selected.some(value => overlap(relative, value));
+      };
+      if ((inspection.records || []).some(record => (record.resources || []).some(resource => {
+        if (!selected.length || resource.access === "read" || resource.server !== server) return false;
+        const target = path.posix.normalize(resource.target);
+        return target === root || root.startsWith(target + "/") || target.startsWith(root + "/") && relevant(target.slice(root.length + 1), resource.targetType);
+      }))) throw new Error("代码范围存在未结束的文件操作，未确认同步就绪。");
+    };
+    const input = fileResourceInput("读取代码范围", source.remotePath, [source.remotePath], remoteResourceServer(source), "read");
+    input.resources[0].codeScope = { ...filter, scopes: scopePaths };
+    output = await withFileResourceLeases([input], async () => {
+      await checkResources(); const result = await read(); await checkResources(); return result;
+    });
+  } else if (artifactExcluded.length) {
+    const input = fileResourceInput("读取项目清单", source.remotePath, [source.remotePath], remoteResourceServer(source), "read");
+    input.resources[0].codeScope = { explicitOnly: true, scopes: scopePaths, includes: [], topExcluded: [], nestedExcluded: [], generated: [],
+      held: artifactExcluded.map(file => ({ path: file, directory: true })) };
+    output = await withFileResourceLeases([input], read);
+  } else output = await withFileResourceLeases([fileResourceInput("读取项目清单", source.remotePath, readPaths, remoteResourceServer(source), "read")], read);
   const result = JSON.parse(output);
   if (!result.files || typeof result.files !== "object" || Array.isArray(result.files)) throw new Error("远端项目清单无效。");
+  if (codeResidual && [result.files, result.unverifiedFiles || {}].some(entries =>
+    Object.keys(entries).some(file => Buffer.from(file, "utf8").toString("utf8") !== file)))
+    throw new Error("远端代码清单包含无法表示的文件路径，未核实同步范围。");
   return { ok: true, files: result.files, unverifiedFiles: result.unverifiedFiles || {}, ...(options.metadataOnly === true ? { comparisonBasis: "metadata" } : {}), hashedFiles: result.hashedFiles, reusedFiles: result.reusedFiles, cacheRows: result.cacheRows, cacheStatus: result.cacheStatus };
 }
 
@@ -1108,7 +1254,7 @@ async function projectFileStats(options = {}) {
   return { ok: true, files: result.files, missing: Array.isArray(result.missing) ? result.missing : [] };
 }
 
-function projectInventoryScript(metadataOnly = false) {
+function projectInventoryScript(metadataOnly = false, artifactFiles = false, workerOutputs = false, codeFilter, artifactExclusions = false) {
   return [
     "import hashlib,json,os,sqlite3,stat as statmod,sys,time,threading",
     "SQLITE_INT64_SPAN=1<<64",
@@ -1120,7 +1266,9 @@ function projectInventoryScript(metadataOnly = false) {
     "def cache_identity(st): return (sql_int(st.st_dev),sql_int(st.st_ino),int(st.st_size),int(st.st_mtime_ns),sql_int(st.st_ctime_ns))",
     "from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED",
     "root=os.path.realpath(sys.argv[1]); relroot=sys.argv[2]; recursive=sys.argv[3]=='1'; found={}; unverified={}; updates=[]; hashed=0; reused=0",
-    "if len(sys.argv)>4 and sys.argv[4]=='@stdin':",
+    ...(codeFilter ? ["code_filter=json.loads(sys.stdin.buffer.readline().decode('utf-8'))"] : []),
+    ...(artifactExclusions ? ["artifact_excluded=json.loads(sys.stdin.buffer.readline().decode('utf-8'))"] : []),
+    "if len(sys.argv)>4 and sys.argv[4] in ('@stdin','@stdin-code','@stdin-artifact'):",
     " raw=sys.stdin.buffer.read(1048577)",
     " if len(raw)>1048576: raise ValueError('inventory scopes exceed 1 MiB')",
     " scopes=[item.decode('utf-8') for item in raw.split(b'\\0') if item]",
@@ -1143,14 +1291,30 @@ function projectInventoryScript(metadataOnly = false) {
     " scan_count+=count; now=time.monotonic()",
     " if force or now-scan_at>=0.25:",
     "  sys.stderr.write('SIMPLE_PROGRESS '+json.dumps({'phase':'preparing','processedFiles':scan_count})+chr(10)); sys.stderr.flush(); scan_at=now",
-    "blocked={'.git','.vscode','.codex','.agents','.coding-tools','.local-gpt','.runtime','clean_dir','zlk_cluster','.venv','venv','env','node_modules','__pycache__','.cache','.pytest_cache','.mypy_cache','.ruff_cache','.tox'}",
+    "blocked={'.git','.vscode','.codex','.agents','.coding-tools','.local-gpt','.runtime','clean_dir','zlk_cluster'}",
+    "ordinary_exclusions={'.venv','venv','env','node_modules','__pycache__','.cache','.pytest_cache','.mypy_cache','.ruff_cache','.tox'}",
+    ...(codeFilter ? [
+    "def code_allowed(rel,isdir=False):",
+    " if any((rel==item['path'] and (item['directory'] or not isdir)) or (item['directory'] and rel.startswith(item['path']+'/')) for item in code_filter.get('held',[])): return False",
+    " parts=rel.lower().split('/'); includes=code_filter['includes']",
+    " if any(p in code_filter['generated'] for p in (parts if isdir else parts[:-1])): return False",
+    " if any(rel==s or rel.startswith(s+'/') or s.startswith(rel+'/') for s in includes): return True",
+    " if code_filter['explicitOnly']: return True",
+    " if not isdir and (parts[-1]=='.env' or parts[-1].startswith('.env.') or parts[-1].endswith(('.writing','.pending')) or '.tmp.' in parts[-1] or parts[-1].endswith('.tmp') or '.upload.' in parts[-1]): return False",
+    " return parts[0] not in code_filter['topExcluded'] and not (isdir and any(p in code_filter['nestedExcluded'] for p in parts[1:]))",
+    ] : []),
     "def allowed(rel,isdir=False):",
     " parts=rel.replace(os.sep,'/').lower().split('/')",
+    ...(artifactExclusions ? [" normalized=rel.replace(os.sep,'/');",
+      " if any(normalized==item or normalized.startswith(item+'/') for item in artifact_excluded): return False"] : []),
+    ` artifacts=${artifactFiles ? "True" : "False"} or (${workerOutputs ? "True" : "False"} and parts[0] in ('work_dirs','work_dir'))`,
     " if (parts[0]=='tmp' and len(parts)>1 and parts[1]!='result') or any(p in blocked for p in parts): return False",
-    " if any(p.startswith('.simple-sftp-stage-') or '.simple-sftp-partial-' in p for p in parts): return False",
+    ...(codeFilter ? [] : [" if not artifacts and any(p in ordinary_exclusions for p in parts): return False"]),
+    " if any(p.startswith('.simple-sftp-stage-') or p=='.simple-sftp-staging' or '.simple-sftp-partial-' in p for p in parts): return False",
     " if len(parts)>2 and parts[:2]==['experiments','results'] and parts[-1].endswith('.csv.lock'): return False",
-    " if parts[0]=='work_dirs' and parts[-1]=='.tb_mean.lock': return False",
-    " if parts[-1].startswith('.env') or parts[-1] in ('plan_sync_ledger.json','project_mirror_state.json'): return False",
+    " if not artifacts and parts[0]=='work_dirs' and parts[-1]=='.tb_mean.lock': return False",
+    ...(codeFilter ? [] : [" if not artifacts and parts[-1].startswith('.env'): return False"]),
+    " if not (artifacts and parts[0] in ('work_dirs','work_dir')) and parts[-1] in ('plan_sync_ledger.json','project_mirror_state.json'): return False",
     " if parts[0]!='simple_cluster': return True",
     " if len(parts)<2: return True",
     " if parts[1] in ('results','debug_runs'): return True",
@@ -1210,13 +1374,18 @@ function projectInventoryScript(metadataOnly = false) {
     "names=[]",
     "for current,dirs,files in walk:",
     " report_scan(1)",
-    ...(metadataOnly ? [" if scan_count>100000: raise ValueError('METADATA_ENTRY_LIMIT')"] : []),
-    " if recursive: dirs[:]=[d for d in dirs if allowed(os.path.relpath(os.path.join(current,d),root),True) and in_scope(os.path.relpath(os.path.join(current,d),root).replace(os.sep,'/'),True) and not os.path.islink(os.path.join(current,d))]",
+    ...(metadataOnly && !codeFilter ? [" if scan_count>100000: raise ValueError('METADATA_ENTRY_LIMIT')"] : []),
+    ...(codeFilter ? [
+    " if recursive:",
+    "  relevant=[d for d in dirs if allowed(os.path.relpath(os.path.join(current,d),root),True) and in_scope(os.path.relpath(os.path.join(current,d),root).replace(os.sep,'/'),True) and code_allowed(os.path.relpath(os.path.join(current,d),root).replace(os.sep,'/'),True)]",
+    "  if any(os.path.islink(os.path.join(current,d)) for d in relevant): raise ValueError('symlink code scope')",
+    "  dirs[:]=relevant",
+    ] : [" if recursive: dirs[:]=[d for d in dirs if allowed(os.path.relpath(os.path.join(current,d),root),True) and in_scope(os.path.relpath(os.path.join(current,d),root).replace(os.sep,'/'),True) and not os.path.islink(os.path.join(current,d))]"]),
     " for name in files:",
     "  full=os.path.join(current,name); rel=os.path.relpath(full,root).replace(os.sep,'/')",
-    "  if allowed(rel) and in_scope(rel): names.append((rel,full))",
+    codeFilter ? "  if allowed(rel) and in_scope(rel) and code_allowed(rel): names.append((rel,full))" : "  if allowed(rel) and in_scope(rel): names.append((rel,full))",
     "  report_scan(1)",
-    ...(metadataOnly ? ["  if scan_count>100000 or len(names)>50000: raise ValueError('METADATA_ENTRY_LIMIT')"] : []),
+    ...(metadataOnly && !codeFilter ? ["  if scan_count>100000 or len(names)>50000: raise ValueError('METADATA_ENTRY_LIMIT')"] : []),
     "report_scan(force=True)",
     ...(metadataOnly ? [
     "for rel,full in names:",
@@ -1304,14 +1473,14 @@ function projectInventoryScript(metadataOnly = false) {
   ].join("\n");
 }
 
-function projectTreePathAllowed(relative) {
+function projectTreePathAllowed(relative, includeArtifactFiles = false) {
   const parts = String(relative || "").toLowerCase().split("/");
   if (parts.some(part => part.startsWith(".simple-sftp-stage-") || part === ".simple-sftp-staging" || part.includes(".simple-sftp-partial-"))) return false;
-  if (parts[0] === "tmp" && parts.length > 1 && parts[1] !== "result" || parts.some((part) => [".git", ".vscode", ".codex", ".agents", ".coding-tools", ".local-gpt", ".runtime", "clean_dir", "zlk_cluster", ".venv", "venv", "env", "node_modules", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"].includes(part))) return false;
+  if (parts[0] === "tmp" && parts.length > 1 && parts[1] !== "result" || parts.some((part) => [".git", ".vscode", ".codex", ".agents", ".coding-tools", ".local-gpt", ".runtime", "clean_dir", "zlk_cluster"].includes(part)) || !includeArtifactFiles && parts.some((part) => [".venv", "venv", "env", "node_modules", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"].includes(part))) return false;
   if (parts[0] === "experiments" && parts[1] === "results" && parts.at(-1).endsWith(".csv.lock")) return false;
-  if (parts[0] === "work_dirs" && parts.at(-1) === ".tb_mean.lock") return false;
-  if (parts.at(-1).startsWith(".env")) return false;
-  if (["plan_sync_ledger.json", "project_mirror_state.json"].includes(parts.at(-1))) return false;
+  if (!includeArtifactFiles && parts[0] === "work_dirs" && parts.at(-1) === ".tb_mean.lock") return false;
+  if (!includeArtifactFiles && parts.at(-1).startsWith(".env")) return false;
+  if (!(includeArtifactFiles && ["work_dirs", "work_dir"].includes(parts[0])) && ["plan_sync_ledger.json", "project_mirror_state.json"].includes(parts.at(-1))) return false;
   if (parts[0] !== "simple_cluster" || parts.length < 2) return true;
   if (["results", "debug_runs"].includes(parts[1])) return true;
   if (parts[1] !== "tmp") return false;
@@ -1323,11 +1492,13 @@ function projectTreePathAllowed(relative) {
 async function projectTree(options = {}) {
   const source = directSyncTarget(options.source, "来源");
   const relativePath = String(options.relativePath || ".") === "." ? "." : directSyncRelativePath(options.relativePath);
-  if (relativePath !== "." && !projectTreePathAllowed(relativePath)) throw new Error("远端目录属于机器状态，不可纳入同步范围。");
+  const workerOutputs = options.inventoryPurpose === "worker-sync";
+  const allowed = relative => projectTreePathAllowed(relative, workerOutputs && /^(?:work_dirs|work_dir)(?:\/|$)/i.test(relative));
+  if (relativePath !== "." && !allowed(relativePath)) throw new Error("远端目录属于机器状态，不可纳入同步范围。");
   const output = await (projectTreeTransport || runSsh)(source, `python3 -c ${shellQuote(projectTreeScript())} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)}`, transferTimeoutMs(source, options));
   const result = JSON.parse(output);
   if (!Array.isArray(result.entries) || typeof result.exists !== "boolean") throw new Error("远端目录清单无效。");
-  return { ok: true, relativePath, exists: result.exists, entries: result.entries.filter((entry) => projectTreePathAllowed(entry.path)).sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) };
+  return { ok: true, relativePath, exists: result.exists, entries: result.entries.filter((entry) => allowed(entry.path)).sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) };
 }
 
 function projectTreeScript() {
@@ -1379,7 +1550,8 @@ function projectTreeStateScript() {
 async function projectTreeState(options = {}) {
   const source = directSyncTarget(options.source, "来源");
   const relativePath = String(options.relativePath || ".") === "." ? "." : directSyncRelativePath(options.relativePath);
-  if (relativePath !== "." && !projectTreePathAllowed(relativePath)) throw new Error("目录属于机器状态。");
+  const workerOutput = options.inventoryPurpose === "worker-sync" && /^(?:work_dirs|work_dir)(?:\/|$)/i.test(relativePath);
+  if (relativePath !== "." && !projectTreePathAllowed(relativePath, workerOutput)) throw new Error("目录属于机器状态。");
   const output = await (projectTreeTransport || runSsh)(source, `python3 -c ${shellQuote(projectTreeStateScript())} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)}`, transferTimeoutMs(source, options));
   const result = JSON.parse(output);
   if (typeof result.exists !== "boolean" || result.exists && typeof result.empty !== "boolean") throw new Error("目录状态无效。");
@@ -1400,10 +1572,12 @@ function setRemoteBatchTransport(fn) {
 
 function transferErrorLog(paths = []) {
   const decoder = new (require("node:string_decoder").StringDecoder)("utf8");
+  const operationId = transferContext.getStore()?.operationId;
   const filenames = new Set(paths.flatMap(name => [name, `./${name}`]));
   let pending = "", errors = "";
   const append = line => {
     const text = line.trim();
+    if (recordTaskObservation(text, operationId)) return;
     if (!text || filenames.has(text) || /^SIMPLE_(?:CHUNK_VERIFIED|COMPRESSION_WIRE) \d+$/.test(text)
       || /^SIMPLE_STAGE_COMMITTED (?:d-[0-9a-f]{24}\/[01]|\.simple-sftp-stage-[0-9a-f]{2})$/.test(text)) return;
     if (text.startsWith("SIMPLE_PROGRESS ")) {
@@ -1426,12 +1600,18 @@ function transferErrorLog(paths = []) {
   };
 }
 
-function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}) {
+async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}) {
   if (remoteBatchTransport) return Promise.resolve().then(() => remoteBatchTransport(source, command, paths, timeoutMs, options));
+  if (source?.sshBinding) await assertBoundSshIdentity(source.sshBinding);
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
   const stage = options.stage || remoteBatchStage(command);
   return new Promise((resolve, reject) => {
-    const child = spawn("ssh", ["-A", "-o", "BatchMode=yes", ...getSshArgs(source, command)], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    // Explicitly bound transfers never need the source Worker to authenticate
+    // to another host; leave agent forwarding to the user's OpenSSH config.
+    const child = spawn("ssh", [...(source?.sshBinding ? [] : ["-A"]), "-o", "BatchMode=yes", ...getSshArgs(source, command)], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
+    const stdoutDecoder = new (require("node:util").TextDecoder)("utf-8", { fatal: true });
     const errors = transferErrorLog(paths);
     let wireBuffer = "", wireBytes = 0;
     let settled = false;
@@ -1446,8 +1626,9 @@ function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}) {
       { stdoutBytesArePayload: false, filenamePhase: /内容清单|清单校验|分块检查点/.test(stage) ? "hashing" : "packing" });
     child.stdout.on("data", (chunk) => {
       monitor.receive(chunk);
-      stdout += chunk.toString("utf8");
-      if (stdout.length > 4 * 1024 * 1024) { child.kill(); finish(new Error("远端批量清单超过 4 MB。")); }
+      try { stdout += stdoutDecoder.decode(chunk, { stream: true }); }
+      catch { child.kill(); finish(new Error("远端批量清单包含无效 UTF-8，未核实文件路径。")); return; }
+      if (!options.completeCodeInventory && stdout.length > 4 * 1024 * 1024) { child.kill(); finish(new Error("远端批量清单超过 4 MB。")); }
     });
     child.stderr.on("data", (chunk) => {
       errors.receive(chunk);
@@ -1463,12 +1644,14 @@ function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}) {
     });
     child.on("error", (error) => finish(error));
     child.on("close", (code) => {
+      try { stdout += stdoutDecoder.decode(); }
+      catch { return finish(new Error("远端批量清单包含无效 UTF-8，未核实文件路径。")); }
       if (code === 0) return finish(null, stdout.trim());
       const stderr = errors.text();
       finish(Object.assign(new Error(`跨 Worker ${stage}失败（退出码 ${code}）：${stderr || stdout.trim().slice(-4096) || "SSH 不可用"}`), { exitCode: code, stage, stderr }));
     });
     child.stdin.on("error", () => {});
-    child.stdin.end(Buffer.from(paths.map((name) => `${name}\0`).join(""), "utf8"));
+    child.stdin.end(options.stdinData || Buffer.from(paths.map((name) => `${name}\0`).join(""), "utf8"));
   });
 }
 
@@ -1690,13 +1873,15 @@ function scopeHashPayload(parsed) {
 }
 
 async function inspectRemoteBatchFiles(target, paths, timeoutMs) {
-  const script = batchFileHashScript();
-  const stdout = await runRemoteBatchSsh(target, `python3 -c ${shellQuote(script)} ${shellQuote(target.remotePath)} ${BATCH_HASH_QUIET_SECONDS} ${BATCH_HASH_POLL_SECONDS}`, paths, timeoutMs, { remoteMutation: false });
-  return batchHashPayload(JSON.parse(stdout), paths.length);
+  return withFileResourceLeases([fileResourceInput("读取同步文件", target.remotePath, paths, remoteResourceServer(target), "read")], async () => {
+    const script = batchFileHashScript();
+    const stdout = await runRemoteBatchSsh(target, `python3 -c ${shellQuote(script)} ${shellQuote(target.remotePath)} ${BATCH_HASH_QUIET_SECONDS} ${BATCH_HASH_POLL_SECONDS}`, paths, timeoutMs, { remoteMutation: false });
+    return batchHashPayload(JSON.parse(stdout), paths.length);
+  });
 }
 
 function batchDestinationGuardCommand(destination) {
-  const destinationHost = `${destination.username}@${destination.host}`;
+  const destinationHost = getSshTarget(destination);
   const destinationGuard = `root=$(realpath -e -- ${shellQuote(destination.remotePath)}) && test "$root" = ${shellQuote(destination.remotePath)}`;
   // The guard runs before rsync and must not consume its --files-from stdin.
   return `ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p ${destination.port} ${shellQuote(destinationHost)} ${shellQuote(destinationGuard)}`;
@@ -1721,6 +1906,9 @@ const FPSYNC_MAX_BATCH_BYTES = 512 * 1024 * 1024;
 // 对外能力表与清理守卫的只读身份判定共用同一份声明：只读方法只能在这里显式声明，
 // 守卫不会因为方法名看起来像只读就放行；没有声明的方法一律按可能写入计忙（fail closed）。
 const API_METHOD_CAPABILITIES = {
+      "upload.workspace": { scopedCodeTakeover: 2, taskTransferAdmission: 1 },
+      "upload.files": { taskTransferAdmission: 1 },
+      "sync.serverToServer": { taskTransferAdmissionCopyOnly: 1 },
       "agents.lifecycle": { actions: ["inspect", "ensure", "stop", "restart", "migrate"], independentService: 1, rootMapping: 1, controlStrategy: "assigned_tmux_window", noPidSignals: true, runtimeHashProof: true, inspectZeroWrites: true, schedulerRuntimeEvidence: 1, localTunnelRequired: false, activeTasksBlockRestart: false, restartPreservesTasks: true, researchEnvironmentManagement: "external", agentResearchEnvironmentValidation: false, legacyMigration: { explicitFrozenDigest: true, noActiveJobs: false, preservesState: true } },
       "files.cleanup.inspect": { readOnly: true, zeroWrites: true },
       "files.cleanup.observeBatch": { readOnly: true, zeroWrites: true, maxTargets: 5000, batchCleanupObservation: 1, readConcurrency: [1, 2] },
@@ -1736,8 +1924,10 @@ const API_METHOD_CAPABILITIES = {
       // 它仍是远端修改（不声明 readOnly），但作为隔离区维护任务不长期占用传输忙。
       "files.cleanup.isolatedMaintenanceDelete": { registeredIsolationTokenOnly: 1, pluginDerivedDeleteSet: 1, isolationCompletionReceiptRequired: 1, clientSuppliedDestinations: false, maintenanceChannel: 1, executorEvidenceAtMoveOnly: 1, userConfirmedSlotRelease: 1, twiceConfirmedParentRequired: 1 },
       "sync.projectInventory": { scopeTransport: "stdin",
-        readOnly: true, ownCacheWritesOnly: true, maxScopePaths: 5000, maxScopeBytes: 1048576, idlePolicy: "observe-filesystem", scopedTraversal: "direct-roots-v1", codeInventoryLane: 1, capacityTiming: 1, metadataOnly: 1, contentIdentity: 1 },
-      "sync.serverToServerFpsync": { retentionKey: "stable-logical-source", generation: "stable-run-id", retainedGenerations: 2, claimScopedExpiredReclaim: 0, stageBlockEvidence: 1, compression: ["auto", "gzip", "zstd", "none"], singleStream: "boolean", compressionPolicy: "bounded-sample-cpu-link-v1", maxBatchBytes: FPSYNC_MAX_BATCH_BYTES, chunkBytes: 8 * 1024 * 1024, fileProgress: "committed-files-v1" },
+        readOnly: true, ownCacheWritesOnly: true, maxScopePaths: 5000, maxScopeBytes: 1048576, idlePolicy: "observe-filesystem", scopedTraversal: "direct-roots-v1", codeInventoryLane: 1, capacityTiming: 1, metadataOnly: 1, contentIdentity: 1, declaredEnvAndTbLock: 1, declaredExcludedScope: 1, workerWorkDirsInventory: 1, managedCodeManifest: 1, codeResidualInventory: 1, scopedCodeReadLease: 1, projectBoundTarget: 1, resolvedSshBinding: 1 },
+      "sync.projectTree": { readOnly: true, workerWorkDirsTree: 1 },
+      "sync.projectTreeState": { readOnly: true, workerWorkDirsTree: 1 },
+      "sync.serverToServerFpsync": { retentionKey: "stable-logical-source", generation: "stable-run-id", retainedGenerations: 2, claimScopedExpiredReclaim: 0, stageBlockEvidence: 1, compression: ["auto", "gzip", "zstd", "none"], singleStream: "boolean", compressionPolicy: "bounded-sample-cpu-link-v1", maxBatchBytes: FPSYNC_MAX_BATCH_BYTES, chunkBytes: 8 * 1024 * 1024, fileProgress: "committed-files-v1", taskTransferAdmission: 1, projectBoundTarget: 1, resolvedSshBinding: 1, expectedSourceHashes: 1 },
       "sync.downloadMappedPaths": { compression: ["auto", "gzip", "none"], maxBatchBytes: "number", memoryOnly: true, memoryWrapperResults: true, maxMemoryBytes: 4 * 1024 * 1024, manifestTransport: "stdin", maxManifestBytes: 1024 * 1024, memoryReadLane: 1, capacityTiming: 1 },
     };
 
@@ -2063,7 +2253,9 @@ async function transferChunkedServerFile(source, destination, name, timeoutMs, o
     const request = { identity, generation, entries };
     // Checkpoint reconciliation can create/truncate an owned staging file and write its journal.
     // A disconnected status request therefore requires the same settlement protection as writes.
-    const reply = await runRemoteBatchSsh(destination, chunkTransferCommand(destination, { ...request, mode: "chunkStatus" }), [], timeoutMs, { remoteMutation: true, stage: "核验分块检查点" });
+    const statusGuard = currentRemoteTransferGuard(destination, [name], chunkTransferCommand(destination, { ...request, mode: "chunkStatus" }));
+    const reply = await runRemoteBatchSsh(destination, statusGuard.command, [], timeoutMs,
+      { stdinData: statusGuard.header, remoteMutation: true, stage: "核验分块检查点" });
     const status = JSON.parse(reply);
     const chunkBytes = 8 * 1024 * 1024;
     if (!Number.isSafeInteger(status.offset) || status.offset < 0 || status.offset >= entry.size || status.offset % chunkBytes || status.chunkBytes !== chunkBytes) throw new Error("大文件恢复检查点无效。");
@@ -2074,18 +2266,26 @@ async function transferChunkedServerFile(source, destination, name, timeoutMs, o
     const receive = decode + chunkTransferCommand(destination, { ...request, mode: "receiveChunks", offset });
     const sourceCommand = `bash -o pipefail -c ${shellQuote(read)}`;
     const destinationCommand = `bash -o pipefail -c ${shellQuote(receive)}`;
+    // The local OpenSSH alias may resolve differently on the source Worker.
+    // Keep explicitly bound projects on the same local endpoint resolution
+    // used for their inventory and verification.
+    if (source.projectBoundTarget === true || destination.projectBoundTarget === true) {
+      await relayTarFilesCore(source, destination, [name], timeoutMs, { ...options, sourceCommand, destinationCommand });
+      return;
+    }
     // Both endpoints execute the identical pinned receiver. Send its compressed code once in
     // the SSH command, expanding a quoted base64-only shell variable into both invocations.
     // This preserves the bounded command frame as the guarded receiver grows.
     const receiverCode = stagedReceiverCode();
     const sharedCode = "'\"$simple_sftp_receiver\"'";
     const directRead = read.replace(receiverCode, sharedCode);
-    const directDestination = shellQuote(destinationCommand).replace(receiverCode, sharedCode);
-    const directScript = `simple_sftp_receiver=${shellQuote(receiverCode)}; ${directRead} | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p ${destination.port} ${shellQuote(`${destination.username}@${destination.host}`)} ${directDestination}`;
+    const guard = currentRemoteTransferGuard(destination, [name], destinationCommand);
+    const directScript = `simple_sftp_receiver=${shellQuote(receiverCode)}; { head -c ${guard.header.length}; ${directRead}; } | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p ${destination.port} ${shellQuote(getSshTarget(destination))} ${shellQuote(guard.command)}`;
     const direct = `bash -o pipefail -c ${shellQuote(directScript)}`;
-    try { await runRemoteBatchSsh(source, direct, [], timeoutMs, { ...options, stage: options.compression === "none" ? "分块传输" : "压缩分块传输" }); }
+    try { await runRemoteBatchSsh(source, direct, [], timeoutMs, { ...options, stdinData: guard.header, stage: options.compression === "none" ? "分块传输" : "压缩分块传输" }); }
     catch (error) {
-      if (remoteTransferOutcomeUnknown() || !/host key verification failed|no .* host key|permission denied|connect to host|network is unreachable|could not resolve hostname|connection refused/i.test(formatError(error))) throw error;
+      if (remoteTransferOutcomeUnknown() || /TRANSFER_(?:TASK|ADMISSION)/.test(formatError(error))
+          || !/host key verification failed|no .* host key|permission denied|connect to host|network is unreachable|could not resolve hostname|connection refused/i.test(formatError(error))) throw error;
       await relayTarFilesCore(source, destination, [name], timeoutMs, { ...options, sourceCommand, destinationCommand });
     }
   } catch (error) {
@@ -2096,7 +2296,8 @@ async function transferChunkedServerFile(source, destination, name, timeoutMs, o
 
 async function transferPartitionedTar(source, destination, paths, timeoutMs, onPartition, options = {}) {
   if (!paths.length) return transferPartitionedTarCore(source, destination, paths, timeoutMs, onPartition, options);
-  return withFileResourceLease("Worker 批量同步", destination.remotePath, paths, remoteResourceServer(destination),
+  return withFileResourceLeases([fileResourceInput("Worker 批量同步", source.remotePath, paths, remoteResourceServer(source), "read"),
+    fileResourceInput("Worker 批量同步", destination.remotePath, paths, remoteResourceServer(destination))],
     () => transferPartitionedTarCore(source, destination, paths, timeoutMs, onPartition, options));
 }
 async function transferPartitionedTarCore(source, destination, paths, timeoutMs, onPartition, options = {}) {
@@ -2135,12 +2336,25 @@ async function transferPartitionedTarCore(source, destination, paths, timeoutMs,
           report("done", index + 1, group);
           continue;
         }
-        const directCommand = directTarBatchCommand(source, destination, { ...options, stagingLane, transferId, groupPaths: group });
+        const directOptions = { ...options, stagingLane, transferId, groupPaths: group };
+        if (source.projectBoundTarget === true || destination.projectBoundTarget === true) {
+          await relayTarFilesCore(source, destination, group, timeoutMs, directOptions);
+          if (failed) return;
+          completed += 1;
+          completedFiles += group.length;
+          report("done", index + 1, group);
+          continue;
+        }
+        const receive = `bash -o pipefail -c ${shellQuote(stagedTarUnpackingCommand(destination, transferCompression(directOptions), directOptions, directOptions.expectedFiles, group))}`;
+        const guard = currentRemoteTransferGuard(destination, group, receive);
+        const directCommand = directTarBatchCommand(source, destination, { ...directOptions, guard });
         try {
-          await runRemoteBatchSsh(source, directCommand, group, timeoutMs, options);
+          await runRemoteBatchSsh(source, directCommand, group, timeoutMs, { ...options,
+            stdinData: Buffer.concat([guard.header, Buffer.from(group.map(name => `${name}\0`).join(""), "utf8")]) });
         } catch (error) {
           if (error instanceof Error && error.stagingLane === undefined) error.stagingLane = stagingLane;
-          const retryable = /host key verification failed|no .* host key|permission denied|connection timed out|connect to host|network is unreachable|could not resolve hostname|connection refused/i.test(formatError(error));
+          const retryable = !/TRANSFER_(?:TASK|ADMISSION)/.test(formatError(error))
+            && /host key verification failed|no .* host key|permission denied|connection timed out|connect to host|network is unreachable|could not resolve hostname|connection refused/i.test(formatError(error));
           if (!retryable || remoteTransferOutcomeUnknown()) {
             noteFailure(error);
             return;
@@ -2219,10 +2433,21 @@ async function syncServerToServerFpsyncCore(options = {}, progress) {
   if (directory && relativePath.split("/").length < 2 && options.manualRetain !== true) throw new Error("目录同步必须限定到 Plan 独立子目录。");
   const requested = directory ? [] : [...new Set((Array.isArray(options.relativePaths) ? options.relativePaths : []).map(directSyncRelativePath))].sort();
   if (!directory && (!requested.length || requested.length > 5000)) throw new Error("批量同步需要 1–5000 个项目内文件路径。");
+  if (options.expectedSourceHashes !== undefined && (directory || !options.expectedSourceHashes || typeof options.expectedSourceHashes !== "object"
+      || Array.isArray(options.expectedSourceHashes) || Object.keys(options.expectedSourceHashes).length !== requested.length
+      || requested.some(name => typeof options.expectedSourceHashes[name] !== "string" || !/^[a-f0-9]{64}$/i.test(options.expectedSourceHashes[name]))))
+    throw new Error("来源版本清单与本次文件范围不一致，未同步。");
   if (options.confirm !== true || options.pathConfirmed !== true) throw confirmationRequired({
     method: "sync.serverToServerFpsync", operation: "Worker 间分批打包同步", requires: ["confirm", "pathConfirmed"],
     source, destination, relativePath, relativePaths: requested, directory,
   });
+  const transferPaths = directory ? [relativePath] : requested;
+  destination.taskObservationRoots = registeredTaskRoots(destination, transferPaths);
+  let sourceVersionError;
+  const outcome = await withFileResourceLeases([
+    fileResourceInput("Worker 同步范围", source.remotePath, transferPaths, remoteResourceServer(source), "read"),
+    fileResourceInput("Worker 同步范围", destination.remotePath, transferPaths, remoteResourceServer(destination)),
+  ], async () => {
   const timeoutMs = transferTimeoutMs(source, options);
   let reportedPercent = 0;
   const advance = (percent, message) => {
@@ -2242,11 +2467,35 @@ async function syncServerToServerFpsyncCore(options = {}, progress) {
     const stale = Object.keys(destinationPayload.files).filter((name) => !sourcePayload.files[name]);
     if (stale.length) throw new Error(`目标目录有 ${stale.length} 个旧文件，需要先通过双重确认清理：${stale.slice(0, 3).join("、")}`);
   } else {
-    [sourcePayload, destinationPayload] = await Promise.all([
+    const inspected = await Promise.allSettled([
       inspectRemoteBatchFiles(source, requested, timeoutMs),
       inspectRemoteBatchFiles(destination, requested, timeoutMs),
     ]);
-    if (requested.some((name) => !sourcePayload.files[name])) throw new Error("来源 Worker 缺少批量同步文件；同步保持待处理。");
+    if (inspected[0].status === "rejected") {
+      let error = inspected[0].reason;
+      if (options.expectedSourceHashes) {
+        if (!error || typeof error !== "object") error = new Error(String(error));
+        error.apiData = { ...(error.apiData || {}), code: "ARTIFACT_SOURCE_UNVERIFIED" };
+      }
+      throw error;
+    }
+    sourcePayload = inspected[0].value;
+    if (requested.some((name) => !sourcePayload.files[name])) {
+      const error = new Error("来源 Worker 缺少批量同步文件；同步保持待处理。");
+      if (options.expectedSourceHashes) {
+        error.apiData = { code: "ARTIFACT_SOURCE_CHANGED" };
+        sourceVersionError = error;
+        return;
+      }
+      throw error;
+    }
+    if (options.expectedSourceHashes && requested.some(name => String(sourcePayload.files[name]?.sha256 || "").toLowerCase()
+        !== options.expectedSourceHashes[name].toLowerCase())) {
+      sourceVersionError = Object.assign(new Error("来源产物在传输前已变化，未同步旧版本。"), { apiData: { code: "ARTIFACT_SOURCE_CHANGED" } });
+      return;
+    }
+    if (inspected[1].status === "rejected") throw inspected[1].reason;
+    destinationPayload = inspected[1].value;
   }
   const sourceHashes = sourcePayload.files;
   const destinationHashes = destinationPayload.files;
@@ -2303,6 +2552,18 @@ async function syncServerToServerFpsyncCore(options = {}, progress) {
   progress.report({ message: changed.length
     ? "清单完成（" + inventoryMs + " ms）；跳过相同 " + unchangedFiles + "，目标缺失 " + missingFiles + "，内容不同 " + differentFiles + "；采用" + (compression === "none" ? "无压缩" : compression === "zstd" ? "zstd 压缩" : "gzip 压缩") + "流处理 " + changed.length + "/" + paths.length + " 个文件，共 " + planned.length + " 组"
     : `清单完成（${inventoryMs} ms）；${paths.length} 个文件均无需传输，准备校验…` });
+  if (changed.length) {
+    if (source.sshBinding) {
+      try { await assertBoundSshIdentity(source.sshBinding); }
+      catch (error) {
+        if (options.expectedSourceHashes && error && typeof error === "object") error.apiData = { code: "ARTIFACT_SOURCE_IDENTITY_CHANGED" };
+        throw error;
+      }
+    }
+    if (destination.sshBinding) await assertBoundSshIdentity(destination.sshBinding);
+    currentApiRequestContext()?.signal?.throwIfAborted();
+    currentApiRequestContext()?.assertCurrent?.();
+  }
   const streamStartedAt = Date.now();
   const partitions = await transferPartitionedTar(source, destination, changed, timeoutMs, (event) => {
     // Only a successfully exited, hash-verified receiver commits a whole group.
@@ -2346,6 +2607,9 @@ async function syncServerToServerFpsyncCore(options = {}, progress) {
     verification: "sha256", transport: "partitioned-tar", compression, singleStream: options.singleStream === true,
     directory, relativePath, timing, hashCache, compressionDecision, wireBytes, missingFiles, differentFiles, unchangedFiles,
     stagedSlotReclaim };
+  });
+  if (sourceVersionError) throw sourceVersionError;
+  return outcome;
   } catch (error) {
     // A blocked admission keeps its exact TRANSFER_STAGE_PENDING text (prefix untouched, release
     // bindings never parsed from text) and additionally carries the structured stage block so the
@@ -2535,6 +2799,29 @@ async function markHandoffReadyCore(options = {}) {
 
 async function uploadWorkspace(options = {}) {
   const localPath = resolveLocalWorkspacePath(options.localPath, "上传工作区");
+  if (!transferContext.getStore()?.operationId) {
+    const operationId = nextTransferId("upload-workspace");
+    try {
+      const target = resolveUploadSftp(localPath, options);
+      const origin = { method: "upload.workspace", kind: "workspace-upload", targetId: String(options.targetId || ""),
+        localPath, host: String(target?.host || ""), port: target?.port, remotePath: String(target?.remotePath || ""),
+        ...(target?.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding } : {}) };
+      const scope = workspaceUploadTransferScope(options, origin, operationId);
+      await beginTransferOperation(operationId, "", true, transferRequestKey("upload.workspace", options), undefined, scope, origin);
+      let controller;
+      try {
+        controller = createTransferController({ id: nextTransferId("workspace-upload-parent"), operation: "upload.workspace",
+          localPath, remotePath: target?.remotePath || "", host: target?.host || "", remoteMutation: true });
+        controller.operationId = operationId;
+        return await transferContext.run(controller, () => uploadWorkspace({ ...options, expectedTransferTarget: target }));
+      } finally { controller?.dispose(); await finishTransferOperation(operationId); }
+    } catch (error) {
+      if (options.apiMode) throw error;
+      const message = `上传工作区失败：${formatError(error)}`;
+      vscode.window.showErrorMessage(message);
+      return { ok: false, error: message };
+    }
+  }
   return withHostOperationLease("upload-workspace", "上传工作区", localPath, () => uploadWorkspaceCore(options));
 }
 
@@ -2552,11 +2839,32 @@ async function uploadWorkspaceCore(options = {}) {
     migrateLegacyCodeSyncState(localPath);
     const state = createCodeSyncState(sftp, options);
     const manifest = getManagedManifest(options.manifest);
-    const previousState = manifest && options.pruneManagedFiles !== false && options.transientManifest !== true
-      ? await readRemoteCodeManifest(sftp).catch(() => null)
-      : null;
+    let previousState = null;
+    if (manifest && options.transientManifest !== true) {
+      try {
+        previousState = await readRemoteCodeManifest(sftp);
+        if (previousState && (!previousState.manifest || typeof previousState.manifest !== "object"
+          || !previousState.manifest.files || typeof previousState.manifest.files !== "object" || Array.isArray(previousState.manifest.files)))
+          throw new Error("旧代码清单格式无效");
+        if (previousState && Object.keys(previousState.manifest.files).some(file => !isSafeRemoteManagedPath(file)))
+          throw new Error("旧代码清单包含无法安全核实的路径");
+      }
+      catch (error) {
+        const message = `无法读取远端旧代码清单，未上传或更改清单：${String(error?.message || error)}`;
+        if (!options.apiMode) void vscode.window.showWarningMessage(message);
+        return { ok: false, code: "MANAGED_MANIFEST_QUERY_FAILED", error: message, remotePath: remoteRoot };
+      }
+    }
     const previousManifest = previousState && typeof previousState === "object" ? previousState.manifest : null;
     const legacyManagedDir = previousState && typeof previousState === "object" ? previousState.legacyManagedDir : "";
+    const inManagedScope = file => managedCodePathInScope(file, options.managedScopePaths, options.managedExcludedPaths);
+    const stateManifest = manifest && previousManifest
+      ? { ...Object.fromEntries(Object.entries(previousManifest.files).filter(([file]) => !Object.hasOwn(manifest, file)
+        && (options.managedScopedManifest !== true && isIgnoredLocalPath(file, sftp.ignore) || !inManagedScope(file)))), ...manifest }
+      : manifest;
+    let missingManagedFiles = manifest && options.transientManifest !== true
+      ? getMissingManagedFiles(previousManifest, manifest, options.managedScopedManifest === true ? [] : sftp.ignore).filter(inManagedScope)
+      : [];
     let uploadStats;
     if (manifest) {
       const before = options.preComparedManifest === true
@@ -2575,11 +2883,49 @@ async function uploadWorkspaceCore(options = {}) {
     } else {
       uploadStats = await uploadAllLocalToRemote({ localPath, sftp, writeState: options.stateFileMode !== "virtual", pathConfirmed: true, options });
     }
-    const missingManagedFiles = manifest && options.pruneManagedFiles !== false && options.transientManifest !== true
-      ? getMissingManagedFiles(previousManifest, manifest, sftp.ignore)
-      : [];
-    const prune = await pruneRemoteMissingManagedFiles(sftp, missingManagedFiles);
-    if (options.transientManifest !== true) await writeRemoteCodeSyncState(sftp, state, options.manifest);
+    let missingQueryError = "";
+    let stateWritten = false;
+    if (missingManagedFiles.length) {
+      const requestedMissing = missingManagedFiles;
+      const node = { id: options.targetId || options.id || sftp.name || sftp.host, kind: "remote", host: sftp.host,
+        user: sftp.user || sftp.username, port: sftp.port, root: remoteRoot,
+        ...(sftp.sshBinding ? { sshBinding: sftp.sshBinding } : {}) };
+      try {
+        await withFileResourceLeases([fileResourceInput("核实旧代码路径", remoteRoot, missingManagedFiles, remoteResourceServer(sftp), "read")], async () => {
+          const remaining = [];
+          let observedRootIdentity;
+          for (const relativePath of missingManagedFiles) {
+            try {
+              const proof = await cleanupFileApi.inspect({ node, consumerRoot: localPath, target: { relativePath, type: "file" },
+                presenceOnly: true, allowMissing: true, observeExecutors: true });
+              const identity = proof?.rootIdentity;
+              if (!identity || identity.path !== path.posix.normalize(remoteRoot) || typeof identity.device !== "string" || typeof identity.inode !== "string"
+                || observedRootIdentity && JSON.stringify(identity) !== observedRootIdentity) throw new Error("远端项目根身份未核实或发生变化");
+              observedRootIdentity ||= JSON.stringify(identity);
+              if (proof?.ok !== true || proof.executorsChecked !== true || !Array.isArray(proof.executors)
+                || proof.executors.length || proof.target?.missing !== true || proof.target?.type !== "file"
+                || proof.target?.absolutePath !== path.posix.join(remoteRoot, relativePath)) remaining.push(relativePath);
+            } catch (error) {
+              missingQueryError ||= String(error?.message || error);
+              remaining.push(relativePath);
+            }
+          }
+          if (!remaining.length) {
+            await writeRemoteCodeSyncState(sftp, state, stateManifest);
+            stateWritten = true;
+          }
+          missingManagedFiles = remaining;
+        });
+      } catch (error) { missingQueryError ||= String(error?.message || error); missingManagedFiles = requestedMissing; }
+    }
+    if (missingManagedFiles.length) {
+      const message = `代码文件已上传，但远端旧文件尚待逐路径预览并两次确认清理或重新查询；同步未完成，清单更新未确认：${missingManagedFiles.slice(0, 20).join("、")}${missingQueryError ? `；查询或更新失败：${missingQueryError}` : ""}`;
+      if (!options.apiMode) void vscode.window.showWarningMessage(message);
+      return { ok: false, partial: true, code: "STALE_MANAGED_FILES_REVIEW_REQUIRED", error: message,
+        cleanupCandidates: missingManagedFiles, remotePath: remoteRoot, stats: uploadStats };
+    }
+    const prune = { deleted: 0 };
+    if (options.transientManifest !== true && !stateWritten) await writeRemoteCodeSyncState(sftp, state, stateManifest);
     if (options.stateFileMode !== "virtual") {
       writeLocalCodeSyncState(localPath, state);
     }
@@ -2613,7 +2959,7 @@ async function uploadWorkspaceCore(options = {}) {
 async function uploadManifestLocalFilesToRemote({ localPath, sftp, manifest, changedPaths, uploadOptions = {} }) {
   const uploadPlan = createManifestUploadPlan({ localPath, sftp, manifest, changedPaths });
   if (uploadPlan.fileCount > 0) {
-    return await runUploadWithProgress(uploadOptions, `上传受管理代码文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
+    return await runUploadWithProgress({ ...uploadOptions, localPath, sftp }, `上传受管理代码文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
         localPath,
         sftp,
         uploadPlan,
@@ -2741,7 +3087,14 @@ function resolveUploadSftp(localPath, options) {
   const remotePath = requestedRemotePath(options) || String(sharedServer.remotePath || sharedServer.remoteBase || existing.remotePath || "").replace(/\/+$/, "");
   const port = normalizeSshPort(server.sshPort || server.port || options.sshPort || options.port || existing.port, 22);
   const ignore = mergeIgnorePatterns(DEFAULT_IGNORES, FIXED_IGNORES);
-  return {
+  const sharedHost = firstNonEmpty(sharedServer.transferHost, sharedServer.resolvedHost, sharedServer.sftpHost, sharedServer.sshHost, sharedServer.host);
+  const sharedRoot = String(sharedServer.remotePath || sharedServer.remoteBase || "").replace(/\/+$/, "");
+  const taskObservationRoot = (sharedServer.source === "simple-experiment" && String(sharedHost).toLowerCase() === String(host).toLowerCase()
+    && normalizeSshPort(sharedServer.sshPort || sharedServer.port, 22) === port
+    && String(sharedServer.user || sharedServer.username || "").trim() === user
+    && sharedRoot.startsWith("/") ? path.posix.normalize(sharedRoot) : "")
+    || registeredTaskRoot({ host, username: user, port, remotePath });
+  const resolved = {
     ...existing,
     name: String(options.targetId || server.id || server.label || existing.name || host || "simple-sftp-target"),
     host,
@@ -2749,6 +3102,8 @@ function resolveUploadSftp(localPath, options) {
     port,
     username: user,
     remotePath,
+    taskObservationRoot,
+    taskObservationSocket: incomingServer.taskObservationSocket,
     uploadOnSave: false,
     downloadOnOpen: false,
     useTempFile: false,
@@ -2756,6 +3111,7 @@ function resolveUploadSftp(localPath, options) {
     connectTimeoutSeconds: resolvedConnectTimeoutSeconds(server.connectTimeoutSeconds),
     ignore,
   };
+  return { ...resolved, taskObservationRoots: registeredTaskRoots(resolved, ["."]) };
 }
 
 function requestedRemotePath(options = {}) {
@@ -2769,10 +3125,12 @@ function requestedRemotePath(options = {}) {
 }
 
 function assertTransferTargetUnchanged(expected, actual) {
-  const fields = ["host", "port", "username", "remotePath"];
+  const fields = ["host", "port", "username", "remotePath", "taskObservationRoot", "taskObservationSocket", "projectBoundTarget"];
   if (fields.some((field) => String(expected?.[field] || "") !== String(actual?.[field] || ""))) {
     throw new Error("上传目标在确认后发生变化，已阻止传输。");
   }
+  if (JSON.stringify(expected?.sshBinding) !== JSON.stringify(actual?.sshBinding)) throw new Error("上传 SSH 目标在确认后发生变化，已阻止传输。");
+  actual.taskObservationRoots = [...new Set([...(expected?.taskObservationRoots || []), ...(actual.taskObservationRoots || [])])];
 }
 
 function firstNonEmpty(...values) {
@@ -2945,6 +3303,16 @@ function getMissingManagedFiles(previous, manifest, ignorePatterns) {
     .sort((a, b) => a.localeCompare(b));
 }
 
+function managedCodePathInScope(file, scopePaths, excludedPaths) {
+  if (scopePaths !== undefined && (!Array.isArray(scopePaths) || scopePaths.some(item => !isSafeRemoteManagedPath(item))))
+    throw new Error("代码同步范围无效。");
+  if (excludedPaths !== undefined && (!Array.isArray(excludedPaths) || excludedPaths.some(item => !isSafeRemoteManagedPath(item))))
+    throw new Error("代码同步排除范围无效。");
+  const under = (value, scope) => value === scope || value.startsWith(scope + "/");
+  return (scopePaths === undefined || scopePaths.some(scope => under(file, scope)))
+    && !(excludedPaths || []).some(scope => under(file, scope));
+}
+
 async function readRemoteCodeManifest(sftp) {
   const remoteRoot = `${String(sftp.remotePath).replace(/\/+$/, "")}`;
   const managedDirs = [
@@ -2953,19 +3321,22 @@ async function readRemoteCodeManifest(sftp) {
   ];
   for (const managedDir of managedDirs) {
     const manifestPath = `${remoteRoot}/${managedDir.dir}/code_sync_manifest.json`;
-    const stdout = await runSsh(sftp, `if [ -f ${shellQuote(manifestPath)} ]; then cat ${shellQuote(manifestPath)}; fi`, 20000);
-    const text = String(stdout || "").trim();
-    if (text) {
+    const quoted = shellQuote(manifestPath);
+    const stdout = await runSsh(sftp, `if [ -L ${quoted} ]; then exit 74; elif [ -e ${quoted} ]; then printf 'PRESENT\n'; cat -- ${quoted}; else printf 'ABSENT\n'; fi`, 20000);
+    const text = String(stdout || "");
+    if (text === "ABSENT\n") continue;
+    if (text.startsWith("PRESENT\n")) {
       return {
-        manifest: JSON.parse(text),
+        manifest: JSON.parse(text.slice("PRESENT\n".length)),
         legacyManagedDir: managedDir.legacy ? managedDir.dir : "",
       };
     }
+    throw new Error("远端代码清单查询响应无效");
   }
   return null;
 }
 
-function inspectRemoteManagedFiles(sftp, manifest, timeoutMs) {
+async function inspectRemoteManagedFiles(sftp, manifest, timeoutMs) {
   const files = getManagedManifest(manifest);
   if (!files) throw new Error("代码 manifest 格式无效。");
   for (const [relativePath, item] of Object.entries(files)) {
@@ -3049,6 +3420,7 @@ async function writeRemoteCodeSyncState(sftp, state, manifest) {
 }
 
 function isSafeRemoteManagedPath(relativePath) {
+  if (typeof relativePath !== "string" || Buffer.from(relativePath, "utf8").toString("utf8") !== relativePath) return false;
   let normalized;
   try { normalized = sanitizeRelativeUploadPath(relativePath); }
   catch { return false; }
@@ -3667,16 +4039,94 @@ function getWorkspaceRoot(folder = getPrimaryWorkspaceFolder()) {
   return location ? location.hostPath : "";
 }
 
-async function withFileResourceLease(operation, project, paths, server, work) {
+function fileResourceInput(operation, project, paths, server, access) {
   if (process.platform !== "win32") throw new Error("SimpleSFTP 文件副作用必须由 Windows UI Extension Host 执行。");
   const targetProject = server === "local" ? path.resolve(project) : String(project).replace(/\/+$/, "");
   const resources = (paths.length ? paths : [targetProject]).map(target => ({
     server, project: targetProject, target: server === "local" ? path.resolve(targetProject, target) : (target.startsWith("/") ? target : targetProject + "/" + target),
+    ...(access === "read" ? { access } : {}),
   }));
-  return hostOperationLease.run({ pluginId: "simple-local.simple-sftp", workspaceUri: "file://" + targetProject,
-    hostProjectPath: targetProject, actionType: operation, actionLabel: operation, resources }, work);
+  return { pluginId: "simple-local.simple-sftp", workspaceUri: "file://" + targetProject,
+    hostProjectPath: targetProject, actionType: operation, actionLabel: operation, resources };
 }
-function remoteResourceServer(sftp) { return String(sftp.host).toLowerCase() + ":" + normalizeSshPort(sftp.port, 22); }
+async function withFileResourceLease(operation, project, paths, server, work) {
+  return withFileResourceLeases([fileResourceInput(operation, project, paths, server)], work);
+}
+async function withFileResourceLeases(inputs, work) {
+  const input = { ...inputs[0], resources: inputs.flatMap(item => item.resources) };
+  const controller = transferContext.getStore();
+  const operationId = String(controller?.operationId || "");
+  if (!operationId) {
+    if (!extensionContext?.globalState || !currentTransferApiInstanceId())
+      throw new Error("文件操作身份尚未就绪，未启动传输。");
+    const id = nextTransferId("file-operation");
+    const controller = createTransferController({ id: nextTransferId("file-operation-parent"), operation: input.actionType,
+      localPath: input.hostProjectPath, remotePath: "", host: "",
+      readObserver: ["读取同步范围", "读取代码范围", "读取项目清单", "读取同步文件"].includes(input.actionType)
+        && input.resources.every(resource => resource.access === "read"),
+      remoteMutation: input.resources.some(resource => resource.server !== "local" && resource.access !== "read") });
+    controller.operationId = id;
+    try { return await transferContext.run(controller, () => withFileResourceLeases(inputs, work)); }
+    finally { controller.dispose(); }
+  }
+  let row = operationId ? transferOperationLedger.get(operationId) : undefined;
+  const recovery = row?.recoveryContext?.params;
+  const consumerRoot = row?.origin?.localPath || row?.origin?.consumerRoot || row?.origin?.projectBinding?.localRoot
+    || recovery?.projectBinding?.localRoot || recovery?.consumerRoot || recovery?.localPath;
+  if (consumerRoot) input.consumerRoot = consumerRoot;
+  const originTargets = [...(Array.isArray(row?.origin?.targets) ? row.origin.targets : row?.origin ? [row.origin] : []),
+    recovery?.server, recovery?.sftp, recovery?.source, recovery?.destination].filter(Boolean);
+  const resolvedServers = new Set(originTargets.filter(target => target?.sshBinding).map(target => remoteResourceServer(target)));
+  for (const resource of input.resources) if (resolvedServers.has(resource.server)) resource.endpointResolved = true;
+  // Only the actual manifest upload lease may be borrowed under the narrow
+  // old-code-upload authorization. Other leases in the same operation keep
+  // their normal conflict rules.
+  if (input.actionType === "上传受管理代码文件" && row?.origin?.kind === "simpleexperiment-code") {
+    input.codeUploadOwner = { operationId, instanceId: row.operationInstanceId };
+    if (controller?.codeTakeoverKeys?.length) input.settlementKeys = controller.codeTakeoverKeys;
+    if (controller?.codeTakeoverOwners?.length) input.codeTakeoverOwners = controller.codeTakeoverOwners;
+  }
+  let created = false;
+  try { return await hostOperationLease.run(input, async () => {
+    if (!row) {
+      if (!extensionContext?.globalState || !currentTransferApiInstanceId())
+        throw new Error("文件操作身份尚未就绪，未启动传输。");
+      const requestKey = controller?.resourceRequestKey || crypto.createHash("sha256").update(JSON.stringify([operationId, input.resources])).digest("hex");
+      const remoteResources = input.resources.filter(resource => resource.server !== "local")
+        .map(resource => ({ server: resource.server, path: path.posix.normalize(resource.target),
+          ...(resource.access === "read" ? { access: "read" } : {}),
+          ...(resource.codeScope ? { codeScope: resource.codeScope } : {}) }));
+      const resourceScope = remoteResources.length
+        ? { stage: ["file-operation", input.hostProjectPath, operationId], resources: remoteResources,
+          readOnly: ["读取同步范围", "读取代码范围", "读取项目清单", "读取同步文件"].includes(input.actionType)
+            && input.resources.every(resource => resource.access === "read") } : undefined;
+      await beginTransferOperation(operationId, "", input.resources.some(resource => resource.server !== "local" && resource.access !== "read"), requestKey, controller?.resourceRecoveryContext, resourceScope);
+      row = transferOperationLedger.get(operationId); created = true;
+    }
+    const key = "transfer:" + operationId + ":" + crypto.randomUUID();
+    let admitted = false;
+    if (row) { (row.resourceLeaseKeys ||= []).push(key); await persistTransferOperationLedger(); }
+    try {
+      const result = await hostOperationLease.runPendingTransfer(key, input, work, () => { admitted = true; });
+      await hostOperationLease.resolvePendingTransfer(key, operationId);
+      if (row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(); }
+      return result.value;
+    } catch (error) {
+      // Closing the local client does not prove a remote reader or writer has exited.
+      const provenStopped = row && !input.resources.some(resource => resource.server !== "local") &&
+        !row.outcomeUnknown && transferOperationResourceCount(operationId) === 0;
+      if (admitted && provenStopped) await hostOperationLease.resolvePendingTransfer(key, operationId);
+      if ((!admitted || provenStopped) && row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(); }
+      if (admitted && row && !provenStopped) markTransferOperationUnknown(operationId,
+        "文件操作未取得明确结束回执，保留目标范围直到核实退出：" + String(error?.message || error));
+      throw error;
+    }
+  }); } finally {
+    if (created) await finishTransferOperation(operationId);
+    else if (row) await settleTransferOperation(row);
+  }
+}
+function remoteResourceServer(sftp) { return String(sftp.sshBinding?.hostname || sftp.host).toLowerCase() + ":" + normalizeSshPort(sftp.port, 22); }
 
 async function withHostOperationLease(actionType, actionLabel, localPath, operation) {
   if (process.platform !== "win32") {
@@ -3780,7 +4230,8 @@ function transferPathConfirmationKey(localPath, sftp) {
   const remote = String(sftp && sftp.remotePath || "").replace(/\/+$/, "");
   const host = String(sftp && sftp.host || "").trim().toLowerCase();
   const port = normalizeSshPort(sftp && sftp.port, 22);
-  return `${local}|${host}:${port}|${remote}`;
+  const account = sftp?.projectBoundTarget ? `|account:${String(sftp.username || "")}` : "";
+  return `${local}|${host}:${port}|${remote}${account}`;
 }
 
 function refreshConnectTimeoutFromConfig() {
@@ -3975,7 +4426,7 @@ function loadTransferOperationLedger() {
   transferLedgerLoaded = true;
   const saved = extensionContext?.globalState?.get(TRANSFER_OPERATION_STATE, []);
   if (!Array.isArray(saved)) return;
-  for (const row of saved.slice(-MAX_TRANSFER_OPERATIONS)) {
+  for (const row of saved) {
     if (!row || typeof row.operationId !== "string" || typeof row.operationInstanceId !== "string") continue;
     const normalized = {
       operationId: row.operationId,
@@ -3985,16 +4436,19 @@ function loadTransferOperationLedger() {
       settledAt: row.status === "settled" ? String(row.settledAt || "") : "",
       cancelRequestedAt: String(row.cancelRequestedAt || ""),
       reason: String(row.reason || ""),
-      remoteMutation: row.remoteMutation === true,
+      remoteMutation: row.remoteMutation === true ? true : row.remoteMutation === false ? false : undefined,
       requestKey: String(row.requestKey || ""),
       recoveryContext: row.recoveryContext,
+      origin: row.origin,
+      transferScope: row.transferScope,
       recovery: row.recovery,
+      resourceLeaseKeys: Array.isArray(row.resourceLeaseKeys) ? row.resourceLeaseKeys.slice() : row.resourceLeaseKeys === undefined ? [] : [row.resourceLeaseKeys],
       requestDone: false,
       outcomeUnknown: row.status !== "settled",
       persisted: row.status === "settled",
       settling: false,
     };
-    if (normalized.status !== "settled" || Date.now() - Date.parse(normalized.settledAt || "") < SETTLED_TRANSFER_TTL_MS)
+    if (normalized.status !== "settled" || normalized.resourceLeaseKeys.length || Date.now() - Date.parse(normalized.settledAt || "") < SETTLED_TRANSFER_TTL_MS)
       transferOperationLedger.set(normalized.operationId, normalized);
   }
 }
@@ -4002,19 +4456,19 @@ function loadTransferOperationLedger() {
 function pruneTransferOperationLedger() {
   const now = Date.now();
   for (const [id, row] of transferOperationLedger) {
-    if (row.status === "settled" && row.persisted && now - Date.parse(row.settledAt || "") >= SETTLED_TRANSFER_TTL_MS)
+    if (row.status === "settled" && row.persisted && !row.resourceLeaseKeys?.length && now - Date.parse(row.settledAt || "") >= SETTLED_TRANSFER_TTL_MS)
       transferOperationLedger.delete(id);
   }
   while (transferOperationLedger.size >= MAX_TRANSFER_OPERATIONS) {
-    const settledId = [...transferOperationLedger].find(([, row]) => row.status === "settled" && row.persisted)?.[0];
-    if (!settledId) throw new Error("SimpleSFTP 有过多尚未确认退出的传输，未启动新传输。");
+    const settledId = [...transferOperationLedger].find(([, row]) => row.status === "settled" && row.persisted && !row.resourceLeaseKeys?.length)?.[0];
+    if (!settledId) break;
     transferOperationLedger.delete(settledId);
   }
 }
 
 function persistTransferOperationLedger() {
   const context = extensionContext;
-  const rows = [...transferOperationLedger.values()].slice(-MAX_TRANSFER_OPERATIONS).map(({ requestDone, outcomeUnknown, persisted, settling, ...row }) => row);
+  const rows = [...transferOperationLedger.values()].map(({ requestDone, outcomeUnknown, persisted, settling, ...row }) => row);
   transferLedgerWrite = transferLedgerWriter.enqueue({ context, rows });
   return transferLedgerWrite;
 }
@@ -4028,14 +4482,250 @@ function transferRequestKey(method, params) {
     targetId: params.targetId || params.serverId || "",
     host: params.host || "",
     server: params.server && { id: params.server.id, name: params.server.name, host: params.server.host, remotePath: params.server.remotePath, port: params.server.port, username: params.server.username },
-    source: params.source && { id: params.source.id, host: params.source.host, remotePath: params.source.remotePath, port: params.source.port, username: params.source.username },
-    destination: params.destination && { id: params.destination.id, host: params.destination.host, remotePath: params.destination.remotePath, port: params.destination.port, username: params.destination.username },
+    source: params.source && { id: params.source.id, host: params.source.host, remotePath: params.source.remotePath, port: params.source.port, username: params.source.projectBoundTarget === true ? (params.source.user || params.source.username || "") : params.source.username,
+      ...(params.source.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.source.taskObservationRoot, sshBinding: params.source.sshBinding } : {}) },
+    destination: params.destination && { id: params.destination.id, host: params.destination.host, remotePath: params.destination.remotePath, port: params.destination.port, username: params.destination.projectBoundTarget === true ? (params.destination.user || params.destination.username || "") : params.destination.username,
+      ...(params.destination.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.destination.taskObservationRoot, sshBinding: params.destination.sshBinding } : {}) },
     target: params.target && { id: params.target.id, host: params.target.host, remotePath: params.target.remotePath, port: params.target.port, username: params.target.username },
   };
   return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
-async function beginTransferOperation(operationId, requestedInstanceId, remoteMutation, requestKey, recoveryContext) {
+function fpsyncTransferScope(method, params) {
+  if (!["sync.serverToServerFpsync", "sync.serverToServerBatch"].includes(method) && !(method === "sync.serverToServer" && params.deleteOnly !== true)) return undefined;
+  const source = directSyncTarget(params.source, "来源"), destination = directSyncTarget(params.destination, "目标");
+  const paths = params.directory === true || method === "sync.serverToServer" ? [directSyncRelativePath(params.relativePath)]
+    : [...new Set((Array.isArray(params.relativePaths) ? params.relativePaths : []).map(directSyncRelativePath))];
+  if (!paths.length || paths.length > 5000) throw new Error("批量同步需要 1–5000 个项目内文件路径。");
+  const server = target => remoteResourceServer(target);
+  return { stage: [server(destination), path.posix.normalize(destination.remotePath), stagedLogicalKey(destination.remotePath, [], params)],
+    resources: [source, destination].flatMap((target, index) => paths.map(relative => ({ server: server(target),
+      path: path.posix.join(target.remotePath, relative), ...(index === 0 ? { access: "read" } : {}) }))) };
+}
+
+// Explicit uploads have no shared staging slot: bind admission to the exact
+// destination files, while retaining the legacy broad guard for old receipts.
+function uploadFilesTransferScope(method, params) {
+  if (method !== "upload.files") return undefined;
+  const localBase = resolveLocalWorkspacePath(params.localBase || params.localPath, "上传指定文件");
+  const sftp = resolveUploadSftp(localBase, params);
+  const paths = (Array.isArray(params.files) ? params.files : []).map(item => {
+    const raw = typeof item === "string" ? item : String(item && (item.localPath || item.path) || "");
+    const localFile = resolveUploadFilePath(raw);
+    return sanitizeRelativeUploadPath(typeof item === "string" ? path.basename(localFile) : (item.remoteName || item.relativePath || path.basename(localFile)));
+  });
+  if (params.manifest) paths.push("runtime_manifest.json");
+  return uploadFilesScopeForPaths(sftp, paths);
+}
+function uploadFilesScopeForPaths(sftp, paths) {
+  const root = path.posix.normalize(String(sftp?.remotePath || ""));
+  if (!sftp?.host || !root.startsWith("/")) return undefined;
+  const unique = [...new Set(paths)].sort();
+  if (!unique.length) return undefined;
+  const server = remoteResourceServer(sftp);
+  return { stage: [server, root, "upload-files:" + crypto.createHash("sha256").update(JSON.stringify(unique)).digest("hex")],
+    resources: unique.map(file => ({ server, path: path.posix.join(root, file) })) };
+}
+
+function workspaceUploadTransferScope(params, origin, operationId) {
+  if (!origin?.host || !origin.remotePath) return undefined;
+  const root = path.posix.normalize(origin.remotePath), server = remoteResourceServer(origin);
+  if (!root.startsWith("/") || root === "/") return undefined;
+  // A persistent manifest can inspect old managed paths before updating the
+  // shared state; only the transient mode has an exact, frozen file list.
+  const manifest = params.transientManifest === true && getManagedManifest(params.manifest);
+  const paths = manifest ? Object.keys(manifest).map(file => {
+    const relative = sanitizeRelativeUploadPath(file);
+    if (!isSafeRemoteManagedPath(relative)) throw new Error("不安全的受管理代码路径：" + relative);
+    return relative;
+  }) : [];
+  const targets = paths.length ? [...new Set(paths)].sort().map(file => path.posix.join(root, file)) : [root];
+  return { stage: [server, root, "workspace:" + operationId], resources: targets.map(target => ({ server, path: target })) };
+}
+
+function disjointTransferScopes(left, right) {
+  const valid = scope => scope && Array.isArray(scope.stage) && scope.stage.length === 3
+    && scope.stage.every(value => typeof value === "string" && value.length > 0)
+    && Array.isArray(scope.resources) && scope.resources.length > 0 && scope.resources.every(item => item
+      && typeof item.server === "string" && item.server && typeof item.path === "string"
+      && item.path.startsWith("/") && item.path !== "/" && path.posix.normalize(item.path) === item.path);
+  if (!valid(left) || !valid(right) || JSON.stringify(left.stage) === JSON.stringify(right.stage)) return false;
+  const groups = new Map();
+  for (const resource of right.resources) {
+    if (!groups.has(resource.server)) groups.set(resource.server, new Set());
+    groups.get(resource.server).add(resource.path);
+  }
+  const sorted = new Map([...groups].map(([server, paths]) => [server, [...paths].sort()]));
+  return !left.resources.some(resource => {
+    const paths = groups.get(resource.server);
+    if (!paths) return false;
+    let parent = resource.path;
+    while (parent !== "/") {
+      if (paths.has(parent)) return true;
+      parent = path.posix.dirname(parent);
+    }
+    const prefix = resource.path + "/", ordered = sorted.get(resource.server);
+    let low = 0, high = ordered.length;
+    while (low < high) { const middle = (low + high) >>> 1; if (ordered[middle] < prefix) low = middle + 1; else high = middle; }
+    return ordered[low]?.startsWith(prefix) === true;
+  });
+}
+
+function unresolvedEndpointOverlap(oldScope, oldOrigin, newScope, newOrigin, oldRecovery) {
+  const entries = origin => Array.isArray(origin?.targets) ? origin.targets : origin ? [origin] : [];
+  const oldTargets = [...entries(oldOrigin), oldRecovery?.params?.source, oldRecovery?.params?.destination, oldRecovery?.params?.server].filter(Boolean);
+  const newTargets = entries(newOrigin);
+  if (!newTargets.some(target => target?.sshBinding) || !oldScope?.resources || !newScope?.resources) return undefined;
+  const boundServers = new Set(oldTargets.filter(target => target?.sshBinding)
+    .map(target => remoteResourceServer(target)));
+  const currentBoundServers = new Set(newTargets.filter(target => target?.sshBinding).map(target => remoteResourceServer(target)));
+  const projectKey = value => {
+    const raw = String(value || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    return /^[a-z]:\//i.test(raw) ? raw.toLowerCase() : raw;
+  };
+  const oldProject = projectKey(oldOrigin?.localPath || oldOrigin?.consumerRoot || oldOrigin?.projectBinding?.localRoot
+    || oldRecovery?.params?.projectBinding?.localRoot || oldRecovery?.params?.consumerRoot || oldRecovery?.params?.localPath);
+  const newProject = projectKey(newOrigin?.localPath || newOrigin?.consumerRoot || newOrigin?.projectBinding?.localRoot);
+  const sameProject = Boolean(oldProject && newProject && oldProject === newProject);
+  const rawEndpoint = target => {
+    const host = String(target?.sshBinding?.alias || target?.host || "").trim().toLowerCase();
+    const port = normalizeSshPort(target?.sshBinding?.requestedPort || target?.port, 22);
+    return host ? `${host}:${port}` : "";
+  };
+  for (const old of oldScope.resources) {
+    if (boundServers.has(old.server) || typeof old.path !== "string") continue;
+    for (const current of newScope.resources) {
+      if (!currentBoundServers.has(current.server) || typeof current.path !== "string") continue;
+      if (old.access === "read" && current.access === "read") continue;
+      if (!(old.path === current.path || old.path.startsWith(current.path + "/") || current.path.startsWith(old.path + "/"))) continue;
+      const prior = oldTargets.filter(target => target.host && remoteResourceServer(target) === old.server);
+      const next = newTargets.filter(target => target.sshBinding && remoteResourceServer(target) === current.server);
+      const sameRawEndpoint = prior.some(left => next.some(right => rawEndpoint(left) && rawEndpoint(left) === rawEndpoint(right)));
+      if (sameProject || sameRawEndpoint) return old;
+    }
+  }
+  return undefined;
+}
+
+// Older receipts may lack per-file scopes but still bind the actual remote
+// roots. Those roots remain the narrowest known conflicting range until the
+// old operation is settled or its existing code-upload takeover is authorized.
+function retainedTransferScope(row) {
+  if (row.transferScope) return row.transferScope;
+  const readSource = READ_ONLY_SETTLEMENT_METHODS.includes(row.recoveryContext?.method) ? row.recoveryContext?.params?.source : undefined;
+  if (!row.origin && !readSource) return undefined;
+  if (!row.remoteMutation && !readSource && !["upload.workspace", "sync.serverToServer", "sync.serverToServerFpsync"].includes(row.origin?.method)) return undefined;
+  const candidates = readSource ? [readSource] : Array.isArray(row.origin?.targets) ? row.origin.targets : [row.origin];
+  if (!candidates.length) return undefined;
+  const resources = candidates.map(target => {
+    const raw = String(target?.remotePath || "");
+    const root = path.posix.normalize(raw);
+    if (!target?.host || !root.startsWith("/") || root === "/" || /[\\\x00-\x1f]/.test(raw)) return undefined;
+    return { server: remoteResourceServer(target), path: root };
+  });
+  // A multi-target receipt is only scoped when every target is identifiable.
+  if (resources.some(resource => !resource)) return undefined;
+  return { stage: [resources[0].server, resources[0].path, "retained:" + row.operationId], resources };
+}
+
+function codeTakeoverManifest(manifest) {
+  const managed = getManagedManifest(manifest);
+  if (!managed) throw new Error("代码覆盖清单无效。");
+  const entries = Object.keys(managed).sort().map(file => {
+    const relative = sanitizeRelativeUploadPath(file);
+    if (relative !== file || !isSafeRemoteManagedPath(relative)) throw new Error("代码覆盖路径无效：" + file);
+    return [relative, managed[file]];
+  });
+  if (!entries.length) throw new Error("代码覆盖清单为空。");
+  return entries;
+}
+
+async function confirmCodeTakeover(params = {}) {
+  loadTransferOperationLedger();
+  const manifest = codeTakeoverManifest(params.manifest);
+  const requested = Array.isArray(params.records) ? params.records : [];
+  if (!requested.length) throw new Error("缺少待确认的旧代码上传。");
+  const records = new Map();
+  for (const item of requested) {
+    const row = transferOperationLedger.get(String(item?.operationId || ""));
+    if (!row || row.status === "settled" || row.origin?.method !== "upload.workspace"
+        || row.origin?.kind !== "simpleexperiment-code" || !row.origin.targetId || !row.origin.localPath
+        || !row.origin.host || !row.origin.remotePath || row.operationInstanceId !== item.operationInstanceId
+        || row.startedAt !== item.startedAt)
+      throw new Error("待确认的旧上传身份或目标已变化，未批准覆盖。");
+    if ([row.operationId, row.operationInstanceId, row.startedAt, row.origin.targetId, row.origin.localPath, row.origin.host, row.origin.remotePath]
+        .some(value => /[\x00-\x1f\x7f]/.test(String(value))) || !row.origin.remotePath.startsWith("/")
+        || row.origin.remotePath === "/" || path.posix.normalize(row.origin.remotePath) !== row.origin.remotePath)
+      throw new Error("待确认的旧上传目标无效，未批准覆盖。");
+    records.set(row.operationId, JSON.stringify([row.operationInstanceId, row.startedAt, row.origin]));
+  }
+  const detail = [...records.keys()].flatMap(id => {
+    const row = transferOperationLedger.get(id), origin = row.origin;
+    return [`旧操作 ${id}｜实例 ${row.operationInstanceId}｜开始 ${row.startedAt || "未知"}`,
+      `本机 ${origin.localPath}｜目标 ${origin.targetId} ${origin.projectBoundTarget ? (origin.username || "SSH 配置用户") + "@" : ""}${origin.host}:${origin.port} ${origin.remotePath}`,
+      ...(origin.sshBinding ? [`有效服务器 ${origin.sshBinding.user}@${origin.sshBinding.hostname}:${origin.sshBinding.port}｜认证来源：本机 OpenSSH 配置（${[...new Set(origin.sshBinding.authentication.map(([key]) => key))].join("、") || "默认"}）`] : []),
+      ...manifest.map(([file]) => "  " + JSON.stringify(path.posix.join(origin.remotePath, file)))];
+  }).join("\n");
+  const answer = await vscode.window.showWarningMessage("旧代码上传尚未确认退出，是否覆盖所列文件？",
+    { modal: true, detail: detail + "\n覆盖不代表旧执行器已经退出或代码已就绪。" }, "覆盖并继续", "取消");
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
+  if (extensionDeactivating) throw new Error("SimpleSFTP 正在停用，未批准覆盖。");
+  if (answer !== "覆盖并继续") return { ok: true, approved: false };
+  for (const [id, binding] of records) {
+    const row = transferOperationLedger.get(id);
+    if (!row || row.status === "settled" || JSON.stringify([row.operationInstanceId, row.startedAt, row.origin]) !== binding)
+      throw new Error("确认期间旧上传身份已变化，未批准覆盖。");
+  }
+  for (const [previousToken, previous] of codeTakeoverApprovals) {
+    for (const id of records.keys()) previous.records.delete(id);
+    if (!previous.records.size) codeTakeoverApprovals.delete(previousToken);
+  }
+  const token = crypto.randomUUID();
+  codeTakeoverApprovals.set(token, { manifest: JSON.stringify(manifest), records });
+  return { ok: true, approved: true, token };
+}
+
+function validatedCodeTakeover(params, origin) {
+  if (params._codeTakeover === undefined) return { ids: [], keys: [], owners: [] };
+  if (origin?.kind !== "simpleexperiment-code" || params.transientManifest !== true
+      || !params.manifest || typeof params.manifest !== "object" || Array.isArray(params.manifest)
+      || !Array.isArray(params._codeTakeover) || !params._codeTakeover.length)
+    throw new Error("代码覆盖范围或身份无效，未启动上传。");
+  loadTransferOperationLedger();
+  const ids = [], keys = [], owners = [], localKey = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+  const approval = codeTakeoverApprovals.get(String(params._codeTakeoverApproval || ""));
+  const manifest = JSON.stringify(codeTakeoverManifest(params.manifest));
+  for (const item of params._codeTakeover) {
+    const row = transferOperationLedger.get(String(item?.operationId || ""));
+    if (!row || row.status === "settled" || !row.operationInstanceId || row.operationInstanceId !== item.operationInstanceId
+        || row.startedAt !== item.startedAt || ids.includes(row.operationId) || row.origin?.kind !== "simpleexperiment-code"
+        || !origin.targetId || row.origin.targetId !== origin.targetId
+        || row.origin.method !== "upload.workspace" || localKey(row.origin.localPath) !== localKey(origin.localPath)
+        || String(row.origin.host).toLowerCase() !== String(origin.host).toLowerCase()
+        || Number(row.origin.port) !== Number(origin.port) || row.origin.remotePath !== origin.remotePath
+        || ((origin.projectBoundTarget || row.origin.projectBoundTarget)
+          && (origin.projectBoundTarget !== row.origin.projectBoundTarget || row.origin.username !== origin.username
+            || JSON.stringify(row.origin.sshBinding) !== JSON.stringify(origin.sshBinding))))
+      throw new Error("旧代码上传身份或目标已变化，未启动覆盖。");
+    const at = Date.parse(row.startedAt), now = Date.now(), age = now - at;
+    if (!(Number.isFinite(at) && at > 0 && at <= now && age > 3 * 60 * 60 * 1000)
+        && (!approval || approval.manifest !== manifest || approval.records.get(row.operationId) !== JSON.stringify([row.operationInstanceId, row.startedAt, row.origin])))
+      throw new Error("旧代码上传未取得本轮覆盖确认，未启动上传。");
+    const rowKeys = row.resourceLeaseKeys || [];
+    if (!Array.isArray(rowKeys) || rowKeys.some(key => !hostOperationLease.validPendingTransferKey(row.operationId, key)))
+      throw new Error("旧代码上传资源身份无效，未启动覆盖。");
+    ids.push(row.operationId); keys.push(...rowKeys);
+    owners.push({ operationId: row.operationId, instanceId: row.operationInstanceId });
+  }
+  if (approval) {
+    for (const id of ids) approval.records.delete(id);
+    if (!approval.records.size) codeTakeoverApprovals.delete(String(params._codeTakeoverApproval));
+  }
+  return { ids, keys, owners };
+}
+
+async function beginTransferOperation(operationId, requestedInstanceId, remoteMutation, requestKey, recoveryContext, transferScope, origin, codeTakeoverIds = []) {
   if (extensionDeactivating) throw new Error("SimpleSFTP 正在停用，未启动新传输。");
   loadTransferOperationLedger();
   pruneTransferOperationLedger();
@@ -4046,22 +4736,31 @@ async function beginTransferOperation(operationId, requestedInstanceId, remoteMu
     throw new Error("SimpleSFTP 实例已变化，未启动旧身份传输。");
   if (transferOperationLedger.has(id)) throw new Error("SimpleSFTP 请求身份已使用，未重复启动传输。");
   const targetKey = /^[a-f0-9]{64}$/i.test(String(requestKey || "")) ? String(requestKey).toLowerCase() : transferRequestKey("unknown", {});
-  // Live metadata readers have no local output or remote writer to serialize.
-  // Sharing a Worker/root does not make different Plan checks a user retry.
-  // Keep the stable target key for reconciliation of unknown/older receipts.
+  // Independent metadata reads can coexist with an older unknown reader;
+  // both receipts retain their own identity and path protection.
   const metadataMethods = ["sync.projectInventory", "sync.projectTree", "sync.projectFileStats"];
   const concurrentMetadataRead = (row) => remoteMutation === false && row.remoteMutation === false
-    && metadataMethods.includes(recoveryContext?.method) && row.recoveryContext?.method === recoveryContext.method
-    && row.operationInstanceId === instanceId && !row.outcomeUnknown && !row.cancelRequestedAt
-    && ["running", "draining"].includes(row.status);
-  const blocker = [...transferOperationLedger.values()].find((row) => (row.status !== "settled" || !row.persisted)
-    && row.requestKey === targetKey && !concurrentMetadataRead(row));
+    && metadataMethods.includes(recoveryContext?.method) && row.recoveryContext?.method === recoveryContext.method;
+  const blocker = [...transferOperationLedger.values()].find((row) => {
+    if (codeTakeoverIds.includes(row.operationId) || row.status === "settled" && row.persisted && !row.resourceLeaseKeys?.length || concurrentMetadataRead(row)) return false;
+    const retained = retainedTransferScope(row);
+    const remoteReadOnly = scope => scope?.readOnly === true && Array.isArray(scope.resources) && scope.resources.length > 0
+      && scope.resources.every(resource => resource?.access === "read");
+    if (remoteMutation === false && row.remoteMutation === false && remoteReadOnly(transferScope) && remoteReadOnly(retained)) return false;
+    // A receipt without a usable range is not a new global lock. Preserve the
+    // original request-key fence for retries of that exact operation below.
+    return Boolean(unresolvedEndpointOverlap(retained, row.origin, transferScope, origin, row.recoveryContext)) ||
+      (row.requestKey === targetKey || retained && transferScope) && !disjointTransferScopes(retained, transferScope);
+  });
   if (blocker) {
-    const error = new Error("相同传输目标仍有未确认的旧请求，未启动并发传输。");
+    const unresolved = unresolvedEndpointOverlap(retainedTransferScope(blocker), blocker.origin, transferScope, origin, blocker.recoveryContext);
+    const error = new Error(unresolved
+      ? `未确认的旧请求：传输 ${blocker.operationId} 的 ${unresolved.server} ${unresolved.path} 与本次范围重叠；旧端点未解析，无法证明独立。请核实原传输结束后重试。`
+      : `未确认的旧请求 ${blocker.operationId}：传输目标与本次范围重叠或尚未核实，未启动并发传输。`);
     error.apiData = { blockedOperationId: blocker.operationId, operationInstanceId: blocker.operationInstanceId, notStarted: true };
     throw error;
   }
-  const row = { operationId: id, operationInstanceId: instanceId, requestKey: targetKey, recoveryContext, status: "running", startedAt: new Date().toISOString(), settledAt: "", cancelRequestedAt: "", reason: "", remoteMutation: remoteMutation === true, requestDone: false, outcomeUnknown: false, persisted: false, settling: false };
+  const row = { operationId: id, operationInstanceId: instanceId, requestKey: targetKey, recoveryContext, transferScope, origin, status: "running", startedAt: new Date().toISOString(), settledAt: "", cancelRequestedAt: "", reason: "", remoteMutation: remoteMutation === true, requestDone: false, outcomeUnknown: false, persisted: false, settling: false };
   transferOperationLedger.set(id, row);
   try { await persistTransferOperationLedger(); row.persisted = true; }
   catch (error) {
@@ -4079,7 +4778,8 @@ function transferOperationResourceCount(operationId) {
 }
 
 async function settleTransferOperation(row) {
-  if (!row || !row.requestDone || row.status === "settled" || row.outcomeUnknown || row.settling || transferOperationResourceCount(row.operationId) > 0) return;
+  if (!row || !row.requestDone || row.status === "settled" || row.outcomeUnknown || row.settling ||
+      row.resourceLeaseKeys?.length || transferOperationResourceCount(row.operationId) > 0) return;
   const hasLiveController = [...activeTransfers.values()].some((transfer) => transfer.operationId === row.operationId);
   const hasLiveUpload = activeUploadOperations.has(row.operationId);
   if (hasLiveController || hasLiveUpload) return;
@@ -4142,17 +4842,62 @@ async function maybeSettleTransferOperation(operationId) {
   try { await settleTransferOperation(row); } catch { /* Keep outcome unknown and fail closed. */ }
 }
 
-async function listTransferOperationState() {
+async function listTransferOperationState(options = {}) {
   loadTransferOperationLedger();
-  await transferLedgerWrite.catch(() => undefined);
-  const rows = [...transferOperationLedger.values()].slice(-MAX_TRANSFER_OPERATIONS).map((row) => ({
-    operationId: row.operationId, operationInstanceId: row.operationInstanceId, status: row.status,
-    startedAt: row.startedAt, settledAt: row.settledAt || undefined, reason: row.reason || undefined,
-    recovery: row.recovery,
+  let ledgerError = false;
+  await transferLedgerWrite.catch(() => { ledgerError = true; });
+  const saved = options.includeScopes === true ? extensionContext?.globalState?.get(TRANSFER_OPERATION_STATE, []) : undefined;
+  let scopeComplete = options.includeScopes === true && !ledgerError && Array.isArray(saved) && saved.every(row => row && typeof row === "object" && !Array.isArray(row));
+  let leases = [];
+  if (options.includeScopes === true && ([...transferOperationLedger.values()].some(row => row.resourceLeaseKeys?.length)
+      || Array.isArray(saved) && saved.some(row => Array.isArray(row?.resourceLeaseKeys) && row.resourceLeaseKeys.length))) try {
+    const state = await hostOperationLease.inspect(); if (!Array.isArray(state?.records)) throw new Error("RESOURCE_STATE_UNKNOWN"); leases = state.records;
+  }
+  catch { scopeComplete = false; }
+  const pendingScopes = options.includeScopes !== true ? [] : [...transferOperationLedger.values()].filter(row =>
+    !(row.status === "settled" && row.persisted && !row.resourceLeaseKeys?.length)).flatMap(row => {
+      const keys = row.resourceLeaseKeys || [];
+      if (keys.some(key => !hostOperationLease.validPendingTransferKey(row.operationId, key)))
+        return [{ operationId: row.operationId, resources: undefined, origin: row.origin }];
+      const declared = retainedTransferScope(row);
+      if (declared?.resources?.length) return [{ operationId: row.operationId, resources: declared.resources, origin: row.origin }];
+      const records = keys.map(key => hostOperationLease.validPendingTransferKey(row.operationId, key)
+        ? leases.find(lease => lease.pendingTransfer === true && lease.leaseId === key) : undefined);
+      if (row.requestDone === true && keys.length && records.every(lease => lease && Array.isArray(lease.resources) && lease.resources.length
+          && lease.resources.every(resource => typeof resource?.server === "string" && resource.server))) {
+        const resources = records.flatMap(lease => lease.resources).filter(resource => resource.server !== "local")
+          .map(resource => ({ server: resource.server, path: resource.target,
+            ...(resource.access === "read" ? { access: "read", ...(resource.codeScope ? { codeScope: resource.codeScope } : {}) } : {}) }));
+        return resources.length ? [{ operationId: row.operationId, resources, origin: row.origin }] : [];
+      }
+      return [{ operationId: row.operationId, resources: undefined, origin: row.origin }];
+    });
+  if (Array.isArray(saved)) for (const row of saved) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    // 另一窗口可能更新同一实例；内存里的终态不能覆盖持久化的未结算范围。
+    if (typeof row.operationId === "string" && typeof row.operationInstanceId === "string"
+        && row.status === "settled" && (row.resourceLeaseKeys === undefined || Array.isArray(row.resourceLeaseKeys) && !row.resourceLeaseKeys.length)) continue;
+    const keys = row.resourceLeaseKeys;
+    const invalidKeys = keys !== undefined && (!Array.isArray(keys) || keys.some(key =>
+      typeof row.operationId !== "string" || !hostOperationLease.validPendingTransferKey(row.operationId, key)));
+    pendingScopes.push({ operationId: typeof row.operationId === "string" ? row.operationId : "未知",
+      resources: invalidKeys ? undefined : retainedTransferScope(row)?.resources, origin: row.origin });
+  }
+  if (options.includeScopes === true) for (const operation of activeUploadOperations.values()) {
+    if (!transferOperationLedger.has(operation.id))
+      pendingScopes.push({ operationId: operation.id, resources: undefined, origin: operation.origin });
+  }
+  const rows = [...transferOperationLedger.values()].map((row) => ({
+    operationId: row.operationId, operationInstanceId: row.operationInstanceId, requestKey: row.requestKey,
+    status: row.status === "settled" && row.resourceLeaseKeys?.length ? "outcomeUnknown" : row.status,
+    startedAt: row.startedAt, settledAt: row.settledAt || undefined,
+    reason: row.status === "settled" && row.resourceLeaseKeys?.length ? "执行退出已记录，资源登记仍待核实。" : row.reason || undefined,
+    recovery: row.recovery, origin: row.origin,
     childCount: transferOperationResourceCount(row.operationId),
   }));
   return {
     instanceId: currentTransferApiInstanceId(),
+    scopeProjectionVersion: 1, scopeComplete, pendingScopes,
     operations: [...activeUploadOperations.values(), ...rows.filter((row) => row.status !== "settled").map((row) => ({ id: row.operationId, ...row }))],
     settledOperations: rows.filter((row) => row.status === "settled" && row.settledAt && transferOperationLedger.get(row.operationId)?.persisted),
   };
@@ -4729,12 +5474,15 @@ function createLocalApiMethods() {
       });
       return result;
     },
-    "transfers.list": async () => {
-      const operationState = await listTransferOperationState();
-      // 仍是只读路由：只在内存上算一次守卫同款投影，不加租约、不连远端、不写队列。
-      return { ok: true, instanceId: operationState.instanceId, transfers: listActiveTransfers(), operations: operationState.operations,
+    "transfers.list": async (params = {}) => {
+      const operationState = await listTransferOperationState({ includeScopes: params.includeScopes === true });
+      // 普通列表使用内存投影；路径核查还读取本机资源登记，不连接远端或改变任务队列。
+      return { ok: true, instanceId: operationState.instanceId, scopeProjectionVersion: operationState.scopeProjectionVersion,
+        scopeComplete: operationState.scopeComplete, pendingScopes: operationState.pendingScopes, transfers: listActiveTransfers(), operations: operationState.operations,
         settledOperations: operationState.settledOperations, busy: currentTransferBusySnapshot() };
     },
+    "transfers.confirmCodeTakeover": params => confirmCodeTakeover(params),
+    "transfers.clearCodeTakeover": async (params = {}) => ({ ok: true, cleared: codeTakeoverApprovals.delete(String(params.token || "")) }),
     "transfers.reconcile": async (params = {}) => reconcileTransferOperation(params),
     "transfers.cancel": async (params = {}) => {
       const id = String(params.transferId || params.id || "").trim();
@@ -4790,6 +5538,7 @@ function createLocalApiMethods() {
     "upload.workspace": async (params = {}) => {
       const localPath = String(params.localPath || "").trim();
       const sftp = resolveUploadSftp(localPath, params);
+      if (params.expectedTransferTarget) assertTransferTargetUnchanged(params.expectedTransferTarget, sftp);
       requireApiConfirmation(params, {
         method: "upload.workspace",
         operation: "上传工作区",
@@ -4884,33 +5633,74 @@ function createLocalApiMethods() {
   for (const [name, method] of Object.entries(methods)) {
     if (!/^(sync[.]|upload[.]|download[.]|remote[.]|files[.]cleanup[.])/.test(name)) continue;
     methods[name] = async (params = {}) => {
+      const sshTargets = [params.source, params.destination].filter(target => target?.projectBoundTarget === true)
+        .map(target => directSyncTarget(target, "项目传输目标"));
+      const checkedArtifactSource = name === "sync.serverToServerFpsync" && params.expectedSourceHashes
+        && params.source?.projectBoundTarget === true && params.source?.sshBinding;
+      const checkTargets = async () => {
+        if (checkedArtifactSource) {
+          try { await assertBoundSshIdentity(params.source.sshBinding); }
+          catch (error) {
+            if (error && typeof error === "object") error.apiData = { code: "ARTIFACT_SOURCE_IDENTITY_CHANGED" };
+            throw error;
+          }
+        }
+        await Promise.all(sshTargets.filter((target, index) => target.sshBinding && !(checkedArtifactSource && index === 0))
+          .map(target => assertBoundSshIdentity(target.sshBinding)));
+      };
+      await checkTargets();
+      currentApiRequestContext()?.signal?.throwIfAborted();
+      currentApiRequestContext()?.assertCurrent?.();
       const controllerId = nextTransferId(name);
       const operationId = String(params._operationId || controllerId);
-      // 隔离区后台删除是远端修改（只删已登记隔离副本，范围由引擎按登记约束），
-      // 它不获得 readObserver 只读身份；它对传输忙的豁免来自下面显式登记的维护事实。
+      // 清理仍是修改；路径冲突由受理前的持久目标租约处理，不占用全局传输忙状态。
       const remoteMutation = name === "files.cleanup.isolatedMaintenanceDelete"
         || /^(upload[.]|handoff[.]|sync[.](?:serverToServer|deletePath)|remote[.])/.test(name);
       const recoveryContext = name === "sync.serverToServerFpsync" || READ_ONLY_SETTLEMENT_METHODS.includes(name)
         ? { method: name, params: retryIdentity(params) } : undefined;
-      // Metadata is a cancellable read, never a durable modifying transaction.
-      // Stale receipts cannot lock a fresh file-tree refresh.
+      // Metadata is a cancellable read. A scoped read can persist its own
+      // unsettled range without preventing another read of the same files.
       const cleanupRequest = name.startsWith("files.cleanup.");
       // downloadMappedPaths reads the server but writes local destinations.
       // It needs writer settlement/cancellation receipts, unlike pure metadata.
       const metadataRead = (READ_ONLY_SETTLEMENT_METHODS.includes(name) && (name !== "sync.downloadMappedPaths" || params.memoryOnly === true))
         || ["sync.projectTreeState", "sync.planLogPaths", "remote.listDirs"].includes(name) || cleanupRequest;
-      if (!metadataRead) await beginTransferOperation(operationId, params._operationInstanceId, remoteMutation, params._requestKey || transferRequestKey(name, params), recoveryContext);
+      let origin = { method: name };
+      let expectedUploadTarget;
+      if (name === "upload.workspace" && params.localPath) {
+        const localPath = resolveLocalWorkspacePath(params.localPath, "上传工作区");
+        const target = resolveUploadSftp(localPath, params);
+        expectedUploadTarget = target;
+        origin = { method: name, kind: params._codeSyncOrigin === "simpleexperiment" ? "simpleexperiment-code" : "workspace-upload", targetId: String(params.targetId || ""),
+          localPath, host: String(target.host || ""), port: target.port, remotePath: String(target.remotePath || ""),
+          ...(target.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding } : {}) };
+      } else if (!metadataRead && ["sync.serverToServer", "sync.serverToServerBatch", "sync.serverToServerFpsync"].includes(name) && params.source && params.destination) {
+        origin = { method: name, targets: [directSyncTarget(params.source, "来源"), directSyncTarget(params.destination, "目标")]
+          .map(({ host, port, remotePath, projectBoundTarget, username, sshBinding }) => ({ host, port, remotePath,
+            ...(projectBoundTarget ? { projectBoundTarget, username, sshBinding } : {}) })),
+          ...(params.consumerRoot || params.localPath
+            ? { consumerRoot: String(params.consumerRoot || params.localPath) } : {}) };
+      }
+      if (params._taskObservationRequired === true) origin.taskObservationRequired = true;
+      const codeTakeover = name === "upload.workspace" ? validatedCodeTakeover(params, origin) : { ids: [], keys: [], owners: [] };
+      const uploadScope = uploadFilesTransferScope(name, params);
+      const workspaceScope = name === "upload.workspace" ? workspaceUploadTransferScope(params, origin, operationId) : undefined;
+      if (!metadataRead) await beginTransferOperation(operationId, params._operationInstanceId, remoteMutation, params._requestKey || transferRequestKey(name, params), recoveryContext, fpsyncTransferScope(name, params) || uploadScope || workspaceScope, origin, codeTakeover.ids);
       // 只读身份只能由生产事实成立：本次路由不进入持久写事务（metadataRead）、不是远端变更方法，
       // 且对外能力表显式声明它只读。任一条件缺失就按普通（可能写入）传输计忙。
       const readObserver = metadataRead === true && remoteMutation === false
         && Boolean(API_METHOD_CAPABILITIES[name]) && API_METHOD_CAPABILITIES[name].readOnly === true;
-      const controller = createTransferController({ id: controllerId, operation: name, localPath: params.localPath || params.localBase || "", remotePath: params.remotePath || "", host: params.source?.host || params.host || "",
+      const controller = createTransferController({ id: controllerId, operation: name, localPath: params.localPath || params.localBase || "", remotePath: origin.remotePath || params.remotePath || "", host: origin.host || params.source?.host || params.host || "",
         // No file operation is failed or killed because a filesystem call is slow.
         // Errors and explicit cancellation still settle through the original path.
-        // 维护豁免事实由本路由按方法名固定登记（客户端参数无法伪装或删除执行不得自称）：
-        // 只有 files.cleanup.isolatedMaintenanceDelete 这一个入口的控制器携带它。
+        // 清理身份由路由固定登记，客户端参数不能伪装。
         observeOnlyIdle: true, readObserver, remoteMutation, maintenanceCleanup: name === "files.cleanup.isolatedMaintenanceDelete" });
       controller.operationId = operationId;
+      controller.codeTakeoverKeys = codeTakeover.keys;
+      controller.codeTakeoverOwners = codeTakeover.owners;
+      controller.resourceRequestKey = params._requestKey || transferRequestKey(name, params);
+      controller.resourceRecoveryContext = recoveryContext;
+      controller.uploadFilesScope = uploadScope;
       const requestContext = currentApiRequestContext();
       const readSignal = requestContext?.readOnly ? requestContext.signal : undefined;
       const cancelRead = () => controller.cancel("API_READ_CANCELLED");
@@ -4918,15 +5708,21 @@ function createLocalApiMethods() {
       if (readSignal?.aborted) cancelRead();
       try {
         if (cancelledTransferOperations.has(operationId)) throw new Error(cancelledTransferOperations.get(operationId));
-        const codeInventory = name === "sync.projectInventory" && params.inventoryPurpose === "code-sync"
+        const codeInventory = name === "sync.projectInventory" && ["code-sync", "code-readiness"].includes(params.inventoryPurpose)
           && Array.isArray(params.scopePaths) && params.scopePaths.length > 0 && !params.scopePaths.includes(".");
-        const memoryRead = name === "sync.downloadMappedPaths" && params.memoryOnly === true && params.metricsOnly === true;
+        const memoryRead = name === "sync.downloadMappedPaths" && params.memoryOnly === true;
         const cleanupRead = ["files.cleanup.preview", "files.cleanup.isolationParentsPreview", "files.cleanup.inspect", "files.cleanup.check", "files.cleanup.verify", "files.cleanup.status", "files.cleanup.observeBatch", "files.cleanup.stagedSlots"].includes(name);
         const metadataInventory = name === "sync.projectInventory" && params.metadataOnly === true;
         const maintenanceDelete = name === "files.cleanup.isolatedMaintenanceDelete";
         const pool = maintenanceDelete ? maintenanceCleanupCapacity : cleanupRead ? cleanupReadCapacity : metadataInventory ? metadataInventoryCapacity : memoryRead ? memoryResultCapacity : codeInventory ? codeInventoryCapacity
           : ["sync.projectTree", "sync.projectTreeState", "sync.projectFileStats"].includes(name) ? metadataTreeCapacity : transferCapacity;
-        const result = await transferContext.run(controller, () => withTransferCapacity(params, () => apiRouteController.run(controller, () => method(params)), pool));
+        const result = await transferContext.run(controller, () => withTransferCapacity(params, async () => {
+            await checkTargets();
+            currentApiRequestContext()?.signal?.throwIfAborted();
+            currentApiRequestContext()?.assertCurrent?.();
+            return apiRouteController.run(controller, () => method(expectedUploadTarget
+              ? { ...params, expectedTransferTarget: expectedUploadTarget } : params));
+          }, pool));
         if (controller.status === "cancelled") throw new Error("传输已取消，执行结果待确认");
         if (name === "sync.projectInventory" || memoryRead) return { ...result, queryTiming: {
           capacityQueuedAt: controller.capacityQueuedAt, capacityGrantedAt: controller.capacityGrantedAt,
@@ -4934,7 +5730,8 @@ function createLocalApiMethods() {
           firstProgressAt: controller.firstProgressAt, completedAt: new Date().toISOString(),
           lane: metadataInventory ? "metadata-inventory" : memoryRead ? "memory-results" : codeInventory ? "code-sync" : "bulk",
         } };
-        return result;
+        const observation = transferOperationLedger.get(operationId)?.taskObservation;
+        return observation && result && typeof result === "object" ? { ...result, taskObservation: observation } : result;
       } finally {
         readSignal?.removeEventListener("abort", cancelRead);
         controller.dispose();
@@ -5858,19 +6655,79 @@ function getWorkspaceFolderForFile(filePath) {
     .map(({ folder }) => folder)[0] || null;
 }
 
+function recordTaskObservation(line, operationId) {
+  if (!line.startsWith("SIMPLE_TASK_OBSERVATION ")) return false;
+  const transfer = transferOperationLedger.get(String(operationId || ""));
+  let evidence;
+  try { evidence = JSON.parse(line.slice("SIMPLE_TASK_OBSERVATION ".length)); } catch { return false; }
+  if (!transfer || evidence?.operationId !== transfer.operationId || evidence?.instanceId !== transfer.operationInstanceId
+      || !["checked", "unavailable"].includes(evidence?.status)) return false;
+  if (evidence.status === "unavailable" && transfer.taskObservation !== "unavailable") {
+    transfer.taskObservation = "unavailable";
+    void vscode.window.showWarningMessage("本次传输已登记范围，但服务器没有 tmux，SimpleExperiment 任务状态未检查。");
+  } else if (!transfer.taskObservation) transfer.taskObservation = "checked";
+  return true;
+}
+
+function registeredTaskRoots(target, paths) {
+  // A saved workspace target may not carry a shared profile ID. Match only an
+  // explicitly registered project with the same endpoint and selected paths.
+  const remotePath = String(target.remotePath || "").replace(/\/+$/, "");
+  const selected = Array.isArray(paths) ? paths.map(relative => path.posix.resolve(remotePath, relative)) : null;
+  return [...new Set(readSharedServers(true).servers.filter(server => {
+    const host = firstNonEmpty(server.transferHost, server.resolvedHost, server.sftpHost, server.sshHost, server.host);
+    const root = String(server.remotePath || server.remoteBase || "").replace(/\/+$/, "");
+    return server.source === "simple-experiment" && root.startsWith("/") && root !== "/" && path.posix.normalize(root) === root
+      && (selected ? selected.some(file => file === root || file.startsWith(root + "/") || root.startsWith(file + "/"))
+        : remotePath === root || remotePath.startsWith(root + "/"))
+      && String(host).toLowerCase() === String(target.host).toLowerCase()
+      && normalizeSshPort(server.sshPort || server.port, 22) === normalizeSshPort(target.port, 22)
+      && String(server.user || server.username || "").trim() === String(target.username || "").trim();
+  }).map(server => String(server.remotePath || server.remoteBase).replace(/\/+$/, "")))].sort();
+}
+
+function registeredTaskRoot(target) {
+  return registeredTaskRoots(target).sort((a, b) => a.length - b.length)[0] || "";
+}
+
+function currentRemoteTransferGuard(target, paths, command, taskObservationRequired = false) {
+  const parent = transferContext.getStore();
+  const transfer = transferOperationLedger.get(String(parent?.operationId || ""));
+  if (!transfer?.operationId || !transfer.operationInstanceId) throw new Error("传输身份未就绪，未开始远端写入。");
+  const roots = [...new Set([target.taskObservationRoot, ...(target.taskObservationRoots || []), ...registeredTaskRoots(target, paths)].filter(Boolean))];
+  const boundRoots = roots.filter(taskRoot => paths.some(relative => {
+    const file = path.posix.resolve(target.remotePath, relative);
+    return file === taskRoot || file.startsWith(taskRoot + "/") || taskRoot.startsWith(file + "/");
+  }));
+  return guardedRemoteWrite(target.remotePath, paths, transfer.operationId, transfer.operationInstanceId, command, shellQuote,
+    Boolean(boundRoots.length) || taskObservationRequired || parent?.taskObservationRequired === true
+      || transfer.origin?.taskObservationRequired === true || transfer.origin?.kind === "simpleexperiment-code", boundRoots,
+    transfer.origin?.kind === "simpleexperiment-code" ? (parent?.codeTakeoverOwners || []) : [], true, target.taskObservationSocket);
+}
+
 function runLocalTarUpload(options) {
   const plan = options.uploadPlan || createWorkspaceUploadPlan(options.localPath, options.sftp);
-  return withFileResourceLease(options.operation || "批量上传", options.sftp.remotePath,
-    plan.files.map(file => file.relativePath), remoteResourceServer(options.sftp),
+  const operation = options.operation || "批量上传";
+  const sources = plan.files.filter(file => file.fullPath).map(file => fileResourceInput(operation, path.dirname(file.fullPath),
+    [path.basename(file.fullPath)], "local", "read"));
+  return withFileResourceLeases([fileResourceInput(operation, options.sftp.remotePath,
+    plan.files.map(file => file.relativePath), remoteResourceServer(options.sftp)), ...sources],
     () => withTransferCapacity({ server: options.sftp }, () => runLocalTarUploadCore({ ...options, uploadPlan: plan })));
 }
 async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, timeoutMs, token, transferId, progress }) {
-  const remoteCommand = createRemoteExtractCommand(sftp.remotePath);
   const plan = uploadPlan || createWorkspaceUploadPlan(localPath, sftp);
   const manifestContent = `${plan.files.map((file) => tarEntryPath(file.relativePath)).join("\n")}\n`;
   const chunkedChecksum = hashUploadPlanChunks(plan.files);
   const startedAt = Date.now();
   const parent = transferContext.getStore();
+  // Even an empty archive creates its destination directory. Admit that exact
+  // directory against other writers instead of running an unguarded mkdir.
+  const destination = path.posix.normalize(String(sftp.remotePath));
+  if (destination === "/") throw new Error("上传目标不能是服务器根目录。");
+  const guardTarget = plan.files.length ? sftp : { ...sftp, remotePath: path.posix.dirname(destination) };
+  const guardPaths = plan.files.length ? plan.files.map(file => file.relativePath) : [path.posix.basename(destination)];
+  const guarded = currentRemoteTransferGuard(guardTarget, guardPaths, createRemoteExtractCommand(sftp.remotePath));
+  const remoteCommand = guarded.command;
   const observer = startRemoteFileProgress({ source: sftp, files: plan.files, launch: spawn, sshArgs: getSshArgs, quote: shellQuote,
     onProgress: value => {
       parent?.updateProgress({ phase: "transferring", scope: "remote-files", processedBytes: value.writtenBytes, processedFiles: value.writtenFiles, ...value });
@@ -5879,6 +6736,13 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
   trackTransferResource(observer.child, parent?.operationId, false);
   const observerCancellation = parent?.onCancel(() => observer.stop());
   await observer.ready;
+  if (parent?.status === "cancelled") { observer.stop(); observerCancellation?.dispose(); throw new Error("用户已取消本次上传"); }
+  try {
+    if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+    currentApiRequestContext()?.signal?.throwIfAborted();
+    currentApiRequestContext()?.assertCurrent?.();
+  }
+  catch (error) { observer.stop(); observerCancellation?.dispose(); throw error; }
   if (parent?.status === "cancelled") { observer.stop(); observerCancellation?.dispose(); throw new Error("用户已取消本次上传"); }
   const upload = new Promise((resolve, reject) => {
     const controller = createTransferController({
@@ -5953,6 +6817,8 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
         excludedNestedGitRepos: plan.excludedNestedGitRepos,
         nestedGitRoots: plan.nestedGitRoots,
         durationMs: Date.now() - startedAt,
+        ...(transferOperationLedger.get(String(parent?.operationId || ""))?.taskObservation
+          ? { taskObservation: transferOperationLedger.get(String(parent.operationId)).taskObservation } : {}),
         verification: {
           method: "chunked-sha256",
           ...chunkedChecksum,
@@ -5977,11 +6843,15 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
     sshProc.stderr.on("data", (chunk) => {
       unpackBuffer += chunk.toString("utf8");
       const lines = unpackBuffer.split("\n"); unpackBuffer = lines.pop() || "";
-      for (const name of lines) { if (plan.files.some(file => tarEntryPath(file.relativePath) === name) && !unpacked.has(name)) { unpacked.add(name); controller.updateProgress({ phase: "unpacking", processedFiles: unpacked.size }); } }
+      for (const name of lines) {
+        recordTaskObservation(name.trim(), parent?.operationId);
+        if (plan.files.some(file => tarEntryPath(file.relativePath) === name) && !unpacked.has(name)) { unpacked.add(name); controller.updateProgress({ phase: "unpacking", processedFiles: unpacked.size }); }
+      }
       sshStderr = appendProcessOutput(sshStderr, chunk);
     });
     sshProc.stdin.on("error", () => {});
 
+    if (guarded) sshProc.stdin.write(guarded.header);
     writeTarEntriesToStream({ localPath, files: plan.files, stream: sshProc.stdin, onFileBytes: (bytes) => {
       controller.transferredBytes += bytes;
       if (progress && plan.byteCount > 0) {
@@ -6008,7 +6878,7 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
 
 function createRemoteExtractCommand(remotePath) {
   const safeRemotePath = String(remotePath).replace(/\/+$/, "");
-  return `mkdir -p ${shellQuote(safeRemotePath)} && tar -xvf - --index-file=/dev/stderr -C ${shellQuote(safeRemotePath)}`;
+  return `mkdir -p ${shellQuote(safeRemotePath)} && tar -xvf - --no-overwrite-dir --index-file=/dev/stderr -C ${shellQuote(safeRemotePath)}`;
 }
 
 let mappedDownloadTransport = null;
@@ -7121,7 +7991,8 @@ function getSshTarget(sftp) {
 
 function getSshArgs(sftp, command) {
   const args = [];
-  const port = normalizeSshPort(sftp && sftp.port, 22);
+  const binding = sftp?.sshBinding;
+  const port = normalizeSshPort(binding ? binding.requestedPort : sftp && sftp.port, 22);
   if (port !== 22) {
     args.push("-p", String(port));
   }
@@ -7132,7 +8003,9 @@ function getSshArgs(sftp, command) {
   if (connectTimeout > 0) {
     args.push("-o", `ConnectTimeout=${connectTimeout}`);
   }
-  args.push(getSshTarget(sftp), command);
+  const target = binding ? (binding.requestedUser ? `${binding.requestedUser}@${binding.alias}` : binding.alias) : getSshTarget(sftp);
+  if (binding) args.push("--");
+  args.push(target, command);
   return args;
 }
 
@@ -7382,6 +8255,7 @@ module.exports = {
         activeUploadOperations.clear();
       }
     },
+    validatedCodeTakeover,
     beginTransferOperation,
     finishTransferOperation,
     trackTransferResource,

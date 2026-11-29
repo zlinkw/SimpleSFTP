@@ -24,6 +24,7 @@
 		"latest-snapshot-writer.js",
 		"transfer-capacity.js",
 		"transfer-settlement.js",
+		"remote-transfer-admission.js",
 		"transfer-settlement-probe.py",
 		"compression-policy.js",
 		"compression-sample.py",

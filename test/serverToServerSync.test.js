@@ -41,7 +41,7 @@ test('delta stream transfers changed content only and reports compared versus ch
   // The fixture pins the REAL closure dependencies with deterministic stand-ins: pure scope from
   // the module itself, fixed lane identities, and reclaim/attach probes that record every call so
   // a silent skip or a spurious invocation is visible (this scenario never hits a pending error).
-  const reclaimCalls = [], stageBlockAttempts = [];
+  const reclaimCalls = [], stageBlockAttempts = [], scopes = [];
   // The production catch{} may swallow reclaim probe problems BY DESIGN — so the fixture must make
   // "did the wiring actually run?" explicit: every sandbox identifier the reclaim call site
   // evaluates (extension.js 2294-2303 argument set) is provided here, and the stub records that it
@@ -61,6 +61,11 @@ test('delta stream transfers changed content only and reports compared versus ch
     },
     attachStagedStageBlock: async () => { stageBlockAttempts.push(1); },
     requestedTransferCompression: () => 'none', directSyncTarget: value => value, directSyncRelativePath: value => value,
+    registeredTaskRoots: () => ['/project/work_dirs/p'],
+    fileResourceInput: (operation,project,targets,server,access) => ({operation,project,targets,server,access}),
+    remoteResourceServer: target => target.host+':'+target.port,
+    withFileResourceLeases: async (inputs,work) => { scopes.push(inputs);return work(); },
+    currentApiRequestContext: () => undefined,
     transferTimeoutMs: () => 120000, transferContext: { getStore: () => controller },
     selectTransferCompression: async () => ({ compression: 'none' }), FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
     partitionTransferPaths: __test.partitionTransferPaths, compressionHistory: { key() {}, record() {} },
@@ -68,6 +73,7 @@ test('delta stream transfers changed content only and reports compared versus ch
       ...Object.fromEntries(paths.map(name => [name, { ...files[name], modifiedAtMs: 1000 }])), [paths[4]]: { sha256: 'b'.repeat(64), size: 10 }, [paths[5]]: undefined,
     }, cacheHits: 0, cacheRehash: 0, digestReads: 0, cacheQueries: 0 }),
     transferPartitionedTar: async (_source, _destination, changed, _timeout, report) => {
+      assert.deepEqual(Array.from(_destination.taskObservationRoots), ['/project/work_dirs/p']);
       dispatched = [...changed];
       if (!changed.length) return 0;
       report({ phase: 'start', index: 1, total: 2, groupFiles: 1, completed: 0, completedFiles: 0, totalFiles: 2 });
@@ -79,10 +85,59 @@ test('delta stream transfers changed content only and reports compared versus ch
   };
   vm.createContext(sandbox);
   vm.runInContext(source.slice(start, end) + '\nthis.run = syncServerToServerFpsyncCore;', sandbox);
+  const expected = Object.fromEntries(paths.map(name => [name, 'a'.repeat(64)]));
+  for (const invalid of [{}, {...expected, 'work_dirs/p/extra.csv':'a'.repeat(64)}, {...expected, [paths[0]]: 123}]) {
+    await assert.rejects(sandbox.run({apiMode:true,confirm:true,pathConfirmed:true,
+      source:{host:'source',port:22,remotePath:'/project'},destination:{host:'destination',port:22,remotePath:'/project'},
+      relativePaths:paths,expectedSourceHashes:invalid},{report(){}}),/来源版本清单与本次文件范围不一致/);
+    assert.equal(scopes.length,0);
+  }
+  await assert.rejects(sandbox.run({apiMode:true,confirm:true,pathConfirmed:true,
+    source:{host:'source',port:22,remotePath:'/project'},destination:{host:'destination',port:22,remotePath:'/project'},
+    directory:true,relativePath:'work_dirs/p',expectedSourceHashes:expected},{report(){}}),/来源版本清单与本次文件范围不一致/);
+  await assert.rejects(sandbox.run({ apiMode: true, compression: 'none', singleStream: true, confirm: true, pathConfirmed: true,
+    source: { host: 'source', port: 22, remotePath: '/project' }, destination: { host: 'destination', port: 22, remotePath: '/project' },
+    relativePaths: paths, expectedSourceHashes: {...expected, [paths[0]]: 'b'.repeat(64)} }, { report() {} }),
+    error => error.apiData?.code === 'ARTIFACT_SOURCE_CHANGED' && /来源产物在传输前已变化/.test(error.message));
+  assert.equal(dispatched, undefined);
+  const missingSource = files[paths[0]];
+  delete files[paths[0]];
+  await assert.rejects(sandbox.run({ apiMode: true, compression: 'none', singleStream: true, confirm: true, pathConfirmed: true,
+    source: { host: 'source', port: 22, remotePath: '/project' }, destination: { host: 'destination', port: 22, remotePath: '/project' },
+    relativePaths: paths, expectedSourceHashes: expected }, { report() {} }),
+    error => error.apiData?.code === 'ARTIFACT_SOURCE_CHANGED' && /缺少批量同步文件/.test(error.message));
+  assert.equal(dispatched, undefined);
+  files[paths[0]] = missingSource;
+  const inspect = sandbox.inspectRemoteBatchFiles;
+  sandbox.inspectRemoteBatchFiles = async (...args) => {
+    if (args[0].host === 'source') throw Error('source inventory unavailable');
+    return inspect(...args);
+  };
+  await assert.rejects(sandbox.run({ apiMode: true, compression: 'none', singleStream: true, confirm: true, pathConfirmed: true,
+    source: { host: 'source', port: 22, remotePath: '/project' }, destination: { host: 'destination', port: 22, remotePath: '/project' },
+    relativePaths: paths, expectedSourceHashes: expected }, { report() {} }),
+    error => error.apiData?.code === 'ARTIFACT_SOURCE_UNVERIFIED' && /source inventory unavailable/.test(error.message));
+  assert.equal(dispatched, undefined);
+  sandbox.inspectRemoteBatchFiles = inspect;
+  sandbox.inspectRemoteBatchFiles = async (...args) => {
+    if (args[0].host === 'destination') throw Error('destination inventory unavailable');
+    return inspect(...args);
+  };
+  const simultaneousFailure = { apiMode: true, compression: 'none', singleStream: true, confirm: true, pathConfirmed: true,
+    source: { host: 'source', port: 22, remotePath: '/project' }, destination: { host: 'destination', port: 22, remotePath: '/project' },
+    relativePaths: paths };
+  await assert.rejects(sandbox.run({ ...simultaneousFailure, expectedSourceHashes: { ...expected, [paths[0]]: 'b'.repeat(64) } }, { report() {} }),
+    error => error.apiData?.code === 'ARTIFACT_SOURCE_CHANGED');
+  await assert.rejects(sandbox.run({ ...simultaneousFailure, expectedSourceHashes: expected }, { report() {} }),
+    /destination inventory unavailable/);
+  assert.equal(dispatched, undefined);
+  sandbox.inspectRemoteBatchFiles = inspect;
+  scopes.length = 0;
   const result = await sandbox.run({ apiMode: true, compression: 'none', singleStream: true, confirm: true, pathConfirmed: true,
     source: { host: 'source', port: 22, remotePath: '/project' }, destination: { host: 'destination', port: 22, remotePath: '/project' },
-    relativePaths: paths }, { report() {} });
+    relativePaths: paths, expectedSourceHashes: expected }, { report() {} });
   assert.deepEqual(dispatched, paths.slice(4)); assert.equal(result.paths, 6); assert.equal(result.transferredFiles, 2);
+  assert.deepEqual(Array.from(scopes[0],item=>[item.server,item.access,Array.from(item.targets)]),[['source:22','read',paths],['destination:22',undefined,paths]]);
   assert.equal(controller.comparedFiles, 6); assert.equal(controller.changedFiles, 2); assert.equal(controller.totalBytes, 20);
   assert.equal(controller.unchangedFiles, 4); assert.equal(controller.missingFiles, 1); assert.equal(controller.differentFiles, 1);
   assert.equal(result.unchangedFiles, 4); assert.equal(result.missingFiles, 1); assert.equal(result.differentFiles, 1);
@@ -163,6 +218,49 @@ test("direct rsync rejects remote root escape", () => {
   assert.throws(() => __test.directSyncRelativePath("../other"));
   assert.throws(() => __test.directSyncTarget({ host: "nwpu2;true", user: "u", remotePath: "/project" }, "来源"));
   assert.throws(() => __test.directSyncTarget({ host: "nwpu2", user: "u", remotePath: "/" }, "来源"));
+});
+
+test("project-bound Worker transfers preserve an OpenSSH alias and its resolved user", () => {
+  const sshBinding = { alias: "worker-alias", requestedUser: "", requestedPort: 22, hostname: "worker.example", user: "research", port: 22, authentication: [] };
+  const target = __test.directSyncTarget({ host: "worker-alias", username: "research", port: 22, remotePath: "/projects/branch",
+    taskObservationRoot: "/projects/branch", projectBoundTarget: true, sshBinding }, "目标");
+  assert.equal(target.username, "research");
+  assert.equal(target.projectBoundTarget, true);
+  assert.deepEqual(__test.getSshArgs(target, "true").slice(-3), ["--", "worker-alias", "true"]);
+  assert.ok(!__test.getSshArgs(target, "true").includes("-p"));
+  const explicit = { ...target, sshBinding: { ...sshBinding, requestedUser: "chosen", requestedPort: 2201 } };
+  assert.deepEqual(__test.getSshArgs(explicit, "true").slice(0, 2), ["-p", "2201"]);
+  assert.deepEqual(__test.getSshArgs(explicit, "true").slice(-3), ["--", "chosen@worker-alias", "true"]);
+  const source = __test.directSyncTarget({ host: "source", user: "research", port: 22, remotePath: "/projects/branch" }, "来源");
+  assert.match(__test.batchDestinationGuardCommand(target), /research@worker-alias/);
+  assert.match(__test.directSyncCommand(source, target, "work_dirs/p", true), /worker-alias:\.\/p\//);
+  assert.match(__test.directTarBatchCommand(source, target), /research@worker-alias/);
+  assert.throws(() => __test.directSyncTarget({ ...target, username: "bad@user" }, "目标"), /无效/);
+  assert.throws(() => __test.directSyncTarget({ ...target, username: "-option" }, "目标"), /无效/);
+  assert.equal(__test.directSyncTarget({ ...target, username: "research+group", sshBinding: { ...sshBinding, user: "research+group" } }, "目标").username, "research+group");
+  const ipv6 = __test.directSyncTarget({ ...target, host: "2001:db8::1", sshBinding: { ...sshBinding, alias: "2001:db8::1" } }, "目标");
+  assert.ok(__test.getSshArgs(ipv6, "true").includes("2001:db8::1"));
+  assert.throws(() => __test.directSyncTarget({ ...target, host: "-option" }, "目标"), /无效/);
+});
+
+test("project-bound Worker transfer resolves both endpoints on the local host", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
+  const start = source.indexOf("async function transferPartitionedTarCore("), end = source.indexOf("function fpsyncProgressTitle(", start);
+  assert.ok(start >= 0 && end > start);
+  const calls = [];
+  const sandbox = { require, Promise, Math, Number, Buffer, FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
+    partitionTransferPaths: __test.partitionTransferPaths,
+    relayTarFilesCore: async (from, to, paths) => calls.push({ from, to, paths }),
+    currentRemoteTransferGuard: () => { throw Error("must not resolve destination on the source Worker"); } };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(start, end) + "\nthis.run = transferPartitionedTarCore;", sandbox);
+  const from = { host: "source", remotePath: "/branch" };
+  const to = { host: "local-alias", username: "", remotePath: "/branch", projectBoundTarget: true };
+  await sandbox.run(from, to, ["work_dirs/p/result"], 0, undefined, {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].from, from);
+  assert.equal(calls[0].to, to);
+  assert.deepEqual(Array.from(calls[0].paths), ["work_dirs/p/result"]);
 });
 
 test("API requires both confirmations before starting a direct transfer", async () => {

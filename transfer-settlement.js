@@ -16,14 +16,33 @@ function identityOf(value) {
       if (!["string", "number"].includes(typeof value[key]) || String(value[key]).length > 4096) throw new Error("INVALID_TRANSFER_IDENTITY");
       result[key] = value[key];
     }
+  if (value.projectBoundTarget === true) {
+    if (typeof value.taskObservationRoot !== "string" || value.taskObservationRoot.length > 4096) throw new Error("INVALID_TRANSFER_IDENTITY");
+    result.projectBoundTarget = true;
+    result.taskObservationRoot = value.taskObservationRoot;
+  }
+  if (value.sshBinding !== undefined) {
+    const binding = value.sshBinding;
+    if (!binding || typeof binding !== "object" ||
+        ![binding.alias, binding.requestedUser, binding.hostname, binding.user].every(item => typeof item === "string" && item.length <= 4096) ||
+        ![binding.requestedPort, binding.port].every(item => Number.isInteger(item) && item >= 0 && item <= 65535) ||
+        !Array.isArray(binding.authentication) ||
+        !binding.authentication.every(item => Array.isArray(item) && item.length === 2 && typeof item[0] === "string" && /^[a-z]+$/.test(item[0]) &&
+          typeof item[1] === "string" && /^[a-f0-9]{64}$/.test(item[1]))) throw new Error("INVALID_TRANSFER_IDENTITY");
+    result.sshBinding = { alias: binding.alias, requestedUser: binding.requestedUser, requestedPort: binding.requestedPort,
+      hostname: binding.hostname, user: binding.user, port: binding.port,
+      authentication: binding.authentication.map(item => [item[0], item[1]]) };
+  }
   return Object.keys(result).length ? result : undefined;
 }
 
 // Keep field order identical to the SimpleExperiment request-key protocol.
 function retryIdentity(params) {
   const localPath = String(params.localPath || params.localBase || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
+  if (params.consumerRoot !== undefined && typeof params.consumerRoot !== "string") throw new Error("INVALID_TRANSFER_IDENTITY");
   const identity = {
     localPath: process.platform === "win32" ? localPath.toLowerCase() : localPath,
+    ...(params.consumerRoot !== undefined ? { consumerRoot: params.consumerRoot } : {}),
     remotePath: String(params.remotePath || "").trim(),
     targetId: params.targetId || params.serverId || "", host: params.host || "",
     server: identityOf(params.server), sftp: identityOf(params.sftp),
@@ -34,6 +53,18 @@ function retryIdentity(params) {
 }
 function clientRequestKey(method, params) {
   return createHash("sha256").update(JSON.stringify({ method, ...retryIdentity(params) })).digest("hex");
+}
+
+function simpleExperimentRequestKey(method, params) {
+  const normalized = retryIdentity(params);
+  const slash = value => String(value || "").trim().replace(/[\\/]+/g, "/");
+  const consumerRoot = slash(params.consumerRoot);
+  const identity = { method, localPath: normalized.localPath,
+    consumerRoot: process.platform === "win32" ? consumerRoot.toLowerCase() : consumerRoot,
+    remotePath: normalized.remotePath, targetId: normalized.targetId, host: normalized.host,
+    server: normalized.server, sftp: normalized.sftp, source: normalized.source,
+    destination: normalized.destination, target: normalized.target };
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
 // Conservative Windows argv reader. Only a complete ssh -N invocation with no
@@ -154,4 +185,4 @@ function settlementProbeCommand(root, quote) {
   return `python3 -B -c ${quote(loader)} ${quote(encoded)} ${quote(root)} ${quote(receiverHash)} ${quote("staged-tar-v1")}`;
 }
 
-module.exports = { READ_ONLY_SETTLEMENT_METHODS, clientRequestKey, retryIdentity, assertLocalProcessesIdle, localTransferExitProof, settlementProbeCommand, sshForwardOnly };
+module.exports = { READ_ONLY_SETTLEMENT_METHODS, clientRequestKey, simpleExperimentRequestKey, retryIdentity, assertLocalProcessesIdle, localTransferExitProof, settlementProbeCommand, sshForwardOnly };
