@@ -56,7 +56,7 @@ def tmux(args, socket=None):
         raise RuntimeError("TRANSFER_TASK_QUERY_FAILED: " + str(error)) from error
     if result.returncode:
         error = (result.stderr or "").strip().lower()
-        if args[0] == "list-panes" and (error.startswith("no server running on ") or error == "no sessions"
+        if args[0] == "list-panes" and socket is None and (error.startswith("no server running on ") or error == "no sessions"
                 or "error connecting" in error and ("no such file or directory" in error or "connection refused" in error)):
             return ""
         raise RuntimeError("TRANSFER_TASK_QUERY_FAILED: " + (result.stderr or "")[-1000:])
@@ -210,9 +210,27 @@ admission = os.open(os.path.join(base, "gpu-admission.lock"), os.O_CREAT | os.O_
 slot = None
 try:
     fcntl.flock(admission, fcntl.LOCK_EX)
+    os.lseek(admission, 0, os.SEEK_SET)
+    chunks = []
+    while True:
+        chunk = os.read(admission, 65536)
+        if not chunk: break
+        chunks.append(chunk)
+    registry = b"".join(chunks) if check_task_conflicts else b""
+    if registry and not registry.endswith(b"\n"): raise ValueError("TRANSFER_SOCKET_REGISTRY_INCOMPLETE")
+    sockets = []
+    for line in registry.splitlines():
+        value = json.loads(line.decode("utf-8"))
+        endpoint = value.get("socket") if isinstance(value, dict) and value.get("version") == 1 else None
+        if not isinstance(endpoint, str) or not os.path.isabs(endpoint) or os.path.normpath(endpoint) != endpoint or "\n" in endpoint:
+            raise ValueError("TRANSFER_SOCKET_REGISTRY_INVALID")
+        if endpoint not in sockets: sockets.append(endpoint)
     observation = check_tasks(task_socket) if check_task_conflicts else "not_checked"
     if require_task_observation and observation != "checked":
         raise ValueError("TRANSFER_TASK_SOCKET_UNKNOWN")
+    for socket in sockets:
+        if socket != task_socket:
+            check_tasks(socket)
     directory = os.path.join(base, "transfer-admission")
     os.makedirs(directory, mode=0o700, exist_ok=True)
     directory_stat = os.lstat(directory)

@@ -45,6 +45,19 @@ if sys.argv[1:] == ["--root-association"]:
         assert "TRANSFER_TASK_SOCKET_UNKNOWN" in str(error)
     else:
         raise AssertionError("missing socket must remain unknown")
+    admission = next(node for node in tree.body if isinstance(node, ast.Try) and any(
+        isinstance(child, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "registry" for target in child.targets) for child in node.body))
+    start = next(i for i, node in enumerate(admission.body) if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "sockets" for target in node.targets))
+    end = next(i for i, node in enumerate(admission.body[start:], start) if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "directory" for target in node.targets))
+    def observe(registry, socket, required, probe):
+        env = {"registry": registry, "task_socket": socket, "require_task_observation": required, "check_task_conflicts": True,
+               "bound_project_roots": ["/project"], "check_tasks": probe, "json": json, "os": fake_os(posixpath)}
+        exec(compile(ast.Module(body=admission.body[start:end], type_ignores=[]), "transfer-observation", "exec"), env)
+    observe(b"", None, False, lambda socket: "unavailable")
+    for registry, socket in ((b"", "/original"), (b'{"version":1,"socket":"/registered"}\n', None)):
+        try: observe(registry, socket, False, lambda value: "unavailable" if value is None else (_ for _ in ()).throw(RuntimeError("unreachable")))
+        except RuntimeError as error: assert "unreachable" in str(error)
+        else: raise AssertionError("an explicit or registered socket must not be skipped")
     check(["%1", "0", "running", "", "", "", "/project", "/other"])
     check(["%1", "0", "running", "", "", "", "/other", "/project"], "TRANSFER_TASK_SCOPE_UNKNOWN")
     check(["%1", "0", "running", "", "", "", "/other", ""], "TRANSFER_TASK_SCOPE_UNKNOWN")
@@ -127,7 +140,12 @@ assert scope["tmux"](["list-panes"]) == ""
 scope["require_task_observation"] = False
 assert scope["tmux"](["list-panes"]) == ""
 scope["subprocess"].run = lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr="error connecting to socket: connection refused", stdout="")
-assert scope["tmux"](["list-panes"], "/stale/socket") == ""
+try:
+    scope["tmux"](["list-panes"], "/stale/socket")
+except RuntimeError as error:
+    assert "TRANSFER_TASK_QUERY_FAILED" in str(error)
+else:
+    raise AssertionError("an unreachable registered socket must stay unknown")
 
 def encoded(job):
     return base64.urlsafe_b64encode(json.dumps(job).encode("utf-8")).decode("ascii")

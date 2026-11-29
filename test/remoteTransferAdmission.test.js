@@ -69,3 +69,11 @@ test("server copy capability excludes delete-only and routes copy through fpsync
   assert.deepEqual(Array.from(copied.relativePaths), ["work/a"]);
   assert.notEqual(copied.deleteOnly, true);
 });
+
+test("remote task checks distinguish live overlap, independent paths and unsupported queued tasks", () => {
+  const fixture = path.join(__dirname, "remoteTransferAdmission.fixture.py");
+  const result = spawnSync(process.platform === "win32" ? "python" : "python3", ["-B", "-X", "utf8", fixture],
+    { encoding: "utf8", timeout: 10000, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
+  assert.match(result.stdout, /transfer admission scope cases passed/);
+});

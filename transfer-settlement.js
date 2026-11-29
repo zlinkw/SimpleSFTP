@@ -21,6 +21,10 @@ function identityOf(value) {
     result.projectBoundTarget = true;
     result.taskObservationRoot = value.taskObservationRoot;
   }
+  if (value.taskObservationSocket !== undefined) {
+    if (typeof value.taskObservationSocket !== "string" || value.taskObservationSocket.length > 4096) throw new Error("INVALID_TRANSFER_IDENTITY");
+    result.taskObservationSocket = value.taskObservationSocket;
+  }
   if (value.sshBinding !== undefined) {
     const binding = value.sshBinding;
     if (!binding || typeof binding !== "object" ||
@@ -39,9 +43,12 @@ function identityOf(value) {
 // Keep field order identical to the SimpleExperiment request-key protocol.
 function retryIdentity(params) {
   const localPath = String(params.localPath || params.localBase || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
+  if (params.projectBinding !== undefined && (typeof params.projectBinding?.localRoot !== "string" || typeof params.projectBinding?.remoteRoot !== "string"))
+    throw new Error("INVALID_TRANSFER_IDENTITY");
   if (params.consumerRoot !== undefined && typeof params.consumerRoot !== "string") throw new Error("INVALID_TRANSFER_IDENTITY");
   const identity = {
     localPath: process.platform === "win32" ? localPath.toLowerCase() : localPath,
+    ...(params.projectBinding !== undefined ? { projectBinding: { localRoot: params.projectBinding.localRoot, remoteRoot: params.projectBinding.remoteRoot } } : {}),
     ...(params.consumerRoot !== undefined ? { consumerRoot: params.consumerRoot } : {}),
     remotePath: String(params.remotePath || "").trim(),
     targetId: params.targetId || params.serverId || "", host: params.host || "",
@@ -58,8 +65,13 @@ function clientRequestKey(method, params) {
 function simpleExperimentRequestKey(method, params) {
   const normalized = retryIdentity(params);
   const slash = value => String(value || "").trim().replace(/[\\/]+/g, "/");
+  const localRoot = String(params.projectBinding?.localRoot || "").replace(/[\\/]+/g, "/");
   const consumerRoot = slash(params.consumerRoot);
   const identity = { method, localPath: normalized.localPath,
+    ...(params.projectBinding !== undefined ? { projectBinding: {
+      localRoot: process.platform === "win32" ? localRoot.toLowerCase() : localRoot,
+      remoteRoot: String(params.projectBinding?.remoteRoot || ""),
+    } } : {}),
     consumerRoot: process.platform === "win32" ? consumerRoot.toLowerCase() : consumerRoot,
     remotePath: normalized.remotePath, targetId: normalized.targetId, host: normalized.host,
     server: normalized.server, sftp: normalized.sftp, source: normalized.source,

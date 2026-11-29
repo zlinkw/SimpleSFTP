@@ -230,6 +230,8 @@ test("project-bound Worker transfers preserve an OpenSSH alias and its resolved 
   assert.ok(!__test.getSshArgs(target, "true").includes("-p"));
   const explicit = { ...target, sshBinding: { ...sshBinding, requestedUser: "chosen", requestedPort: 2201 } };
   assert.deepEqual(__test.getSshArgs(explicit, "true").slice(0, 2), ["-p", "2201"]);
+  const aliasPort = { ...target, sshBinding: { ...sshBinding, port: 2222 } };
+  assert.ok(!__test.getSshArgs(aliasPort, "true").includes("-p"));
   assert.deepEqual(__test.getSshArgs(explicit, "true").slice(-3), ["--", "chosen@worker-alias", "true"]);
   const source = __test.directSyncTarget({ host: "source", user: "research", port: 22, remotePath: "/projects/branch" }, "来源");
   assert.match(__test.batchDestinationGuardCommand(target), /research@worker-alias/);

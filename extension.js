@@ -1136,7 +1136,9 @@ function planLogPathsFromState(state, planFile) {
 }
 
 async function projectInventory(options = {}) {
-  const source = directSyncTarget(options.source, "来源");
+  const source = options.projectBinding !== undefined
+    ? resolveProjectBoundUpload(options.localPath, { ...options, server: options.source })
+    : directSyncTarget(options.source, "来源");
   if (options.managedCodeManifest === true) {
     const previous = await withFileResourceLeases([fileResourceInput("读取代码同步清单", source.remotePath,
       ["simple_cluster/code_sync_manifest.json", "zlk_cluster/code_sync_manifest.json"], remoteResourceServer(source), "read")],
@@ -1906,7 +1908,7 @@ const FPSYNC_MAX_BATCH_BYTES = 512 * 1024 * 1024;
 // 对外能力表与清理守卫的只读身份判定共用同一份声明：只读方法只能在这里显式声明，
 // 守卫不会因为方法名看起来像只读就放行；没有声明的方法一律按可能写入计忙（fail closed）。
 const API_METHOD_CAPABILITIES = {
-      "upload.workspace": { scopedCodeTakeover: 2, taskTransferAdmission: 1 },
+      "upload.workspace": { scopedCodeTakeover: 2, taskTransferAdmission: 1, projectBoundTarget: 1, resolvedSshBinding: 1 },
       "upload.files": { taskTransferAdmission: 1 },
       "sync.serverToServer": { taskTransferAdmissionCopyOnly: 1 },
       "agents.lifecycle": { actions: ["inspect", "ensure", "stop", "restart", "migrate"], independentService: 1, rootMapping: 1, controlStrategy: "assigned_tmux_window", noPidSignals: true, runtimeHashProof: true, inspectZeroWrites: true, schedulerRuntimeEvidence: 1, localTunnelRequired: false, activeTasksBlockRestart: false, restartPreservesTasks: true, researchEnvironmentManagement: "external", agentResearchEnvironmentValidation: false, legacyMigration: { explicitFrozenDigest: true, noActiveJobs: false, preservesState: true } },
@@ -1915,7 +1917,7 @@ const API_METHOD_CAPABILITIES = {
       "files.cleanup.check": { readOnly: true, zeroWrites: true, receiptOnly: true, automaticExecution: false },
       "files.cleanup.verify": { readOnly: true, completedReceiptRequired: true },
       "files.cleanup.settle": { frozenApprovalRequired: true, receiptOnly: true, startsNewMoves: false },
-      "files.cleanup.preview": { readOnly: true, maxTargets: 500, fixedTypes: ["file", "directory"], zeroWrites: true, gitRepositoryAncestors: true, readOnlyReceiptCheck: true, formalJobOwnerGuard: 1, immutableArchiveBatch: 1, confirmedPathDeletion: 1, confirmedPathMetadata: 1, confirmedPathNestedRepositories: 1, isolateFast: 1, requiredInputGuard: 1, registeredIsolationDeletion: 1, backgroundIsolatedDelete: 1, handleScan: "visible_same_user_processes", procVisibilityLimit: "reported", activeHandleBlocks: true },
+      "files.cleanup.preview": { readOnly: true, maxTargets: 500, fixedTypes: ["file", "directory"], zeroWrites: true, gitRepositoryAncestors: true, readOnlyReceiptCheck: true, formalJobOwnerGuard: 1, immutableArchiveBatch: 1, confirmedPathDeletion: 1, confirmedPathMetadata: 1, confirmedPathNestedRepositories: 1, isolateFast: 1, requiredInputGuard: 1, registeredIsolationDeletion: 1, backgroundIsolatedDelete: 1, branchBoundReadOnly: 1, handleScan: "visible_same_user_processes", procVisibilityLimit: "reported", activeHandleBlocks: true },
       "files.cleanup.isolationParentsPreview": { readOnly: true, zeroWrites: true, emptyDirectoriesOnly: 1, exactParentPaths: 1, deleteConfirmationCount: 2 },
       "files.cleanup.confirm": { exactBatchDigest: true, deleteConfirmationCount: 2, rememberedPaths: false },
       "files.cleanup.stagedSlots": { readOnly: true, incomingGenerationPreview: true, retainedGenerations: 2, expiredCommittedReclaim: 0, defaultExpiryMs: 86400000, virtualRetentionWindow: 2, structuredBlockEvidence: 1, releaseConfirmationCount: 2 },
@@ -1928,7 +1930,7 @@ const API_METHOD_CAPABILITIES = {
       "sync.projectTree": { readOnly: true, workerWorkDirsTree: 1 },
       "sync.projectTreeState": { readOnly: true, workerWorkDirsTree: 1 },
       "sync.serverToServerFpsync": { retentionKey: "stable-logical-source", generation: "stable-run-id", retainedGenerations: 2, claimScopedExpiredReclaim: 0, stageBlockEvidence: 1, compression: ["auto", "gzip", "zstd", "none"], singleStream: "boolean", compressionPolicy: "bounded-sample-cpu-link-v1", maxBatchBytes: FPSYNC_MAX_BATCH_BYTES, chunkBytes: 8 * 1024 * 1024, fileProgress: "committed-files-v1", taskTransferAdmission: 1, projectBoundTarget: 1, resolvedSshBinding: 1, expectedSourceHashes: 1 },
-      "sync.downloadMappedPaths": { compression: ["auto", "gzip", "none"], maxBatchBytes: "number", memoryOnly: true, memoryWrapperResults: true, maxMemoryBytes: 4 * 1024 * 1024, manifestTransport: "stdin", maxManifestBytes: 1024 * 1024, memoryReadLane: 1, capacityTiming: 1 },
+      "sync.downloadMappedPaths": { compression: ["auto", "gzip", "none"], maxBatchBytes: "number", memoryOnly: true, memoryWrapperResults: true, memoryGeneralFiles: 1, projectBoundTarget: 1, resolvedSshBinding: 1, projectBoundExactStream: 1, maxMemoryBytes: 4 * 1024 * 1024, manifestTransport: "stdin", maxManifestBytes: 1024 * 1024, memoryReadLane: 1, capacityTiming: 1 },
     };
 
 const FPSYNC_PARALLEL_STREAMS = 2;
@@ -3059,6 +3061,7 @@ async function uploadFilesCore(options = {}) {
 }
 
 function resolveUploadSftp(localPath, options) {
+  if (options?.projectBinding !== undefined) return resolveProjectBoundUpload(localPath, options);
   const incomingServer = options && typeof options.server === "object" ? options.server : {};
   const sharedServer = sharedServerForOptions(options, incomingServer);
   const existing = readSftpConfig(localPath) || {};
@@ -3112,6 +3115,48 @@ function resolveUploadSftp(localPath, options) {
     ignore,
   };
   return { ...resolved, taskObservationRoots: registeredTaskRoots(resolved, ["."]) };
+}
+
+function resolveProjectBoundUpload(localPath, options) {
+  const binding = options.projectBinding, server = options.server;
+  const localIdentity = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+  if (!binding || typeof binding !== "object" || !server || typeof server !== "object"
+      || typeof binding.localRoot !== "string" || !path.isAbsolute(binding.localRoot)
+      || typeof localPath !== "string" || !path.isAbsolute(localPath)
+      || localIdentity(binding.localRoot) !== localIdentity(localPath))
+    throw new Error("PROJECT_BINDING_INVALID：本机项目身份不匹配。");
+  const host = firstNonEmpty(server.transferHost, server.resolvedHost, server.sftpHost, server.sshHost,
+    server.host, server.sshConfigHost, server.sshConfigAlias);
+  const remotePath = requestedRemotePath(options);
+  const port = Number(server.sshPort ?? server.port);
+  const username = String(server.user || server.username || "").trim();
+  const transportHosts = [server.transferHost, server.resolvedHost, server.sftpHost, server.sshHost, server.host,
+    options.transferHost, options.resolvedHost, options.sftpHost, options.sshHost, options.host]
+    .map(value => String(value || "").trim()).filter(Boolean);
+  if (transportHosts.some(value => value.toLowerCase() !== host.toLowerCase())
+      || (server.user && server.username && String(server.user).trim() !== String(server.username).trim())
+      || (server.sshPort != null && server.port != null && Number(server.sshPort) !== Number(server.port))
+      || (options.port != null && Number(options.port) !== port)
+      || (options.sshPort != null && Number(options.sshPort) !== port)
+      || (options.username && String(options.username).trim() !== username)
+      || (options.user && String(options.user).trim() !== username))
+    throw new Error("PROJECT_BINDING_INVALID：显式服务器身份不一致。");
+  if (!host || host.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(host)
+      || username.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(username)
+      || !Number.isInteger(port) || port < 1 || port > 65535 || !remotePath || remotePath === "/"
+      || !path.posix.isAbsolute(remotePath) || path.posix.normalize(remotePath) !== remotePath
+      || /[\x00-\x1f*?\\]/.test(remotePath) || binding.remoteRoot !== remotePath)
+    throw new Error("PROJECT_BINDING_INVALID：服务器、端口或远端项目目录未明确绑定。");
+  if (!server.sshBinding) throw new Error("PROJECT_SSH_BINDING_INVALID：缺少经确认的 SSH 有效目标。");
+  const target = { name: String(options.targetId || server.id || host), host, port,
+    username, remotePath,
+    ...(server.sshBinding ? { sshBinding: boundSshIdentity(server.sshBinding, host, username, port) } : {}),
+    taskObservationRoot: remotePath, taskObservationSocket: server.taskObservationSocket,
+    protocol: "sftp", openSsh: true, projectBoundTarget: true,
+    connectTimeoutSeconds: resolvedConnectTimeoutSeconds(server.connectTimeoutSeconds),
+    uploadOnSave: false, downloadOnOpen: false, useTempFile: false,
+    ignore: mergeIgnorePatterns(DEFAULT_IGNORES, FIXED_IGNORES) };
+  return { ...target, taskObservationRoots: [...new Set([remotePath, ...registeredTaskRoots(target, ["."])])] };
 }
 
 function requestedRemotePath(options = {}) {
@@ -3559,6 +3604,8 @@ function rejectMappedDownloadKind(remotePath, options) {
   const lower = remotePath.toLowerCase();
   const extension = path.posix.extname(lower);
   const base = path.posix.basename(lower);
+  if (options.kind === "files" && !projectTreePathAllowed(remotePath, true))
+    throw new Error(`普通文件读取路径属于插件或机器状态：${remotePath}`);
   const metricsOnly = options.metricsOnly === true || options.kind === "metrics";
   if (metricsOnly) {
     if (WEIGHT_DOWNLOAD_EXTENSIONS.has(extension) || /(^|\/)(weights?|checkpoints?)(\/|$)/.test(lower)) {
@@ -3587,9 +3634,12 @@ function normalizeMappedDownloadEntries(options = {}) {
     throw new Error(`映射下载一次最多 ${MAPPED_DOWNLOAD_MAX_ENTRIES} 个文件，当前 ${raw.length} 个。`);
   }
   const memoryOnly = options.memoryOnly === true;
-  if (memoryOnly && options.metricsOnly !== true) throw new Error("内存下载只允许明确的指标文件。");
-  const maxFileBytes = Math.min(mappedDownloadMaxFileBytes(options.maxFileBytes), memoryOnly ? 4 * 1024 * 1024 : Infinity);
-  const maxBatchBytes = Math.min(mappedDownloadMaxBatchBytes(options.maxBatchBytes), memoryOnly ? 4 * 1024 * 1024 : Infinity);
+  if (memoryOnly && options.metricsOnly !== true && options.kind !== "files") throw new Error("内存下载须明确选择指标或普通文件。");
+  const exactBoundFile = !memoryOnly && options.kind === "files" && options.confirm === true && options.pathConfirmed === true
+    && options.projectBinding && options.server?.projectBoundTarget === true && options.server?.sshBinding && raw.length === 1
+    && Number.isSafeInteger(raw[0]?.bytes) && raw[0].bytes >= 0 && /^[a-f0-9]{64}$/i.test(String(raw[0]?.sha256 || ""));
+  const maxFileBytes = exactBoundFile ? Math.max(1, raw[0].bytes) : Math.min(mappedDownloadMaxFileBytes(options.maxFileBytes), memoryOnly ? 4 * 1024 * 1024 : Infinity);
+  const maxBatchBytes = exactBoundFile ? Math.max(1, raw[0].bytes) : Math.min(mappedDownloadMaxBatchBytes(options.maxBatchBytes), memoryOnly ? 4 * 1024 * 1024 : Infinity);
   const overwrite = options.overwrite === true;
   const seenRemote = new Map();
   const seenLocal = new Map();
@@ -3615,7 +3665,7 @@ function normalizeMappedDownloadEntries(options = {}) {
     }
     const sha256 = String(item.sha256 || "").trim().toLowerCase();
     if (sha256 && !/^[a-f0-9]{64}$/.test(sha256)) throw new Error(`映射下载条目 SHA256 无效：${remotePath}`);
-    if (memoryOnly && (!sha256 || declared == null || !Number.isSafeInteger(declared))) throw new Error(`内存指标下载必须提供大小和 SHA256：${remotePath}`);
+    if (memoryOnly && (!sha256 || declared == null || !Number.isSafeInteger(declared))) throw new Error(`内存文件读取必须提供大小和 SHA256：${remotePath}`);
     return { remotePath, localRelativePath, bytes: declared == null ? null : Math.floor(declared), sha256, index };
   });
   const byteCount = entries.reduce((total, entry) => total + (entry.bytes || 0), 0);
@@ -4475,17 +4525,22 @@ function persistTransferOperationLedger() {
 
 function transferRequestKey(method, params) {
   const localPath = String(params.localPath || params.localBase || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
+  const boundTarget = params.projectBinding !== undefined ? resolveProjectBoundUpload(params.localPath, { ...params, server: params.server || params.source }) : undefined;
   const identity = {
     method,
+    ...(params.projectBinding !== undefined ? { projectBound: true } : {}),
+    ...(boundTarget ? { boundTarget: { host: boundTarget.host, port: boundTarget.port,
+      username: boundTarget.username, remotePath: boundTarget.remotePath, sshBinding: boundTarget.sshBinding,
+      taskObservationSocket: boundTarget.taskObservationSocket } } : {}),
     localPath: process.platform === "win32" ? localPath.toLowerCase() : localPath,
     remotePath: String(params.remotePath || "").trim(),
     targetId: params.targetId || params.serverId || "",
     host: params.host || "",
     server: params.server && { id: params.server.id, name: params.server.name, host: params.server.host, remotePath: params.server.remotePath, port: params.server.port, username: params.server.username },
     source: params.source && { id: params.source.id, host: params.source.host, remotePath: params.source.remotePath, port: params.source.port, username: params.source.projectBoundTarget === true ? (params.source.user || params.source.username || "") : params.source.username,
-      ...(params.source.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.source.taskObservationRoot, sshBinding: params.source.sshBinding } : {}) },
+      ...(params.source.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.source.taskObservationRoot, taskObservationSocket: params.source.taskObservationSocket, sshBinding: params.source.sshBinding } : {}) },
     destination: params.destination && { id: params.destination.id, host: params.destination.host, remotePath: params.destination.remotePath, port: params.destination.port, username: params.destination.projectBoundTarget === true ? (params.destination.user || params.destination.username || "") : params.destination.username,
-      ...(params.destination.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.destination.taskObservationRoot, sshBinding: params.destination.sshBinding } : {}) },
+      ...(params.destination.projectBoundTarget === true ? { projectBoundTarget: true, taskObservationRoot: params.destination.taskObservationRoot, taskObservationSocket: params.destination.taskObservationSocket, sshBinding: params.destination.sshBinding } : {}) },
     target: params.target && { id: params.target.id, host: params.target.host, remotePath: params.target.remotePath, port: params.target.port, username: params.target.username },
   };
   return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -5633,8 +5688,10 @@ function createLocalApiMethods() {
   for (const [name, method] of Object.entries(methods)) {
     if (!/^(sync[.]|upload[.]|download[.]|remote[.]|files[.]cleanup[.])/.test(name)) continue;
     methods[name] = async (params = {}) => {
-      const sshTargets = [params.source, params.destination].filter(target => target?.projectBoundTarget === true)
-        .map(target => directSyncTarget(target, "项目传输目标"));
+      const sshTargets = params.projectBinding !== undefined
+        ? [resolveProjectBoundUpload(params.localPath, { ...params, server: params.server || params.source })]
+        : [params.source, params.destination].filter(target => target?.projectBoundTarget === true)
+          .map(target => directSyncTarget(target, "项目传输目标"));
       const checkedArtifactSource = name === "sync.serverToServerFpsync" && params.expectedSourceHashes
         && params.source?.projectBoundTarget === true && params.source?.sshBinding;
       const checkTargets = async () => {
@@ -5673,13 +5730,14 @@ function createLocalApiMethods() {
         expectedUploadTarget = target;
         origin = { method: name, kind: params._codeSyncOrigin === "simpleexperiment" ? "simpleexperiment-code" : "workspace-upload", targetId: String(params.targetId || ""),
           localPath, host: String(target.host || ""), port: target.port, remotePath: String(target.remotePath || ""),
-          ...(target.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding } : {}) };
+          ...(target.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding,
+            taskObservationSocket: target.taskObservationSocket } : {}) };
       } else if (!metadataRead && ["sync.serverToServer", "sync.serverToServerBatch", "sync.serverToServerFpsync"].includes(name) && params.source && params.destination) {
         origin = { method: name, targets: [directSyncTarget(params.source, "来源"), directSyncTarget(params.destination, "目标")]
-          .map(({ host, port, remotePath, projectBoundTarget, username, sshBinding }) => ({ host, port, remotePath,
-            ...(projectBoundTarget ? { projectBoundTarget, username, sshBinding } : {}) })),
-          ...(params.consumerRoot || params.localPath
-            ? { consumerRoot: String(params.consumerRoot || params.localPath) } : {}) };
+          .map(({ host, port, remotePath, projectBoundTarget, username, sshBinding, taskObservationSocket }) => ({ host, port, remotePath,
+            ...(projectBoundTarget ? { projectBoundTarget, username, sshBinding, taskObservationSocket } : {}) })),
+          ...(params.consumerRoot || params.projectBinding?.localRoot || params.localPath
+            ? { consumerRoot: String(params.consumerRoot || params.projectBinding?.localRoot || params.localPath) } : {}) };
       }
       if (params._taskObservationRequired === true) origin.taskObservationRequired = true;
       const codeTakeover = name === "upload.workspace" ? validatedCodeTakeover(params, origin) : { ids: [], keys: [], owners: [] };
@@ -5781,6 +5839,7 @@ function isRememberedTransferPath(localPath, sftp) {
 }
 
 function apiTransferSftp(params = {}) {
+  if (params.projectBinding !== undefined) return resolveProjectBoundUpload(params.localPath, params);
   const active = getActiveSharedServer() || {};
   const incoming = params.server && typeof params.server === "object" ? params.server : {};
   const shared = sharedServerForOptions(params, incoming);
@@ -6223,13 +6282,41 @@ async function cleanupFileTransport(request) {
       child.stdin.on("error", () => {}); child.stdin.end(JSON.stringify(request));
     });
   } else {
-    const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root }, "清理节点");
+    const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+      ...(node.sshBinding ? { taskObservationRoot: node.root, projectBoundTarget: true, sshBinding: node.sshBinding } : {}) }, "清理节点");
     // The frozen, fully specified node is the authority for this exact operation.
     // Never merge an active profile or require a second spelling of an SSH alias.
     // SSH authentication and canonical root/parent checks still apply.
     // The engine executes only as the pinned program in the managed program
     // area; requests cross as bounded stdin, never as an argv source copy.
     if (!path.isAbsolute(node.root)) cleanupFail("UNSAFE_ROOT");
+    if (source.sshBinding) await assertBoundSshIdentity(source.sshBinding);
+    const boundRead = ["batch-inspect", "inspect", "inventory", "check", "batch-verify"].includes(request.action);
+    if (node.sshBinding && boundRead) {
+      const code = Buffer.from(script, "utf8");
+      const body = Buffer.from(JSON.stringify(request), "utf8");
+      const header = Buffer.from(code.length.toString(16).padStart(16, "0"), "ascii");
+      // The remote launcher also checks the action before evaluating the received
+      // engine. The request remains on stdin; no program or preview file is installed.
+      const launcher = [
+        "import io,json,re,sys",
+        "s=sys.stdin.buffer; h=s.read(16)",
+        "if not re.fullmatch(b'[0-9a-f]{16}',h): raise ValueError('INVALID_FRAME')",
+        "n=int(h,16)",
+        "if not 0<n<=262144: raise ValueError('INVALID_FRAME')",
+        "c=s.read(n); b=s.read(33554433)",
+        "if len(c)!=n or len(b)>33554432: raise ValueError('INVALID_FRAME')",
+        "r=json.loads(b.rstrip(bytes([0])))",
+        "if not isinstance(r,dict) or r.get('action') not in ('batch-inspect','inspect','inventory','check','batch-verify'): raise ValueError('READ_ONLY_ACTION_REQUIRED')",
+        "sys.stdin=io.TextIOWrapper(io.BytesIO(b),encoding='utf-8')",
+        "exec(compile(c,'<cleanup-read-only>','exec'),{'__name__':'__main__'})",
+      ].join("\n");
+      output = await runRemoteBatchSsh(source, "python3 -B -X utf8 -c " + shellQuote(launcher), [], 60000,
+        { remoteMutation: false, stage: "分支目录只读预览", stdinData: Buffer.concat([header, code, body]), completeCleanupInventory: true });
+      const result = JSON.parse(String(output));
+      return result;
+    }
+    if (node.sshBinding) cleanupFail("BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED");
     const runtime = runtimePrepareRequest({ root: node.root, source: script });
     runtime.cacheKey = `${node.host}|${node.port ?? 22}|${node.user ?? ""}|${node.root}|${runtime.sha256}`;
     const knownIdentity = remoteRuntimeIdentities.get(runtime.cacheKey);
@@ -6700,7 +6787,7 @@ function currentRemoteTransferGuard(target, paths, command, taskObservationRequi
     return file === taskRoot || file.startsWith(taskRoot + "/") || taskRoot.startsWith(file + "/");
   }));
   return guardedRemoteWrite(target.remotePath, paths, transfer.operationId, transfer.operationInstanceId, command, shellQuote,
-    Boolean(boundRoots.length) || taskObservationRequired || parent?.taskObservationRequired === true
+    taskObservationRequired || parent?.taskObservationRequired === true
       || transfer.origin?.taskObservationRequired === true || transfer.origin?.kind === "simpleexperiment-code", boundRoots,
     transfer.origin?.kind === "simpleexperiment-code" ? (parent?.codeTakeoverOwners || []) : [], true, target.taskObservationSocket);
 }
@@ -6892,8 +6979,13 @@ async function downloadMappedPaths(options = {}) {
 }
 
 async function downloadMappedPathsCore(options = {}) {
-  const memoryRead = options.memoryOnly === true && options.metricsOnly === true;
-  return withTransferCapacity(options, () => downloadMappedPathsInternal(options), memoryRead ? memoryResultCapacity : transferCapacity);
+  const memoryRead = options.memoryOnly === true;
+  const plan = options.plan || normalizeMappedDownloadEntries(options);
+  const sftp = options.sftp || apiTransferSftp(options);
+  const resources = [fileResourceInput("映射下载", sftp.remotePath, plan.entries.map(entry => entry.remotePath), remoteResourceServer(sftp), "read")];
+  if (!plan.memoryOnly) resources.push(fileResourceInput("映射下载", options.localPath, plan.entries.map(entry => entry.localRelativePath), "local"));
+  return withFileResourceLeases(resources,
+    () => withTransferCapacity(options, () => downloadMappedPathsInternal({ ...options, plan, sftp }), memoryRead ? memoryResultCapacity : transferCapacity));
 }
 
 async function downloadMappedPathsInternal(options = {}) {
@@ -7312,7 +7404,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
         continue;
       }
       const target = pending.get(parsed.name);
-      if (!target || parsed.typeflag !== "0" && parsed.typeflag !== "\0" || parsed.size > maxFileBytes) {
+      if (!target || parsed.typeflag !== "0" && parsed.typeflag !== "\0" || parsed.size > maxFileBytes || target.bytes != null && parsed.size !== target.bytes) {
         throw failExtract(`tar 条目未通过映射校验：${parsed.name || "(empty)"}`);
       }
       archiveBytes += parsed.size;
