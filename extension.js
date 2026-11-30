@@ -8180,6 +8180,9 @@ async function downloadMappedPathsInternal(options = {}) {
       if (!exit.ok && error && error.stage === "extract" && exit.error && exit.error.stage === "transfer") {
         if (error.partialResiduals) exit.error.partialResiduals = error.partialResiduals;
         if (error.partial) exit.error.partial = error.partial;
+        if (error.partialTargets) exit.error.partialTargets = error.partialTargets;
+        if (error.partialTargets?.length) exit.error.message += ` 新建目标可能不完整或身份已变化，请检查：${error.partialTargets.join("、")}。`;
+        if (error.partialResiduals?.length) exit.error.message += ` 暂存保留：${error.partialResiduals.join("、")}。`;
         throw exit.error;
       }
     }
@@ -8447,15 +8450,17 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
   const written = [];
   const staged = [];
   const residuals = [];
+  const partialTargets = [];
   const reader = createTarByteReader(stream);
   const root = path.resolve(localPath);
   let zeroBlocks = 0;
   let archiveBytes = 0;
   const failExtract = (message, extra = {}) => {
-    const error = new Error(`${message}。阶段：解包。下一步：已完成文件保留，未完成目标保持原内容；残留临时文件见 partialResiduals。`);
+    const error = new Error(`${message}。阶段：解包。已完成文件保留；可能不完整或身份已变化的目标见 partialTargets，暂存见 partialResiduals。`);
     error.stage = "extract";
     error.partial = written.slice();
     error.partialResiduals = residuals.slice();
+    error.partialTargets = partialTargets.slice();
     Object.assign(error, extra);
     return error;
   };
@@ -8503,7 +8508,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
       trackTransferResource(handle);
       let received = 0;
       const expectedSha256 = String(target.sha256 || "").toLowerCase();
-      const digest = expectedSha256 ? require("crypto").createHash("sha256") : null;
+      const digest = !overwrite || expectedSha256 ? crypto.createHash("sha256") : null;
       try {
         while (received < parsed.size) {
           if (shouldCancel && shouldCancel()) throw failExtract("传输已取消");
@@ -8534,7 +8539,51 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
     if (stream && stream.sshExit && typeof stream.sshExit.then === "function") await stream.sshExit;
     for (const item of staged) {
       assertMappedAncestorChain(root, item.target.localRelativePath);
-      fs.renameSync(item.staging, item.destination);
+      if (overwrite) {
+        fs.renameSync(item.staging, item.destination);
+      } else {
+        const stageInfo = fs.lstatSync(item.staging);
+        if (stageInfo.isSymbolicLink() || !stageInfo.isFile() || stageInfo.nlink !== 1 || stageInfo.size !== item.size)
+          throw failExtract(`已验证暂存文件发生变化：${item.target.localRelativePath}`);
+        let source, destination;
+        try {
+          source = await fs.promises.open(item.staging, "r");
+          const openedInfo = await source.stat();
+          if (!openedInfo.isFile() || openedInfo.nlink !== 1 || openedInfo.size !== item.size
+            || openedInfo.dev !== stageInfo.dev || openedInfo.ino !== stageInfo.ino)
+            throw new Error(`已验证暂存文件发生变化：${item.target.localRelativePath}`);
+          assertMappedAncestorChain(root, item.target.localRelativePath);
+          destination = await fs.promises.open(item.destination, "wx", stageInfo.mode & 0o777);
+          partialTargets.push(item.destination);
+          const digest = crypto.createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
+          let copied = 0;
+          while (copied < item.size) {
+            if (shouldCancel && shouldCancel()) throw new Error("传输已取消");
+            const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, item.size - copied), copied);
+            if (!bytesRead) throw new Error("已验证暂存文件读取中断");
+            digest.update(buffer.subarray(0, bytesRead));
+            for (let offset = 0; offset < bytesRead;) {
+              const { bytesWritten } = await destination.write(buffer, offset, bytesRead - offset);
+              if (!bytesWritten) throw new Error("本机目标写入中断");
+              offset += bytesWritten;
+            }
+            copied += bytesRead;
+          }
+          if ((await source.stat()).size !== item.size || digest.digest("hex") !== item.sha256)
+            throw new Error("已验证暂存文件内容发生变化");
+          await destination.sync();
+          assertMappedAncestorChain(root, item.target.localRelativePath);
+          const published = await destination.stat(), current = fs.lstatSync(item.destination);
+          if (!published.isFile() || current.isSymbolicLink() || !current.isFile()
+            || published.dev !== current.dev || published.ino !== current.ino)
+            throw new Error("新建目标身份发生变化，未确认下载完成");
+          await destination.close(); destination = undefined;
+        } finally {
+          if (destination) await destination.close();
+          if (source) await source.close();
+        }
+        partialTargets.pop();
+      }
       const index = residuals.indexOf(item.staging);
       if (index >= 0) residuals.splice(index, 1);
       written.push({
@@ -8551,7 +8600,9 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
     const original = error && error.partialResiduals ? error : failExtract(error && error.message || "映射解包失败");
     const cleanupFailures = cleanupMappedStagingFiles(root, residuals);
     original.partialResiduals = cleanupFailures;
-    if (cleanupFailures.length) original.message += ` 暂存保留供同目标重试复用：${cleanupFailures.map((item) => path.basename(item)).join("、")}`;
+    original.partialTargets = partialTargets.slice();
+    if (partialTargets.length) original.message += ` 新建目标可能不完整或身份已变化，请检查：${partialTargets.join("、")}。`;
+    if (cleanupFailures.length) original.message += ` 暂存保留供同目标重试复用：${cleanupFailures.join("、")}`;
     throw original;
   }
   return written;
