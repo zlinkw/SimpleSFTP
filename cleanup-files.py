@@ -18,12 +18,11 @@ import sys
 import time
 
 MAX_CLEANUP_REQUEST_BYTES = 32 * 1024 * 1024
-# Chunked frozen manifests keep every wire message and the whole process
-# memory bounded: the server streams frozen rows into bounded persisted chunks
-# (peak memory is one chunk plus one directory's names, never the row list)
-# and never carries a full inventory in JSON. MAX_FROZEN_MANIFEST_ENTRIES is a
-# walk-stop guard, not the memory bound. Only registered isolated archives use
-# this chain; ordinary confirmed_paths scopes keep the 50000-entry boundary.
+# Chunked manifests stream rows into persisted chunks without sending the full
+# inventory in JSON. Traversal retains sorted directory names along its active
+# recursion stack. MAX_FROZEN_MANIFEST_ENTRIES stops the walk after counting;
+# it is not a pre-allocation memory bound. The confirmed-path chain streams
+# full-content snapshots when the inventory exceeds the threshold.
 CHUNKED_MANIFEST_THRESHOLD = 50000
 MAX_FROZEN_MANIFEST_ENTRIES = 2000000
 CHUNKED_MANIFEST_ROWS = 10000
@@ -51,7 +50,7 @@ def decode_request(raw):
         return request
     # Replies already permit a 16 MiB frozen inventory. Large authenticated
     # inventory-bearing lifecycle requests get a separate, still bounded budget.
-    if len(raw) > 1048576 and (not isinstance(inventory, list) or request.get("action") not in
+    if len(raw) > 1048576 and request.get("action") not in ("delete-fast", "managed-fast-start") and (not isinstance(inventory, list) or request.get("action") not in
             ("managed-start", "managed-observe", "delete", "move", "restore", "isolate", "inspect", "check", "verify", "settle")):
         deny("REQUEST_TOO_LARGE")
     return request
@@ -62,6 +61,7 @@ class GuardError(Exception):
         self.code = code
         self.blocking_path = detail if os.path.isabs(detail) else ""
         self.reason = reason
+        self.target_failures = None
         super().__init__(detail or code)
 
 
@@ -175,11 +175,12 @@ def path_guard(root, rel, allow_clean=False, missing=False, nested_git_root=None
     mounts = mount_points()
     for part in parts:
         cursor = os.path.join(cursor, part)
-        if not os.path.lexists(cursor):
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
             if missing:
                 continue
             deny("MISSING_TARGET", cursor)
-        st = os.lstat(cursor)
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 1024:
             deny("LINK_OR_REPARSE_POINT", cursor)
         if st.st_dev != device or os.path.ismount(cursor) or cursor in mounts:
@@ -193,7 +194,7 @@ def path_guard(root, rel, allow_clean=False, missing=False, nested_git_root=None
     return physical
 
 
-def contents(root, full, expected_type, metadata_only=False, expected_inventory=(), allow_nested_git=False, entry_limit=50000):
+def contents(root, full, expected_type, metadata_only=False, expected_inventory=(), allow_nested_git=False, entry_limit=50000, allow_confirmed_hardlinks=False, allow_branch_root_git=False):
     st = os.lstat(full)
     actual = "directory" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "unknown"
     if actual != expected_type:
@@ -222,13 +223,23 @@ def contents(root, full, expected_type, metadata_only=False, expected_inventory=
             report()
             for leaf in sorted(os.listdir(value)):
                 relative(leaf)
-                if leaf.lower() == "clean_dir" or leaf.lower() == ".git" and not (allow_nested_git and metadata_only and below(root, full)):
+                branch_metadata = allow_branch_root_git and not name and leaf.lower() == ".git"
+                if allow_branch_root_git and not name and leaf.lower() == "clean_dir":
+                    archive = os.path.join(value, leaf)
+                    archive_info = os.lstat(archive)
+                    if stat.S_ISDIR(archive_info.st_mode) and not stat.S_ISLNK(archive_info.st_mode) \
+                            and not getattr(archive_info, "st_file_attributes", 0) & 1024 \
+                            and archive_info.st_dev == st.st_dev and not os.path.ismount(archive) and archive not in mounts \
+                            and observed_path_exists(os.path.join(archive, ".operations")):
+                        deny("BRANCH_CONTROL_ROOT_CONFLICT", os.path.join(archive, ".operations"),
+                             "分支内仍有旧清理状态；请先按配置迁移到独立控制根并重新预览")
+                if leaf.lower() == "clean_dir" and not allow_branch_root_git or leaf.lower() == ".git" and not (branch_metadata or allow_nested_git and metadata_only and below(root, full)):
                     deny("PROTECTED_DESCENDANT", os.path.join(value, leaf),
                          "归档区受保护，不能随父目录删除" if leaf.lower() == "clean_dir" else "仓库元数据仅允许随双确认的整个子目录删除")
                 visit(os.path.join(value, leaf), name + "/" + leaf if name else leaf)
         elif stat.S_ISREG(info.st_mode):
             shared = info.st_nlink > 1 or (str(info.st_dev), str(info.st_ino)) in shared_inodes
-            if info.st_nlink != 1 and not metadata_only:
+            if info.st_nlink != 1 and not metadata_only and not allow_confirmed_hardlinks:
                 deny("SHARED_HARDLINK", value)
             h = None
             if not metadata_only:
@@ -255,21 +266,23 @@ def contents(root, full, expected_type, metadata_only=False, expected_inventory=
             **({"fingerprintMode": "metadata"} if metadata_only else {})}
 
 
-def frozen_rows_stream(root, full, shared_inodes=frozenset(), allow_nested_git=True, entry_limit=MAX_FROZEN_MANIFEST_ENTRIES):
-    # Bounded-memory frozen walk for the >50000 chain: it yields exactly the
-    # metadata-only rows contents() would materialize, in the same pre-order,
-    # but never keeps the row list. Process memory stays O(entries of a single
-    # directory + tree depth + one chunk), no matter how large the archive is.
+def frozen_rows_stream(root, full, shared_inodes=frozenset(), allow_nested_git=True, entry_limit=MAX_FROZEN_MANIFEST_ENTRIES,
+                       content_snapshot=False, allow_branch_root_git=False):
+    # Yield the same metadata or full-content rows as contents() in pre-order,
+    # without retaining the whole row list. Sorted directory names remain in
+    # memory along the active recursion stack; the entry limit is checked when
+    # rows are emitted, after each directory's names have been listed.
     st = os.lstat(full)
     if not stat.S_ISDIR(st.st_mode):
         deny("TYPE_CHANGED")
     mounts = mount_points()
-    progress = {"at": 0, "count": 0}
+    progress = {"at": 0, "count": 0, "bytes": 0}
 
     def report(force=False):
         now = time.monotonic()
         if force or now - progress["at"] >= 1:
-            sys.stderr.write("SIMPLE_PROGRESS " + json.dumps({"phase": "verifying", "processedFiles": progress["count"], "processedBytes": 0}) + "\n")
+            sys.stderr.write("SIMPLE_PROGRESS " + json.dumps({"phase": "hashing" if content_snapshot else "verifying",
+                             "processedFiles": progress["count"], "processedBytes": progress["bytes"]}) + "\n")
             sys.stderr.flush()
             progress["at"] = now
 
@@ -288,25 +301,72 @@ def frozen_rows_stream(root, full, shared_inodes=frozenset(), allow_nested_git=T
             deny("MOUNT_ESCAPE", value)
         if stat.S_ISDIR(info.st_mode):
             yield emit({"path": name, "type": "directory", "device": str(info.st_dev), "inode": str(info.st_ino),
-                        "mtime": str(info.st_mtime_ns), "ctime": str(info.st_ctime_ns)})
+                        **({} if content_snapshot else {"mtime": str(info.st_mtime_ns), "ctime": str(info.st_ctime_ns)})})
             for leaf in sorted(os.listdir(value)):
                 relative(leaf)
-                if leaf.lower() == "clean_dir" or leaf.lower() == ".git" and not (allow_nested_git and below(root, full)):
+                branch_metadata = content_snapshot and allow_branch_root_git and not name and leaf.lower() == ".git"
+                if content_snapshot and allow_branch_root_git and not name and leaf.lower() == "clean_dir":
+                    archive = os.path.join(value, leaf)
+                    archive_info = os.lstat(archive)
+                    if stat.S_ISDIR(archive_info.st_mode) and not stat.S_ISLNK(archive_info.st_mode) \
+                            and not getattr(archive_info, "st_file_attributes", 0) & 1024 \
+                            and archive_info.st_dev == st.st_dev and not os.path.ismount(archive) and archive not in mounts \
+                            and observed_path_exists(os.path.join(archive, ".operations")):
+                        deny("BRANCH_CONTROL_ROOT_CONFLICT", os.path.join(archive, ".operations"))
+                if (leaf.lower() == "clean_dir" and not (content_snapshot and allow_branch_root_git)
+                        or leaf.lower() == ".git" and not (branch_metadata or not content_snapshot and allow_nested_git and below(root, full))):
                     deny("PROTECTED_DESCENDANT", os.path.join(value, leaf),
                          "归档区受保护，不能随父目录删除" if leaf.lower() == "clean_dir" else "仓库元数据仅允许随双确认的整个子目录删除")
                 yield from visit(os.path.join(value, leaf), name + "/" + leaf if name else leaf)
         elif stat.S_ISREG(info.st_mode):
+            file_hash = None
+            if content_snapshot:
+                file_hash = hashlib.sha256()
+                with open(value, "rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        file_hash.update(block)
+                        progress["bytes"] += len(block)
+                        report()
             after = os.lstat(value)
             if (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 deny("CONTENT_CHANGED")
             shared = info.st_nlink > 1 or (str(info.st_dev), str(info.st_ino)) in shared_inodes
             yield emit({"path": name, "type": "file", "size": info.st_size, "mtime": str(info.st_mtime_ns), "device": str(info.st_dev), "inode": str(info.st_ino),
-                        **({"hardlink": True} if shared else {"ctime": str(info.st_ctime_ns)})})
+                        **({"sha256": file_hash.hexdigest()} if content_snapshot else {"hardlink": True} if shared else {"ctime": str(info.st_ctime_ns)})})
         else:
             deny("UNCERTAIN_TYPE", value)
 
     yield from visit(full, "")
     report(True)
+
+
+def fast_content_snapshot(root, full, allow_branch_root_git=False, on_row=None):
+    # Match contents() without retaining more than the small-snapshot row
+    # boundary or sending a large inventory; traversal still sorts names.
+    h = hashlib.sha256(b"[")
+    count = 0
+    inventory = []
+    ancestors = []
+    for row in frozen_rows_stream(root, full, allow_nested_git=False, content_snapshot=True,
+                                  allow_branch_root_git=allow_branch_root_git):
+        if count:
+            h.update(b",")
+        h.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        count += 1
+        if inventory is not None:
+            if count <= CHUNKED_MANIFEST_THRESHOLD:
+                inventory.append(row)
+            else:
+                inventory = None
+        if on_row is not None:
+            parent = row["path"].rpartition("/")[0] if row["path"] else None
+            while ancestors and ancestors[-1]["path"] != parent:
+                ancestors.pop()
+            on_row({**row, "parents": [dict(item) for item in ancestors]})
+            if row["type"] == "directory":
+                ancestors.append({"path": row["path"], "device": row["device"], "inode": row["inode"]})
+    h.update(b"]")
+    return {"fingerprint": h.hexdigest(), "count": count, "inventory": inventory}
 
 
 def stream_frozen_preview(root, full, shared_inodes=frozenset(), entry_limit=MAX_FROZEN_MANIFEST_ENTRIES, collect_limit=None):
@@ -373,21 +433,40 @@ def open_handles(full):
 
 
 def tracked_dirty(root, rel):
-    cursor = root
-    git_marker = os.path.join(cursor, ".git")
-    while not os.path.lexists(git_marker) and cursor != os.path.dirname(cursor):
-        cursor = os.path.dirname(cursor)
+    cursor = os.path.dirname(os.path.join(root, *rel.split("/")))
+    while True:
         git_marker = os.path.join(cursor, ".git")
-    if not os.path.lexists(git_marker):
-        return
-    marker = os.lstat(git_marker)
+        try:
+            marker = os.lstat(git_marker)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(cursor)
+            if parent == cursor:
+                return
+            cursor = parent
     if stat.S_ISLNK(marker.st_mode) or getattr(marker, "st_file_attributes", 0) & 1024:
         deny("LINK_OR_REPARSE_POINT")
-    result = subprocess.run(["git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--", rel], capture_output=True, timeout=8, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    target = os.path.relpath(os.path.join(root, *rel.split("/")), cursor)
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    git = ["git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", cursor]
+    try:
+        result = subprocess.run(git + ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none", "--", target], capture_output=True, timeout=8, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        deny("GIT_CHECK_FAILED")
     if result.returncode:
         deny("GIT_CHECK_FAILED")
     if result.stdout:
-        deny("DIRTY_TRACKED_TARGET")
+        deny("DIRTY_TRACKED_TARGET", os.path.join(root, *rel.split("/")))
+    try:
+        flags = subprocess.run(git + ["ls-files", "-v", "-z", "--", target], capture_output=True, timeout=8, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        deny("GIT_CHECK_FAILED")
+    if flags.returncode:
+        deny("GIT_CHECK_FAILED")
+    for item in flags.stdout.split(b"\0"):
+        if item and (item[:1] == b"S" or b"a" <= item[:1] <= b"z"):
+            deny("GIT_INDEX_FLAGS_UNVERIFIED", os.path.join(root, *rel.split("/")))
 
 
 def formal_cleanup_owner(root, target, owner):
@@ -571,7 +650,7 @@ def parent_cd(root, full):
     parent = checked_parent(root, full, "PARENT_CD_FAILED")
     try:
         os.chdir(parent)
-        if os.path.realpath(os.getcwd()) != parent:
+        if os.path.normcase(os.path.realpath(os.getcwd())) != os.path.normcase(parent):
             deny("PARENT_CD_FAILED", parent, "当前物理目录与目标直接父目录不一致")
     except OSError:
         deny("PARENT_CD_FAILED", parent, "无法进入或核验目标直接父目录")
@@ -753,38 +832,30 @@ def chunked_read_chunk(root, key, index, expected_digest):
     return rows
 
 
-def chunked_manifest_trim(root, key, summary, total_chunks):
-    # P0 metadata trim: only files this operation provably produced are ever
-    # removed, and the set is taken from the bound summary, never from scanning
-    # the directory. The exact bound set is summary.json plus the hash-bound
-    # chunk files enumerated by summary["chunkDigests"]. Each removal rechecks
-    # the canonical guarded path, regular type, single link and the bound
-    # digest/identity before entering the parent, then re-verifies the same
-    # inode/device/size/mtime after the production parent_cd guard really
-    # entered the direct parent (physical-cwd recheck), and only "./<leaf>"
-    # reaches unlink/rmdir. Unknown, injected, changed, oversized or linked
-    # entries are retained and reported; every skip or error is surfaced. The
-    # completed artifact-subtree deletion never fails because of this optional
-    # trim, and a directory that was not fully trimmed is never claimed as
-    # trimmed.
-    report = {"status": "retained", "removed": [], "retained": [], "errors": [],
-              "directoryRemoved": False, "unknownNames": []}
+def chunked_manifest_compact(root, key, summary, total_chunks):
+    # Only this operation's verified state files are rewritten; no additional
+    # file or directory is removed. Unknown or changed entries stay intact.
+    report = {"status": "incomplete", "compacted": [], "retained": [], "errors": [], "unknownNames": []}
     try:
         directory = chunked_manifest_dir(root, key)
     except (GuardError, OSError) as error:
         report["errors"].append("manifest-dir:" + str(getattr(error, "code", type(error).__name__)))
         return report
-    bound = {"summary.json": ("summary", None)}
+    bound = {}
     digests = summary.get("chunkDigests") if isinstance(summary.get("chunkDigests"), list) else []
     for index in range(total_chunks):
         bound["chunk-%06d.json" % index] = ("chunk", digests[index] if index < len(digests) else None)
+    bound["summary.json"] = ("summary", None)
     try:
-        directory_stat = os.lstat(directory)
+        os.lstat(directory)
     except OSError as error:
         report["errors"].append("directory-lstat:" + type(error).__name__)
         return report
-    for name in sorted(bound):
+    for name in bound:
         kind, expected_digest = bound[name]
+        if kind == "summary" and (report["retained"] or report["errors"]):
+            report["retained"].append({"name": name, "reason": "chunk-compaction-incomplete"})
+            continue
         try:
             full = path_guard(root, "clean_dir/.operations/frozen/%s/%s" % (key, name), True, True)
             if not os.path.lexists(full):
@@ -819,8 +890,9 @@ def chunked_manifest_trim(root, key, summary, total_chunks):
                     or after.st_size != st.st_size or after.st_mtime_ns != st.st_mtime_ns):
                 report["retained"].append({"name": name, "reason": "identity-after-cd"})
                 continue
-            os.unlink(child)
-            report["removed"].append(name)
+            write_control_json(root, "clean_dir/.operations/frozen/%s/%s" % (key, name),
+                               {"schemaVersion": 1, "state": "completed", "manifestKey": key})
+            report["compacted"].append(name)
         except (GuardError, OSError) as error:
             report["errors"].append("%s:%s" % (name, getattr(error, "code", type(error).__name__)))
     try:
@@ -829,40 +901,24 @@ def chunked_manifest_trim(root, key, summary, total_chunks):
         report["errors"].append("listing:" + type(error).__name__)
         return report
     report["unknownNames"] = [name for name in entries if name not in bound]
-    if not entries:
-        try:
-            child = parent_cd(root, directory)
-            after = os.lstat(child)
-            if not stat.S_ISDIR(after.st_mode) or after.st_ino != directory_stat.st_ino or after.st_dev != directory_stat.st_dev:
-                report["errors"].append("directory:IDENTITY_AFTER_CD")
-            else:
-                os.rmdir(child)
-                report["directoryRemoved"] = True
-        except (GuardError, OSError) as error:
-            report["errors"].append("directory:" + str(getattr(error, "code", type(error).__name__)))
-    report["status"] = ("trimmed" if not entries and report["directoryRemoved"]
-                        and not report["retained"] and not report["errors"] else "retained")
+    if not report["retained"] and not report["errors"] and not report["unknownNames"]:
+        report["status"] = "compacted"
     return report
 
 
 def chunked_permanent_delete(root, request, identity):
-    # The only >50000-entry deletion chain (registered isolated archives with a
-    # confirmed exact path; ordinary confirmed_paths scopes keep the existing
-    # 50000-entry boundary and are NOT advertised as chunked). Every pass is
-    # streaming: two bounded walks (the same metadata-only verification
-    # strength as the confirmed-path small path) re-derive the frozen digest,
-    # then persist hash-bound chunks plus the applied watermark before the
-    # first unlink. Process memory never holds the whole row list. Only a
-    # minimal anti-replay identity survives completion, never the file list.
+    # Legacy registered-isolation implementation. New confirmed paths use
+    # the content-bound managed-fast chain instead of this metadata snapshot.
     target = request["target"]
     if target.get("authorizationMode") != "confirmed_paths" or target.get("type") != "directory" or target.get("chunked") is not True:
         deny("INVALID_REQUEST")
     archived_rel = archived_control_rel(target)
     if archived_rel is None:
         deny("NOT_REGISTERED_ISOLATION")
-    archived_state = isolation_state(root, archived_rel)
+    control, _ = cleanup_control_root(request, root, [archived_rel])
+    archived_state = isolation_state(control, archived_rel)
     if archived_state and archived_state.get("state") == "deleted":
-        return {"ok": True, "rootIdentity": identity, "alreadyDeleted": True, "state": "completed", "verifiedBy": "isolation_deleted"}
+        deny("CLEANUP_REQUERY_REQUIRED", archived_rel, "旧删除状态不能证明当前路径和执行器状态，请先重新查询。")
     if not archived_state or archived_state.get("state") != "isolated":
         deny("NOT_REGISTERED_ISOLATION", archived_rel, "只有已登记的隔离产物子树可以经确认路径永久删除")
     if target["destination"] != archived_rel:
@@ -870,7 +926,7 @@ def chunked_permanent_delete(root, request, identity):
     full = path_guard(root, archived_rel, True)
     checked_parent(root, full)
     key = manifest_key(request["operationId"], archived_rel, target["destination"])
-    summary = chunked_manifest_read(root, key, "summary.json")
+    summary = chunked_manifest_read(control, key, "summary.json")
     applied = summary.get("applied", 0) if isinstance(summary, dict) else 0
     if summary is not None and (summary.get("schemaVersion") != 1 or not isinstance(summary.get("fingerprint"), str)
             or not isinstance(summary.get("count"), int)
@@ -894,18 +950,18 @@ def chunked_permanent_delete(root, request, identity):
             buffer.append(row)
             if len(buffer) == CHUNKED_MANIFEST_ROWS:
                 data = json.dumps(buffer, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                chunked_manifest_write(root, key, "chunk-%06d.json" % len(chunk_digests), data)
+                chunked_manifest_write(control, key, "chunk-%06d.json" % len(chunk_digests), data)
                 chunk_digests.append(hashlib.sha256(data).hexdigest())
                 buffer = []
         if buffer:
             data = json.dumps(buffer, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            chunked_manifest_write(root, key, "chunk-%06d.json" % len(chunk_digests), data)
+            chunked_manifest_write(control, key, "chunk-%06d.json" % len(chunk_digests), data)
             chunk_digests.append(hashlib.sha256(data).hexdigest())
         if count != count1 or h.hexdigest() != target["fingerprint"]:
             deny("CONTENT_CHANGED", full, "冻结清单与当前目标不一致，请重新预览并双确认")
         summary = {"schemaVersion": 1, "fingerprint": target["fingerprint"], "count": count, "applied": 0,
                    "chunkDigests": chunk_digests}
-        write_control_json(root, "clean_dir/.operations/frozen/%s/summary.json" % key, summary)
+        write_control_json(control, "clean_dir/.operations/frozen/%s/summary.json" % key, summary)
     total = summary["count"]
     total_chunks = (total + CHUNKED_MANIFEST_ROWS - 1) // CHUNKED_MANIFEST_ROWS
     chunk_digests = summary.get("chunkDigests")
@@ -919,24 +975,21 @@ def chunked_permanent_delete(root, request, identity):
         # a time, applied from the newest frozen chunk backwards; the watermark
         # is persisted only after a whole chunk succeeded.
         index = total_chunks - 1 - done
-        rows = chunked_read_chunk(root, key, index, chunk_digests[index] if chunk_digests is not None else None)
+        rows = chunked_read_chunk(control, key, index, chunk_digests[index] if chunk_digests is not None else None)
         chunked_apply_rows(root, full, rows, run_fresh)
         done += 1
-        write_control_json(root, "clean_dir/.operations/frozen/%s/summary.json" % key,
+        write_control_json(control, "clean_dir/.operations/frozen/%s/summary.json" % key,
                            {**summary, "applied": done})
         progress_heartbeat()
     if os.path.lexists(full):
         deny("SOURCE_STILL_EXISTS", full)
-    write_control_json(root, isolation_control_rel(archived_rel), {"schemaVersion": 1, "state": "deleted",
+    write_control_json(control, isolation_control_rel(archived_rel), {"schemaVersion": 1, "state": "deleted",
                                                                     "operationId": request["operationId"], "destination": archived_rel, "deletedAt": time.time()})
-    trim = chunked_manifest_trim(root, key, summary, total_chunks)
+    compact = chunked_manifest_compact(control, key, summary, total_chunks)
     result = {"ok": True, "rootIdentity": identity, "receipt": {"operationId": request["operationId"], "action": "delete", "phase": "completed",
             "chunked": True, "count": summary["count"], "fingerprint": summary["fingerprint"], "destination": target["destination"]}}
-    if trim["status"] != "trimmed":
-        # The artifact-subtree deletion fact stands on its own; an incomplete
-        # optional trim is a separate honestly-reported fact, never hidden and
-        # never turned into a second deletion pass.
-        result["manifestTrim"] = trim
+    if compact["status"] != "compacted":
+        result["manifestCompaction"] = compact
     return result
 
 
@@ -1174,9 +1227,17 @@ def completion_control_rel(key):
     return "clean_dir/.operations/managed/complete-" + key + ".json"
 
 
+def observed_path_exists(full):
+    try:
+        os.lstat(full)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def read_control_json(root, control_rel, limit=65536):
     full = path_guard(root, control_rel, True, True)
-    if not os.path.lexists(full):
+    if not observed_path_exists(full):
         return None
     before = os.lstat(full)
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
@@ -1242,25 +1303,16 @@ def register_isolation(root, destination_rel, source_rel, operation_id, value, m
 
 
 # ---------------------------------------------------------------------------
-# v1.9 fast confirmed-path deletion chain (the single production executor for
-# user-confirmed exact paths). The confirmation binds the ENTRY identity only
-# (device+inode+type of each explicitly selected path); descendants are never
-# content-hashed or fingerprint-frozen. A selected directory is first renamed
-# inside its verified direct parent, on the same filesystem and without ever
-# overwriting, to a unique isolation name; afterwards only that new name is
-# removed, so a result that reappears under the original path is preserved.
-# Scattered files are removed grouped by their verified direct parent with
-# one entry lstat each. Kept hard constraints: full ancestor link/reparse/
-# mount/protected-name walk, safe root, physical direct-parent cwd check,
-# delete arguments only ./<direct child>, serial mutation, double confirmation
-# (the client binds the batch digest; a replaced entry refuses with
-# ENTRY_IDENTITY_CHANGED and must be re-confirmed). No handle scan, no task
-# registry gate, no content hashing.
+# Confirmed paths bind the selected entries and their contents to the preview.
+# Recheck the complete batch before mutation and each file before unlinking;
+# remove only direct children of a verified physical parent, serially. Links,
+# mount escapes and protected descendants are refused. No task registry gate.
 
 FAST_BATCH_LIMIT = 5000
 FAST_TREE_MAX_DEPTH = 256
 ISOLATION_SUFFIX = "__iso_"
-FAST_CAPABILITIES = {"confirmedPathFastDelete": 1, "batchEntryInspect": 1}
+FAST_CAPABILITIES = {"confirmedPathFastDelete": 1, "batchEntryInspect": 1, "confirmedContentSnapshot": 1,
+                     "streamedContentSnapshot": 1}
 # Explicit batch-phase fact: the fast chain sets "started" immediately before
 # the first mutation syscall, so a failed delete-fast batch can prove whether
 # partial changes were made. Retry safety reads this fact - never the error
@@ -1276,7 +1328,7 @@ def isolation_name(operation_id, rel, leaf):
         (str(operation_id) + "\n" + rel).encode("utf-8")).hexdigest()[:16]
 
 
-def fast_entry_check(root, item, operation_id):
+def fast_entry_check(root, item, operation_id, control=None):
     """Entry-only guard + frozen identity compare; never enumerates descendants."""
     if not isinstance(item, dict) or item.get("type") not in ("file", "directory"):
         deny("UNCERTAIN_TYPE")
@@ -1286,15 +1338,26 @@ def fast_entry_check(root, item, operation_id):
     relative(rel)
     archived = bool(ARCHIVED_BATCH_RE.match(rel))
     full = path_guard(root, rel, allow_clean=archived, missing=True)
-    if not os.path.lexists(full):
+    def old_isolation_hint():
+        try:
+            return isolation_state(control or root, rel) or {}
+        except GuardError as error:
+            if error.code != "CLEANUP_CONTROL_CHANGED":
+                raise
+            return {"state": "unknown", "hintError": error.code}
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
         row = {"relativePath": rel, "type": item["type"], "missing": True, "absolutePath": full, "archived": archived}
         if archived:
             # A missing archived entry still answers from its registration, so
             # a finished permanent deletion stays distinguishable from an
             # unexplained absence; nothing is created or touched here.
-            row["isolationState"] = (isolation_state(root, rel) or {}).get("state")
+            state = old_isolation_hint()
+            row["isolationState"] = state.get("state")
+            if state.get("hintError"):
+                row["isolationHintError"] = state["hintError"]
         return row
-    st = os.lstat(full)
     actual = "directory" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "unknown"
     if actual != item["type"]:
         deny("TYPE_CHANGED", full)
@@ -1303,23 +1366,80 @@ def fast_entry_check(root, item, operation_id):
            "device": str(st.st_dev), "inode": str(st.st_ino),
            "size": st.st_size if actual == "file" else 0, "mtime": str(st.st_mtime_ns)}
     if archived:
-        state = isolation_state(root, rel)
+        state = old_isolation_hint()
         row["isolationState"] = (state or {}).get("state")
+        if state.get("hintError"):
+            row["isolationHintError"] = state["hintError"]
         # Move-moment facts persisted with the registration at rename time,
         # whitelisted verbatim; an older record simply carries no such keys.
         completion = {name: state[name] for name in ISOLATION_COMPLETION_KEYS if isinstance(state, dict) and name in state}
         if completion:
             row["isolationCompletion"] = completion
-    elif actual == "directory":
-        row["isolationName"] = isolation_name(operation_id, rel, os.path.basename(full))
-    for key in ("device", "inode"):
-        if item.get(key) is not None and str(item[key]) != row[key]:
-            deny("ENTRY_IDENTITY_CHANGED", full, "所选入口在确认后被替换为另一个对象，请重新确认")
+    for key in ("device", "inode", "size", "mtime"):
+        if item.get(key) is not None and str(item[key]) != str(row[key]):
+            deny("ENTRY_IDENTITY_CHANGED", full, "所选入口在确认后发生变化，请重新确认")
     return row
 
 
+def branch_worktree_identity(root, rel, binding, require_absent=False):
+    if not isinstance(binding, dict) or not isinstance(binding.get("commonDir"), str) or not isinstance(binding.get("workspace"), str):
+        deny("INVALID_BRANCH_TARGET")
+    if not os.path.isabs(binding["commonDir"]) or not os.path.isabs(binding["workspace"]):
+        deny("INVALID_BRANCH_TARGET")
+    common = os.path.abspath(binding["commonDir"])
+    workspace = os.path.abspath(binding["workspace"])
+    if os.path.normcase(os.path.realpath(common)) != os.path.normcase(common) \
+            or os.path.normcase(os.path.join(common, "worktrees")) != os.path.normcase(root) \
+            or "/" in relative(rel):
+        deny("INVALID_BRANCH_TARGET")
+    metadata = path_guard(root, rel, True)
+    pointer = os.path.join(metadata, "gitdir")
+    before = os.lstat(pointer)
+    if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_size > 4096:
+        deny("INVALID_BRANCH_TARGET")
+    with open(pointer, "r", encoding="utf-8") as stream:
+        backlink = stream.read().strip()
+    after = os.lstat(pointer)
+    if not backlink or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) \
+            or os.path.normcase(os.path.abspath(os.path.join(metadata, backlink))) != os.path.normcase(os.path.join(workspace, ".git")):
+        deny("ENTRY_IDENTITY_CHANGED", pointer)
+    if require_absent:
+        if observed_path_exists(workspace):
+            deny("BRANCH_WORKTREE_STILL_PRESENT", workspace)
+    else:
+        if os.path.normcase(os.path.realpath(workspace)) != os.path.normcase(workspace):
+            deny("INVALID_BRANCH_TARGET")
+        marker = os.path.join(workspace, ".git")
+        marker_stat = os.lstat(marker)
+        if not stat.S_ISREG(marker_stat.st_mode) or stat.S_ISLNK(marker_stat.st_mode) or marker_stat.st_size > 4096:
+            deny("INVALID_BRANCH_TARGET")
+        with open(marker, "r", encoding="utf-8") as stream:
+            marker_value = stream.read().strip()
+        marker_after = os.lstat(marker)
+        if (marker_stat.st_dev, marker_stat.st_ino, marker_stat.st_size, marker_stat.st_mtime_ns) != (marker_after.st_dev, marker_after.st_ino, marker_after.st_size, marker_after.st_mtime_ns) \
+                or not marker_value.startswith("gitdir: ") \
+                or os.path.normcase(os.path.abspath(os.path.join(workspace, marker_value[8:]))) != os.path.normcase(metadata):
+            deny("ENTRY_IDENTITY_CHANGED", marker)
+    return {"commonDir": common, "workspace": workspace, "metadata": metadata}
+
+
+def cleanup_node_identity():
+    # Optional cross-route identity from this same read-only preview process.
+    # Platforms without this fact retain single-route cleanup support.
+    if not hasattr(os, "getuid"):
+        return None
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as stream:
+            boot = stream.read().strip().lower()
+    except (OSError, UnicodeError):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", boot):
+        return None
+    return {"bootId": boot, "user": str(os.getuid())}
+
+
 def batch_inspect(root, identity, request):
-    """One read-only metadata transfer for the whole confirmed selection.
+    """Read the selected entries and their complete content snapshots.
 
     An empty target list is a pure capability probe: it returns the ABI
     versions without touching any entry, so a paired integration can detect
@@ -1330,11 +1450,95 @@ def batch_inspect(root, identity, request):
     targets = request.get("targets")
     if not isinstance(targets, list) or len(targets) > FAST_BATCH_LIMIT:
         deny("FAST_BATCH_INVALID")
+    branch_read = request.get("branchRootReadOnly") is True
+    worktree_read = request.get("branchWorktreeReadOnly") is True
+    if worktree_read and (branch_read or len(targets) != 1 or not isinstance(targets[0], dict) or targets[0].get("type") != "directory"):
+        deny("INVALID_BRANCH_PREVIEW")
+    if branch_read and (len(targets) != 1 or not isinstance(targets[0], dict) or targets[0].get("type") != "directory"
+            or not isinstance(targets[0].get("relativePath"), str) or "/" in targets[0]["relativePath"]):
+        deny("INVALID_BRANCH_PREVIEW")
     operation_id = str(request.get("operationId") or "")
     mount_reads = _MOUNT_CACHE["reads"]
     started = time.monotonic()
-    rows = [fast_entry_check(root, item, operation_id) for item in targets]
-    return {"ok": True, "rootIdentity": identity, "capabilities": dict(FAST_CAPABILITIES), "targets": rows,
+    rels = [item.get("relativePath") for item in targets if isinstance(item, dict) and isinstance(item.get("relativePath"), str)]
+    control, _ = cleanup_control_root(request, root, rels)
+    rows = [fast_entry_check(root, item, operation_id, control) for item in targets]
+    if worktree_read and not rows[0].get("missing"):
+        binding = request.get("branchWorktreeBinding")
+        rows[0]["branchWorktreeIdentity"] = branch_worktree_identity(root, rows[0]["relativePath"], binding,
+            isinstance(binding, dict) and binding.get("workspaceAbsent") is True)
+    if branch_read and not rows[0].get("missing"):
+        # A registered branch root may not be a child of another repository,
+        # including one not represented by this host's project registry.
+        ancestor = root
+        while True:
+            marker = os.path.join(ancestor, ".git")
+            try:
+                os.lstat(marker)
+            except FileNotFoundError:
+                pass
+            else:
+                deny("PROTECTED_DESCENDANT", marker, "分支目录位于其他仓库内部，不能整体删除")
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                break
+            ancestor = parent
+    for row in rows:
+        if not row.get("missing"):
+            tracked_dirty(root, row["relativePath"])
+            if branch_read:
+                marker = os.path.join(row["absolutePath"], ".git")
+                try:
+                    marker_info = os.lstat(marker)
+                except FileNotFoundError:
+                    marker_info = None
+                row["branchGitPresent"] = marker_info is not None
+                if marker_info is not None:
+                    if stat.S_ISLNK(marker_info.st_mode) or getattr(marker_info, "st_file_attributes", 0) & 1024 \
+                            or not (stat.S_ISDIR(marker_info.st_mode) or stat.S_ISREG(marker_info.st_mode)):
+                        deny("LINK_OR_REPARSE_POINT", marker)
+                    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                    env["GIT_OPTIONAL_LOCKS"] = "0"
+                    try:
+                        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", row["absolutePath"],
+                            "status", "--porcelain=v1", "-z", "--untracked-files=all"], capture_output=True, timeout=15, env=env)
+                        if result.returncode:
+                            row["branchGitError"] = (result.stderr or b"git status failed").decode("utf-8", "replace")
+                        else:
+                            row["branchGitDirty"] = bool(result.stdout)
+                            row["branchGitStatus"] = result.stdout.decode("utf-8", "replace").replace("\x00", "\n")
+                            git_dir = subprocess.run(["git", "--no-optional-locks", "-C", row["absolutePath"], "rev-parse", "--absolute-git-dir"],
+                                capture_output=True, timeout=15, env=env)
+                            common_dir = subprocess.run(["git", "--no-optional-locks", "-C", row["absolutePath"], "rev-parse", "--git-common-dir"],
+                                capture_output=True, timeout=15, env=env)
+                            if git_dir.returncode or common_dir.returncode:
+                                row["branchGitError"] = (git_dir.stderr or common_dir.stderr or b"git metadata unavailable").decode("utf-8", "replace")
+                            else:
+                                git_text = git_dir.stdout.decode("utf-8")
+                                common_text = common_dir.stdout.decode("utf-8")
+                                if not git_text.endswith("\n") or not common_text.endswith("\n"):
+                                    raise ValueError("git metadata path incomplete")
+                                git_path = git_text[:-1]
+                                common_path = common_text[:-1]
+                                if os.name == "nt":
+                                    git_path = git_path[:-1] if git_path.endswith("\r") else git_path
+                                    common_path = common_path[:-1] if common_path.endswith("\r") else common_path
+                                if not os.path.isabs(git_path) or not common_path or any(ord(ch) < 32 for ch in git_path + common_path):
+                                    raise ValueError("git metadata path invalid")
+                                row["branchGitDir"] = os.path.realpath(git_path)
+                                row["branchGitCommonDir"] = os.path.realpath(os.path.join(row["absolutePath"], common_path))
+                    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired) as error:
+                        row["branchGitError"] = str(error)
+            frozen = (fast_content_snapshot(root, row["absolutePath"], allow_branch_root_git=branch_read)
+                      if row["type"] == "directory" else contents(root, row["absolutePath"], row["type"],
+                          entry_limit=float("inf"), allow_confirmed_hardlinks=True))
+            row["fingerprint"] = frozen["fingerprint"]
+            if frozen["inventory"] is None:
+                row["snapshotMode"] = "stream-v1"
+                row["snapshotCount"] = frozen["count"]
+            else:
+                row["inventory"] = frozen["inventory"]
+    return {"ok": True, "rootIdentity": identity, "nodeIdentity": cleanup_node_identity(), "capabilities": dict(FAST_CAPABILITIES), "targets": rows,
             # entryReads counts one entry-level metadata read per target; it
             # is deliberately not presented as a raw syscall total.
             "metrics": {"selected": len(rows), "entryReads": len(rows),
@@ -1344,6 +1548,8 @@ def batch_inspect(root, identity, request):
 
 def batch_verify(root, identity, request):
     """Active presence query after a fast deletion; entry-only and read-only."""
+    if request.get("rootIdentity") is not None and request["rootIdentity"] != identity:
+        deny("ROOT_IDENTITY_CHANGED")
     if request.get("authorizationMode") != "confirmed_paths":
         deny("INVALID_AUTHORIZATION_MODE")
     entries = request.get("entries")
@@ -1358,16 +1564,47 @@ def batch_verify(root, identity, request):
             deny("INVALID_TARGET")
         relative(rel)
         full = path_guard(root, rel, allow_clean=bool(ARCHIVED_BATCH_RE.match(rel)), missing=True)
-        if not os.path.lexists(full):
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
             rows.append({"relativePath": rel, "type": item["type"], "status": "gone"})
             continue
-        st = os.lstat(full)
         same = (item.get("device") is None or str(st.st_dev) == str(item["device"])) \
             and (item.get("inode") is None or str(st.st_ino) == str(item["inode"]))
         kind = "directory" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "unknown"
         rows.append({"relativePath": rel, "status": "present" if same else "replaced", "type": kind,
                      "device": str(st.st_dev), "inode": str(st.st_ino)})
     return {"ok": True, "rootIdentity": identity, "targets": rows}
+
+
+FAST_WINDOW_SCOPE_CACHE = {}
+
+
+def cleanup_window_paths(root, pane, encoded_binding, binding):
+    paths = [binding.get(name) for name in ("relativePath", "destination") if binding.get(name)]
+    if binding.get("fastPayload") is not True:
+        return paths
+    count = binding.get("payloadCount")
+    # Both the admission header and command derive from the bounded request.
+    max_chunks = ((2 * MAX_CLEANUP_REQUEST_BYTES + 1048576) * 4 // 3 + 8191) // 8192 + 1
+    if type(count) is not int or not 1 <= count <= max_chunks:
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", pane)
+    try:
+        cache_key = (pane, encoded_binding)
+        cached = FAST_WINDOW_SCOPE_CACHE.get(cache_key)
+        if cached is None:
+            encoded = "".join(managed_tmux(["show-option", "-wv", "-t", pane, "@sftp_payload_" + str(i)]) for i in range(count))
+            payload = base64.b64decode(encoded, validate=True)
+            header_length = int(payload[:16], 16)
+            command = json.loads(payload[16 + header_length:])
+            if command.get("root") != root or command.get("operationId") != binding.get("operationId") \
+                    or not isinstance(command.get("entries"), list):
+                raise ValueError("binding mismatch")
+            cached = [relative(item["relativePath"]) for item in command["entries"]]
+            FAST_WINDOW_SCOPE_CACHE[cache_key] = cached
+        return paths + cached
+    except (GuardError, ValueError, KeyError, TypeError, UnicodeError):
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", pane)
 
 
 def cleanup_executor_inventory(root):
@@ -1385,25 +1622,27 @@ def cleanup_executor_inventory(root):
     inventory = []
     for line in lines:
         fields = line.split("\t")
-        if len(fields) != 4 or fields[2] == "1" or not fields[3]:
+        if len(fields) != 4 or fields[2] not in ("0", "1"):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if fields[2] == "1" or not fields[3]:
             continue
         try:
             binding = json.loads(base64.urlsafe_b64decode(fields[3]).decode("utf-8"))
         except (ValueError, UnicodeError):
             deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", fields[0])
+        if not isinstance(binding, dict):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", fields[0])
         if binding.get("root") == root:
-            inventory.append((fields[0], fields[1], binding))
+            inventory.append((fields[0], fields[1], cleanup_window_paths(root, fields[1], fields[3], binding)))
     return inventory, True
 
 
 def executors_for_paths(inventory, root, paths):
     """Window facts for one group's exact paths, matched inside the shared sweep."""
     result = []
-    for window_id, pane_id, binding in inventory:
-        for name in ("relativePath", "destination"):
-            if not binding.get(name):
-                continue
-            active = path_guard(root, relative(binding[name]), True, True)
+    for window_id, pane_id, names in inventory:
+        for name in names:
+            active = path_guard(root, relative(name), True, True)
             if any(full == active or below(full, active) or below(active, full) for full in paths):
                 result.append({"windowId": window_id, "paneId": pane_id})
                 break
@@ -1418,11 +1657,13 @@ def observe_entry(root, rel, expected_type, device=None, inode=None):
     on disk (identity drift, type change, link) is replaced - new data, never
     the frozen entry.
     """
-    full = path_guard(root, rel, bool(ARCHIVED_BATCH_RE.match(rel)), True)
-    if not os.path.lexists(full):
+    empty_parent = expected_type == "directory" and re.fullmatch(r"clean_dir/job-[a-f0-9]{48}", rel) is not None
+    full = path_guard(root, rel, bool(ARCHIVED_BATCH_RE.match(rel)) or empty_parent, True)
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
         return {"status": "gone", "absolutePath": full,
                 "target": {"missing": True, "type": expected_type, "absolutePath": full}}
-    st = os.lstat(full)
     kind = "directory" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "unknown"
     same = (device is None or str(st.st_dev) == str(device)) and (inode is None or str(st.st_ino) == str(inode))
     return {"status": "present" if same and kind == expected_type else "replaced", "absolutePath": full,
@@ -1488,6 +1729,12 @@ def batch_observe(root, identity, request):
                    "error": {"code": error.code, "message": str(error) or error.code}}
             if iso_rel is not None:
                 row["isolationChecked"] = False
+        except OSError as error:
+            row = {"key": key, "relativePath": item["relativePath"], "type": item.get("type"),
+                   "executors": [], "executorsChecked": False,
+                   "error": {"code": "PERMISSION_DENIED" if isinstance(error, PermissionError) else "INSPECTION_FAILED", "message": str(error)}}
+            if iso_rel is not None:
+                row["isolationChecked"] = False
         observations.append(row)
     return {"ok": True, "observationId": request["observationId"], "rootIdentity": identity,
             "capabilities": dict(FAST_CAPABILITIES, batchCleanupObservation=1),
@@ -1514,7 +1761,7 @@ def isolation_parent_control(parent):
     return "clean_dir/.operations/isolation-parents/" + hashlib.sha256(parent.encode("utf-8")).hexdigest() + ".json"
 
 
-def make_isolation_parents(root, destination):
+def make_isolation_parents(root, destination, control=None):
     """Record only containers this isolation actually creates, never clean_dir itself."""
     relative_destination = os.path.relpath(destination, root).replace(os.sep, "/")
     if not ARCHIVED_BATCH_RE.fullmatch(relative_destination):
@@ -1523,40 +1770,35 @@ def make_isolation_parents(root, destination):
     for count in range(1, len(parts) + 1):
         rel = "/".join(parts[:count])
         full = path_guard(root, rel, True, True)
-        if os.path.lexists(full):
+        if observed_path_exists(full):
             if not stat.S_ISDIR(os.lstat(full).st_mode):
                 deny("TYPE_CHANGED", full)
             continue
         os.mkdir(full)
         if count >= 2:
             info = os.lstat(full)
-            write_control_json(root, isolation_parent_control(rel), {"path": rel, "batch": parts[1],
+            write_control_json(control or root, isolation_parent_control(rel), {"path": rel, "batch": parts[1],
                 "device": str(info.st_dev), "inode": str(info.st_ino)})
 
 
 def inspect_isolation_parents(root, identity, request):
     destinations = request.get("destinations")
     paths = isolation_parent_paths(destinations)
+    control, _ = cleanup_control_root(request, root, paths + destinations)
     future = request.get("forReplacement") is True
     if not future:
         for destination in destinations:
             full = path_guard(root, destination, True, True)
-            if os.path.lexists(full) or current_cleanup_executors(root, full):
+            if observed_path_exists(full) or current_cleanup_executors(root, full):
                 return {"ok": True, "rootIdentity": identity, "eligible": False, "targets": []}
     targets = []
     for rel in paths:
         full = path_guard(root, rel, True, True)
-        if not os.path.lexists(full):
-            if future:
-                targets.append({"relativePath": rel, "absolutePath": full, "type": "directory", "future": True})
+        if not observed_path_exists(full):
             continue
         info = os.lstat(full)
         if not stat.S_ISDIR(info.st_mode):
             deny("TYPE_CHANGED", full)
-        owned = read_control_json(root, isolation_parent_control(rel))
-        if future and (not owned or owned.get("batch") != rel.split("/")[1]
-                       or owned.get("device") != str(info.st_dev) or owned.get("inode") != str(info.st_ino)):
-            continue  # Existing unowned containers never become implicit deletion targets.
         targets.append({"relativePath": rel, "absolutePath": full, "type": "directory",
                         "device": str(info.st_dev), "inode": str(info.st_ino)})
     # A legacy review may authorize only a known empty hierarchy, never its files.
@@ -1568,16 +1810,23 @@ def inspect_isolation_parents(root, identity, request):
                 child_rel = row["relativePath"] + "/" + child
                 if child_rel not in approved:
                     return {"ok": True, "rootIdentity": identity, "eligible": False, "targets": [], "reason": "EMPTY_ISOLATION_PARENT_NOT_EMPTY"}
-    return {"ok": True, "rootIdentity": identity, "eligible": True, "targets": targets}
+    return {"ok": True, "rootIdentity": identity, "nodeIdentity": cleanup_node_identity(), "eligible": True, "targets": targets}
 
 
 def prune_isolation_parents(root, identity, request):
     if request.get("rootIdentity") != identity or request.get("parentConfirmations") != 2:
         deny("CONFIRM_REQUIRED")
     allowed = set(isolation_parent_paths(request.get("destinations")))
+    control, _ = cleanup_control_root(request, root, list(allowed) + request["destinations"])
     for destination in request["destinations"]:
         full = path_guard(root, destination, True, True)
-        if os.path.lexists(full) or current_cleanup_executors(root, full):
+        # The managed parent-prune window overlaps its own destinations. It
+        # cannot be evidence of another executor against those destinations.
+        own_operation = request.get("operationId") if request.get("managedInner") is True else None
+        own_pane = os.environ.get("TMUX_PANE") if own_operation else None
+        if own_operation and os.name != "nt" and not own_pane:
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if observed_path_exists(full) or current_cleanup_executors(root, full, own_operation, own_pane):
             deny("ISOLATION_DELETE_NOT_COMPLETED")
     entries = request.get("entries")
     if not isinstance(entries, list) or not all(isinstance(row, dict) for row in entries) or len(entries) > 5000 or len({row.get("relativePath") for row in entries}) != len(entries):
@@ -1587,13 +1836,14 @@ def prune_isolation_parents(root, identity, request):
         rel = row.get("relativePath")
         if rel not in allowed or row.get("type") != "directory":
             deny("EMPTY_ISOLATION_SCOPE_INVALID")
+        if row.get("future"):
+            deny("PREVIEW_CHANGED", rel, "原审核时目录不存在；重新出现须重新预览")
         full = path_guard(root, rel, True, True)
-        if not os.path.lexists(full):
-            continue
-        expected = read_control_json(root, isolation_parent_control(rel)) if row.get("future") else row
+        if not observed_path_exists(full):
+            deny("MISSING_TARGET", full, "确认后的目标已不存在，请重新预览并确认")
+        expected = row
         info = os.lstat(full)
-        if not expected or row.get("future") and (expected.get("path") != rel or expected.get("batch") != rel.split("/")[1]) \
-                or not stat.S_ISDIR(info.st_mode) or expected.get("device") != str(info.st_dev) or expected.get("inode") != str(info.st_ino):
+        if not stat.S_ISDIR(info.st_mode) or expected.get("device") != str(info.st_dev) or expected.get("inode") != str(info.st_ino):
             deny("ENTRY_IDENTITY_CHANGED", full)
         checked.append((rel, full, str(info.st_dev), str(info.st_ino)))
     actual = {row[0] for row in checked}
@@ -1609,25 +1859,38 @@ def prune_isolation_parents(root, identity, request):
             deny("ENTRY_IDENTITY_CHANGED", full)
         FAST_MUTATION_FACTS["started"] = True
         os.rmdir(child)  # Atomic empty-directory removal; never recursively remove contents.
-        if os.path.lexists(child):
+        if observed_path_exists(child):
             deny("TARGET_STILL_EXISTS", full)
         removed += 1
-        if read_control_json(root, isolation_parent_control(rel)):
-            write_control_json(root, isolation_parent_control(rel), {"removed": True})
+        if read_control_json(control, isolation_parent_control(rel)):
+            write_control_json(control, isolation_parent_control(rel), {"removed": True})
     return {"ok": True, "state": "completed", "rootIdentity": identity,
             "receipt": {"operationId": request.get("operationId"), "action": "prune-isolation-parents",
                         "phase": "completed", "emptyDirectoriesRemoved": removed}}
 
 
-def fast_tree_remove(root, entry_abs, allow_clean, stats):
+def fast_tree_remove(root, entry_abs, allow_clean, stats, expected, allow_branch_root_git=False):
     """Post-order removal of one fully authorized tree under the ./<leaf> rule.
 
     Precondition: the physical cwd is entry_abs's verified direct parent.
     The walk never follows links or crosses devices/mounts, refuses protected
     names, and unwinds the cwd chain back to the entry parent on any refusal.
     """
-    tree_dev = os.lstat("./" + os.path.basename(entry_abs)).st_dev
+    top = os.lstat("./" + os.path.basename(entry_abs))
+    if stat.S_ISLNK(top.st_mode) or getattr(top, "st_file_attributes", 0) & 1024:
+        deny("LINK_OR_REPARSE_POINT", entry_abs)
+    if not stat.S_ISDIR(top.st_mode):
+        deny("TYPE_CHANGED", entry_abs)
+    if str(top.st_dev) != expected["device"] or str(top.st_ino) != expected["inode"]:
+        deny("ENTRY_IDENTITY_CHANGED", entry_abs)
+    tree_dev = top.st_dev
     mounts = mount_points()
+    frozen = {item["path"]: item for item in expected["frozenInventory"]}
+    frozen_children = {}
+    for name in frozen:
+        if name:
+            parent, _, leaf = name.rpartition("/")
+            frozen_children.setdefault(parent, []).append(leaf)
 
     def walk(rel_name, abs_dir, depth):
         if depth > FAST_TREE_MAX_DEPTH:
@@ -1641,22 +1904,62 @@ def fast_tree_remove(root, entry_abs, allow_clean, stats):
             deny("UNCERTAIN_TYPE", abs_dir)
         if info.st_dev != tree_dev or os.path.ismount(abs_dir) or abs_dir in mounts:
             deny("MOUNT_ESCAPE", abs_dir)
-        os.chdir("./" + rel_name)
+        relative_dir = os.path.relpath(abs_dir, entry_abs).replace(os.sep, "/")
+        relative_dir = "" if relative_dir == "." else relative_dir
+        fixed = frozen.get(relative_dir)
+        if fixed and fixed.get("type") != "directory":
+            deny("TYPE_CHANGED", abs_dir)
+        if not fixed or str(info.st_dev) != fixed.get("device") or str(info.st_ino) != fixed.get("inode"):
+            deny("ENTRY_IDENTITY_CHANGED", abs_dir)
         try:
-            for leaf in sorted(os.listdir(".")):
+            os.chdir("./" + rel_name)
+        except OSError as error:
+            raise GuardError("PARENT_CD_FAILED", abs_dir, str(error)) from error
+        try:
+            if os.path.normcase(os.path.realpath(os.getcwd())) != os.path.normcase(abs_dir):
+                deny("PARENT_CD_FAILED", abs_dir)
+            current = os.stat(".")
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                deny("ENTRY_IDENTITY_CHANGED", abs_dir)
+            try:
+                names = sorted(os.listdir("."))
+            except PermissionError as error:
+                raise GuardError("PERMISSION_DENIED", abs_dir, str(error)) from error
+            prefix = relative_dir + "/" if relative_dir else ""
+            approved = sorted(frozen_children.get(relative_dir, []))
+            if names != approved:
+                deny("ENTRY_IDENTITY_CHANGED", abs_dir, "确认后的目录内容发生变化")
+            for leaf in names:
                 relative(leaf)
                 leaf_full = os.path.join(abs_dir, leaf)
+                parent_cd(root, leaf_full)
                 leaf_info = os.lstat("./" + leaf)
                 if stat.S_ISLNK(leaf_info.st_mode) or getattr(leaf_info, "st_file_attributes", 0) & 1024:
                     deny("LINK_OR_REPARSE_POINT", leaf_full)
                 if leaf.lower() == "clean_dir" and not allow_clean:
                     deny("PROTECTED_DESCENDANT", leaf_full, "归档区受保护，不能随父目录删除")
-                if leaf_info.st_dev != tree_dev:
+                if leaf.lower() == ".git" and not (allow_branch_root_git and not relative_dir):
+                    deny("PROTECTED_DESCENDANT", leaf_full)
+                if leaf_info.st_dev != tree_dev or os.path.ismount(leaf_full) or leaf_full in mounts:
                     deny("MOUNT_ESCAPE", leaf_full)
                 stats["entries"] += 1
                 if stat.S_ISREG(leaf_info.st_mode):
+                    verify_frozen_file("./" + leaf, leaf_full, frozen.get(prefix + leaf))
+                    parent_cd(root, leaf_full)
+                    final = os.lstat("./" + leaf)
+                    if stat.S_ISLNK(final.st_mode) or getattr(final, "st_file_attributes", 0) & 1024:
+                        deny("LINK_OR_REPARSE_POINT", leaf_full)
+                    if not stat.S_ISREG(final.st_mode):
+                        deny("TYPE_CHANGED", leaf_full)
+                    if (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns, final.st_ctime_ns) != (leaf_info.st_dev, leaf_info.st_ino, leaf_info.st_size, leaf_info.st_mtime_ns, leaf_info.st_ctime_ns):
+                        deny("ENTRY_IDENTITY_CHANGED", leaf_full)
                     FAST_MUTATION_FACTS["started"] = True
-                    os.unlink("./" + leaf)
+                    try:
+                        os.unlink("./" + leaf)
+                    except PermissionError as error:
+                        raise GuardError("PERMISSION_DENIED", leaf_full, str(error)) from error
+                    if observed_path_exists("./" + leaf):
+                        deny("TARGET_STILL_EXISTS", leaf_full)
                     stats["files"] += 1
                     progress_heartbeat()
                 elif stat.S_ISDIR(leaf_info.st_mode):
@@ -1664,17 +1967,174 @@ def fast_tree_remove(root, entry_abs, allow_clean, stats):
                 else:
                     deny("UNCERTAIN_TYPE", leaf_full)
         finally:
-            os.chdir("..")
+            try:
+                os.chdir("..")
+            except OSError as error:
+                raise GuardError("PARENT_CD_FAILED", os.path.dirname(abs_dir), str(error)) from error
+        parent_cd(root, abs_dir)
+        final = os.lstat("./" + rel_name)
+        if stat.S_ISLNK(final.st_mode) or getattr(final, "st_file_attributes", 0) & 1024:
+            deny("LINK_OR_REPARSE_POINT", abs_dir)
+        if not stat.S_ISDIR(final.st_mode):
+            deny("TYPE_CHANGED", abs_dir)
+        if str(final.st_dev) != fixed.get("device") or str(final.st_ino) != fixed.get("inode"):
+            deny("ENTRY_IDENTITY_CHANGED", abs_dir)
         FAST_MUTATION_FACTS["started"] = True
-        os.rmdir("./" + rel_name)
+        try:
+            os.rmdir("./" + rel_name)
+        except PermissionError as error:
+            raise GuardError("PERMISSION_DENIED", abs_dir, str(error)) from error
+        if observed_path_exists("./" + rel_name):
+            deny("TARGET_STILL_EXISTS", abs_dir)
         stats["rmdirs"] += 1
 
     walk(os.path.basename(entry_abs), entry_abs, 1)
 
 
+def verify_frozen_file(child, full, expected):
+    info = os.lstat(child)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+        deny("LINK_OR_REPARSE_POINT", full)
+    if not stat.S_ISREG(info.st_mode) or expected and expected.get("type") != "file":
+        deny("TYPE_CHANGED", full)
+    if not expected or str(info.st_dev) != expected.get("device") or str(info.st_ino) != expected.get("inode") \
+            or info.st_size != expected.get("size") or str(info.st_mtime_ns) != expected.get("mtime"):
+        deny("ENTRY_IDENTITY_CHANGED", full)
+    digest_file = hashlib.sha256()
+    try:
+        with open(child, "rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest_file.update(block)
+    except PermissionError as error:
+        raise GuardError("PERMISSION_DENIED", full, str(error)) from error
+    after = os.lstat(child)
+    if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != \
+            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) \
+            or digest_file.hexdigest() != expected.get("sha256"):
+        deny("ENTRY_IDENTITY_CHANGED", full, "确认后的文件内容发生变化")
+
+
+def fast_stream_prepare(root, control, row, operation_id, branch_root):
+    key = manifest_key(operation_id, row["relativePath"], row["relativePath"])
+    chunks, buffer = [], []
+    buffer_bytes = 2
+    def flush():
+        nonlocal buffer_bytes
+        if not buffer:
+            return
+        data = json.dumps(buffer, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(data) > 8 * 1024 * 1024:
+            deny("CLEANUP_INPUT_CHANGED", row["absolutePath"], "冻结块超过现有大小限制")
+        chunked_manifest_write(control, key, "chunk-%06d.json" % len(chunks), data)
+        chunks.append(hashlib.sha256(data).hexdigest())
+        buffer.clear()
+        buffer_bytes = 2
+    def collect(item):
+        nonlocal buffer_bytes
+        size = len(json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        if buffer and buffer_bytes + 1 + size > 8 * 1024 * 1024:
+            flush()
+        if buffer_bytes + (1 if buffer else 0) + size > 8 * 1024 * 1024:
+            deny("CLEANUP_INPUT_CHANGED", row["absolutePath"], "单条冻结项超过现有大小限制")
+        buffer.append(item)
+        buffer_bytes += size + (1 if len(buffer) > 1 else 0)
+        if len(buffer) == CHUNKED_MANIFEST_ROWS:
+            flush()
+    current = fast_content_snapshot(root, row["absolutePath"], branch_root, collect)
+    flush()
+    if current["fingerprint"] != row["fingerprint"] or current["count"] != row["snapshotCount"]:
+        deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "确认后的目标内容发生变化，请重新确认")
+    summary = {"schemaVersion": 1, "fingerprint": current["fingerprint"], "count": current["count"],
+               "chunkDigests": chunks, "applied": 0}
+    if len(json.dumps({**summary, "applied": len(chunks)}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")) > 262144:
+        deny("CLEANUP_INPUT_CHANGED", row["absolutePath"], "冻结摘要超过现有大小限制")
+    write_control_json(control, "clean_dir/.operations/frozen/%s/summary.json" % key, summary)
+    return key, summary
+
+
+def fast_stream_remove(root, full, control, key, summary, stats, allow_clean, branch_root):
+    chunks = summary["chunkDigests"]
+    for index in range(len(chunks) - 1, -1, -1):
+        rows = chunked_read_chunk(control, key, index, chunks[index])
+        for fixed in reversed(rows):
+            for ancestor in fixed["parents"]:
+                parent_full = os.path.join(full, *ancestor["path"].split("/")) if ancestor["path"] else full
+                parent_rel = os.path.relpath(parent_full, root).replace(os.sep, "/")
+                path_guard(root, parent_rel, allow_clean, nested_git_root=full if branch_root else None)
+                parent_info = os.lstat(parent_full)
+                if not stat.S_ISDIR(parent_info.st_mode) or str(parent_info.st_dev) != ancestor["device"] \
+                        or str(parent_info.st_ino) != ancestor["inode"]:
+                    deny("ENTRY_IDENTITY_CHANGED", parent_full)
+            probe = os.path.join(full, *fixed["path"].split("/")) if fixed["path"] else full
+            rel = os.path.relpath(probe, root).replace(os.sep, "/")
+            path_guard(root, rel, allow_clean, nested_git_root=full if branch_root else None)
+            child = parent_cd(root, probe)
+            if fixed["parents"]:
+                expected_parent = fixed["parents"][-1]
+                actual_parent = os.stat(".")
+                if str(actual_parent.st_dev) != expected_parent["device"] or str(actual_parent.st_ino) != expected_parent["inode"]:
+                    deny("ENTRY_IDENTITY_CHANGED", os.path.dirname(probe))
+            info = os.lstat(child)
+            if str(info.st_dev) != fixed.get("device") or str(info.st_ino) != fixed.get("inode"):
+                deny("ENTRY_IDENTITY_CHANGED", probe)
+            if fixed.get("type") == "file":
+                verify_frozen_file(child, probe, fixed)
+                child = parent_cd(root, probe)
+                if fixed["parents"]:
+                    actual_parent = os.stat(".")
+                    if str(actual_parent.st_dev) != expected_parent["device"] or str(actual_parent.st_ino) != expected_parent["inode"]:
+                        deny("ENTRY_IDENTITY_CHANGED", os.path.dirname(probe))
+                after = os.lstat(child)
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != \
+                        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                    deny("ENTRY_IDENTITY_CHANGED", probe)
+                FAST_MUTATION_FACTS["started"] = True
+                os.unlink(child)
+                stats["files"] += 1
+            elif fixed.get("type") == "directory" and stat.S_ISDIR(info.st_mode):
+                if os.listdir(child):
+                    deny("ENTRY_IDENTITY_CHANGED", probe, "确认后的目录内容发生变化")
+                FAST_MUTATION_FACTS["started"] = True
+                os.rmdir(child)
+                stats["rmdirs"] += 1
+            else:
+                deny("TYPE_CHANGED", probe)
+            if observed_path_exists(child):
+                deny("TARGET_STILL_EXISTS", probe)
+            stats["entries"] += 1
+            progress_heartbeat()
+        write_control_json(control, "clean_dir/.operations/frozen/%s/summary.json" % key,
+                           {**summary, "applied": len(chunks) - index})
+    return chunked_manifest_compact(control, key, summary, len(chunks))
+
+
+def fast_tree_preflight(root, entry_abs, allow_clean, allow_branch_root_git=False):
+    """Check every descendant before any confirmed batch entry is removed."""
+    top = os.lstat(entry_abs)
+    mounts = mount_points()
+    def visit(full, depth):
+        if depth > FAST_TREE_MAX_DEPTH:
+            deny("TREE_TOO_DEEP", full)
+        info = os.lstat(full)
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            deny("LINK_OR_REPARSE_POINT", full)
+        if info.st_dev != top.st_dev or os.path.ismount(full) or full in mounts:
+            deny("MOUNT_ESCAPE", full)
+        if stat.S_ISDIR(info.st_mode):
+            for leaf in sorted(os.listdir(full)):
+                relative(leaf)
+                child = os.path.join(full, leaf)
+                if leaf.lower() == ".git" and not (allow_branch_root_git and full == entry_abs) \
+                        or leaf.lower() == "clean_dir" and not allow_clean:
+                    deny("PROTECTED_DESCENDANT", child)
+                visit(child, depth + 1)
+        elif not stat.S_ISREG(info.st_mode):
+            deny("UNCERTAIN_TYPE", full)
+    visit(entry_abs, 1)
+
+
 def delete_fast(root, identity, request):
-    """The single confirmed-path production executor: entry-bound, batched,
-    directories isolated by non-overwriting rename first, mutation serial."""
+    """Delete the confirmed entries directly, with serial mutation."""
     if request.get("authorizationMode") != "confirmed_paths":
         deny("INVALID_AUTHORIZATION_MODE")
     if request.get("rootIdentity") != identity:
@@ -1684,7 +2144,33 @@ def delete_fast(root, identity, request):
     if not isinstance(entries, list) or not 1 <= len(entries) <= FAST_BATCH_LIMIT \
             or not isinstance(operation_id, str) or not operation_id:
         deny("FAST_BATCH_INVALID")
+    review_instance = request.get("reviewInstance")
+    if review_instance is not None and (not isinstance(review_instance, str) or not re.fullmatch(r"[a-f0-9]{48}", review_instance)):
+        deny("CONFIRM_REQUIRED")
+    manifest_operation = operation_id + (":" + review_instance if review_instance else "")
     FAST_MUTATION_FACTS["started"] = False
+    control, _ = cleanup_control_root(request, root, [item.get("relativePath") for item in entries if isinstance(item, dict) and isinstance(item.get("relativePath"), str)])
+    if request.get("branchWorktreeDelete") is True:
+        if len(entries) != 1 or not isinstance(entries[0], dict) or entries[0].get("type") != "directory":
+            deny("INVALID_BRANCH_TARGET")
+        actual = branch_worktree_identity(root, entries[0].get("relativePath"), request.get("branchWorktreeBinding"), True)
+        if actual != request.get("branchWorktreeIdentity"):
+            deny("ENTRY_IDENTITY_CHANGED")
+    branch_root = request.get("branchRootDelete") is True
+    if branch_root:
+        if len(entries) != 1 or not isinstance(entries[0], dict) or entries[0].get("type") != "directory" \
+                or not isinstance(entries[0].get("relativePath"), str) or "/" in entries[0]["relativePath"]:
+            deny("INVALID_BRANCH_TARGET")
+        expected_git = request.get("branchGitIdentity")
+        if not isinstance(expected_git, dict):
+            deny("INVALID_BRANCH_TARGET")
+        observed = batch_inspect(root, identity, {"authorizationMode": "confirmed_paths", "branchRootReadOnly": True,
+            "rootIdentity": identity, "controlRootIdentity": request.get("controlRootIdentity"),
+            "operationId": operation_id, "targets": [{"relativePath": entries[0]["relativePath"], "type": "directory"}]})["targets"][0]
+        fields = ("branchGitPresent", "branchGitDirty", "branchGitStatus", "branchGitDir", "branchGitCommonDir")
+        if observed.get("missing") or observed.get("branchGitError") or observed.get("fingerprint") != entries[0].get("fingerprint") \
+                or {key: observed.get(key) for key in fields} != {key: expected_git.get(key) for key in fields}:
+            deny("ENTRY_IDENTITY_CHANGED", observed.get("absolutePath", ""), "分支内容或 Git 身份已变化，请重新预览并确认")
     mount_reads = _MOUNT_CACHE["reads"]
     stage = {"check": 0.0, "mutate": 0.0, "confirm": 0.0}
     started = time.monotonic()
@@ -1694,79 +2180,201 @@ def delete_fast(root, identity, request):
     directories = []
     already = []
     for item in entries:
-        if not isinstance(item, dict) or not isinstance(item.get("device"), str) or not isinstance(item.get("inode"), str):
-            deny("ENTRY_IDENTITY_CHANGED", "", "缺少入口设备/节点号绑定，请重新确认")
-        row = fast_entry_check(root, item, operation_id)
+        if not isinstance(item, dict) or not isinstance(item.get("device"), str) or not isinstance(item.get("inode"), str) \
+                or not isinstance(item.get("size"), int) or not isinstance(item.get("mtime"), str):
+            deny("ENTRY_IDENTITY_CHANGED", "", "缺少入口身份或修改时间绑定，请重新确认")
+        row = fast_entry_check(root, item, operation_id, control)
         if row.get("missing"):
             deny("MISSING_TARGET", row["absolutePath"], "确认目标已不存在，请重新确认")
-        if row["archived"] and row.get("isolationState") == "deleted":
-            already.append(row["relativePath"])
-            continue
-        if row["archived"] and row.get("isolationState") != "isolated":
-            deny("NOT_REGISTERED_ISOLATION", row["absolutePath"], "只有已登记的隔离产物子树可以经确认路径永久删除")
-        if not row["archived"] and row["type"] == "directory" and item.get("isolationName") is not None \
-                and item["isolationName"] != row["isolationName"]:
-            deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "隔离映射与本次确认不一致，请重新确认")
+        frozen = item.get("inventory")
+        streamed = item.get("snapshotMode") == "stream-v1"
+        if streamed:
+            if row["type"] != "directory" or type(item.get("snapshotCount")) is not int \
+                    or not CHUNKED_MANIFEST_THRESHOLD < item["snapshotCount"] <= MAX_FROZEN_MANIFEST_ENTRIES:
+                deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "确认快照缺失，请重新预览")
+            current = fast_content_snapshot(root, row["absolutePath"], branch_root)
+            if current["count"] != item["snapshotCount"]:
+                deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"])
+            row.update(snapshotMode="stream-v1", snapshotCount=item["snapshotCount"], fingerprint=item.get("fingerprint"))
+        else:
+            if not isinstance(frozen, list) or not isinstance(item.get("fingerprint"), str) or digest(frozen) != item["fingerprint"]:
+                deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "确认快照缺失，请重新预览")
+            current = contents(root, row["absolutePath"], row["type"], entry_limit=float("inf"), allow_confirmed_hardlinks=True,
+                               allow_branch_root_git=branch_root)
+        if current["fingerprint"] != item["fingerprint"]:
+            deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "确认后的目标内容发生变化，请重新确认")
+        if not streamed:
+            row["frozenInventory"] = frozen
+        if not row["archived"] and row["type"] == "directory" and item.get("isolationName") is not None:
+            deny("PREVIEW_EXPIRED", row["absolutePath"], "删除方式已变化，请重新预览并确认")
         if row["type"] == "file":
             file_groups.setdefault(os.path.dirname(row["absolutePath"]), []).append(row)
         else:
             directories.append(row)
+    for row in directories:
+        fast_tree_preflight(root, row["absolutePath"], row["archived"] or branch_root, allow_branch_root_git=branch_root)
+    for rows in file_groups.values():
+        for row in rows:
+            tracked_dirty(root, row["relativePath"])
+    for row in directories:
+        # The verified worktree record is metadata. A whole registered branch
+        # also carries its frozen Git status through both human confirmations.
+        if request.get("branchWorktreeDelete") is not True and not branch_root:
+            tracked_dirty(root, row["relativePath"])
+    # All members have passed before any target mutation. Prepare bounded
+    # operation-owned chunks and recheck their content against the review.
+    for row in directories:
+        if row.get("snapshotMode") == "stream-v1":
+            row["streamKey"], row["streamSummary"] = fast_stream_prepare(root, control, row, manifest_operation, branch_root)
+    for row in directories:
+        if row.get("snapshotMode") == "stream-v1":
+            for index, expected_digest in enumerate(row["streamSummary"]["chunkDigests"]):
+                chunked_read_chunk(control, row["streamKey"], index, expected_digest)
+    # Preparing streamed chunks can take time. Recheck every frozen member
+    # after preparation so a changed peer refuses the whole backend before its
+    # first target mutation, including peers checked earlier in phase 1.
+    if any(row.get("snapshotMode") == "stream-v1" for row in directories):
+        for item in entries:
+            current_row = fast_entry_check(root, item, operation_id, control)
+            if current_row.get("missing"):
+                deny("MISSING_TARGET", current_row["absolutePath"], "确认目标已不存在，请重新确认")
+            if item.get("snapshotMode") == "stream-v1":
+                current = fast_content_snapshot(root, current_row["absolutePath"], branch_root)
+                if current["count"] != item["snapshotCount"]:
+                    deny("ENTRY_IDENTITY_CHANGED", current_row["absolutePath"])
+            else:
+                current = contents(root, current_row["absolutePath"], current_row["type"], entry_limit=float("inf"),
+                                   allow_confirmed_hardlinks=True, allow_branch_root_git=branch_root)
+            if current["fingerprint"] != item["fingerprint"]:
+                deny("ENTRY_IDENTITY_CHANGED", current_row["absolutePath"], "确认后的目标内容发生变化，请重新确认")
     stage["check"] = time.monotonic() - started
     stats = {"files": 0, "entries": 0, "rmdirs": 0, "renames": 0}
     receipts = []
+    compaction_incomplete = []
+    failures = []
+    failed_paths = []
     started = time.monotonic()
-    # Phase 2a: directories — isolate by rename (never overwriting), then
-    # remove only the new name. The original path is never deleted directly.
-    for row in directories:
+    def mutate_one(row, action):
+        full = row["absolutePath"]
+        if any(os.path.commonpath((full, failed)) in (full, failed) for failed in failed_paths):
+            failures.append({"relativePath": row["relativePath"], "code": "OVERLAPPING_TARGET_UNVERIFIED"})
+            return False
+        current_root, current_identity = root_guard(root)
+        if current_root != root or current_identity != identity:
+            deny("ROOT_IDENTITY_CHANGED")
+        try:
+            action(row)
+            return True
+        except GuardError as error:
+            # Only a failure tied to this exact target or its descendants may
+            # leave independent targets eligible. Parent/root failures stop.
+            blocking = error.blocking_path
+            if error.code not in {"ENTRY_IDENTITY_CHANGED", "MISSING_TARGET", "TARGET_STILL_EXISTS", "PERMISSION_DENIED"} \
+                    or not blocking or os.path.commonpath((full, blocking)) != full:
+                raise
+            failed_paths.append(full)
+            failures.append({"relativePath": row["relativePath"], "code": error.code, "message": str(error),
+                             **({"reason": error.reason} if error.reason else {})})
+            return False
+
+    def remove_directory(row):
         full = row["absolutePath"]
         leaf = os.path.basename(full)
         child = parent_cd(root, full)
-        if row["archived"]:
-            fast_tree_remove(root, full, True, stats)
-            if os.path.lexists("./" + leaf):
-                deny("TARGET_STILL_EXISTS", full)
-            write_control_json(root, isolation_control_rel(row["relativePath"]),
-                               {"schemaVersion": 1, "state": "deleted", "operationId": operation_id,
-                                "destination": row["relativePath"], "deletedAt": time.time()})
-            receipts.append({"relativePath": row["relativePath"], "mode": "registered-isolation", "phase": "completed"})
-            continue
-        iso = row["isolationName"]
-        iso_relative = row["relativePath"][:len(row["relativePath"]) - len(leaf)] + iso
-        if os.path.lexists("./" + iso):
-            deny("ISOLATION_NAME_TAKEN", os.path.join(os.path.dirname(full), iso))
-        FAST_MUTATION_FACTS["started"] = True
-        no_replace(child, "./" + iso)
-        stats["renames"] += 1
-        after = os.lstat("./" + iso)
-        if str(after.st_ino) != row["inode"] or str(after.st_dev) != row["device"] or not stat.S_ISDIR(after.st_mode):
-            deny("MOVE_VERIFICATION_FAILED", os.path.join(os.path.dirname(full), iso))
-        iso_full = os.path.join(os.path.dirname(full), iso)
-        fast_tree_remove(root, iso_full, False, stats)
-        if os.path.lexists("./" + iso):
-            deny("TARGET_STILL_EXISTS", iso_full)
-        receipts.append({"relativePath": row["relativePath"], "mode": "isolate-then-delete", "isolationRelativePath": iso_relative,
-                         "originalPathRecreated": os.path.lexists("./" + leaf), "phase": "completed"})
-    # Phase 2b: scattered files, grouped by their verified direct parent;
-    # one physical parent-cd per group, one entry lstat + unlink per file.
-    for parent in sorted(file_groups):
-        rows = file_groups[parent]
-        parent_cd(root, rows[0]["absolutePath"])
-        for row in rows:
-            leaf = os.path.basename(row["absolutePath"])
-            info = os.lstat("./" + leaf)
-            if not stat.S_ISREG(info.st_mode):
-                deny("TYPE_CHANGED", row["absolutePath"])
-            if str(info.st_ino) != row["inode"] or str(info.st_dev) != row["device"]:
-                deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "所选文件在确认后被替换，请重新确认")
-            FAST_MUTATION_FACTS["started"] = True
-            os.unlink("./" + leaf)
-            stats["files"] += 1
-            progress_heartbeat()
-            if row["archived"]:
-                write_control_json(root, isolation_control_rel(row["relativePath"]),
+        try:
+            current = os.lstat(child)
+        except FileNotFoundError as error:
+            raise GuardError("MISSING_TARGET", full) from error
+        if stat.S_ISLNK(current.st_mode) or getattr(current, "st_file_attributes", 0) & 1024:
+            deny("LINK_OR_REPARSE_POINT", full)
+        if not stat.S_ISDIR(current.st_mode):
+            deny("TYPE_CHANGED", full)
+        if str(current.st_ino) != row["inode"] or str(current.st_dev) != row["device"]:
+            deny("ENTRY_IDENTITY_CHANGED", full)
+        if row.get("snapshotMode") == "stream-v1":
+            compact = fast_stream_remove(root, full, control, row["streamKey"], row["streamSummary"], stats,
+                                         row["archived"] or branch_root, branch_root)
+            if compact["status"] != "compacted":
+                compaction_incomplete.append({"relativePath": row["relativePath"], "detail": compact})
+            if row["archived"] and row.get("isolationState") == "isolated":
+                write_control_json(control, isolation_control_rel(row["relativePath"]),
                                    {"schemaVersion": 1, "state": "deleted", "operationId": operation_id,
                                     "destination": row["relativePath"], "deletedAt": time.time()})
-        receipts.append({"parent": os.path.relpath(parent, root).replace(os.sep, "/"), "removedFiles": len(rows), "phase": "completed"})
+            receipts.append({"relativePath": row["relativePath"], "mode": "stream-v1", "phase": "completed"})
+            return
+        if row["archived"]:
+            fast_tree_remove(root, full, True, stats, row)
+            if observed_path_exists("./" + leaf):
+                deny("TARGET_STILL_EXISTS", full)
+            if row.get("isolationState") == "isolated":
+                write_control_json(control, isolation_control_rel(row["relativePath"]),
+                                   {"schemaVersion": 1, "state": "deleted", "operationId": operation_id,
+                                    "destination": row["relativePath"], "deletedAt": time.time()})
+            receipts.append({"relativePath": row["relativePath"], "mode": "registered-isolation" if row.get("isolationState") == "isolated" else "direct", "phase": "completed"})
+            return
+        fast_tree_remove(root, full, branch_root, stats, row, allow_branch_root_git=branch_root)
+        if observed_path_exists(child):
+            deny("TARGET_STILL_EXISTS", full)
+        receipts.append({"relativePath": row["relativePath"], "mode": "direct", "phase": "completed"})
+
+    def remove_file(row):
+        child = parent_cd(root, row["absolutePath"])
+        try:
+            info = os.lstat(child)
+        except FileNotFoundError as error:
+            raise GuardError("MISSING_TARGET", row["absolutePath"]) from error
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            deny("LINK_OR_REPARSE_POINT", row["absolutePath"])
+        if not stat.S_ISREG(info.st_mode):
+            deny("TYPE_CHANGED", row["absolutePath"])
+        if str(info.st_ino) != row["inode"] or str(info.st_dev) != row["device"]:
+            deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "所选文件在确认后被替换，请重新确认")
+        if info.st_size != row["size"] or str(info.st_mtime_ns) != row["mtime"]:
+            deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"], "所选文件在确认后发生变化，请重新确认")
+        verify_frozen_file(child, row["absolutePath"], row["frozenInventory"][0])
+        child = parent_cd(root, row["absolutePath"])
+        final = os.lstat(child)
+        if stat.S_ISLNK(final.st_mode) or getattr(final, "st_file_attributes", 0) & 1024:
+            deny("LINK_OR_REPARSE_POINT", row["absolutePath"])
+        if not stat.S_ISREG(final.st_mode):
+            deny("TYPE_CHANGED", row["absolutePath"])
+        if (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns, final.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+            deny("ENTRY_IDENTITY_CHANGED", row["absolutePath"])
+        FAST_MUTATION_FACTS["started"] = True
+        try:
+            os.unlink(child)
+        except PermissionError as error:
+            raise GuardError("PERMISSION_DENIED", row["absolutePath"], str(error)) from error
+        if observed_path_exists(child):
+            deny("TARGET_STILL_EXISTS", row["absolutePath"])
+        stats["files"] += 1
+        progress_heartbeat()
+        if row["archived"] and row.get("isolationState") == "isolated":
+            write_control_json(control, isolation_control_rel(row["relativePath"]),
+                               {"schemaVersion": 1, "state": "deleted", "operationId": operation_id,
+                                "destination": row["relativePath"], "deletedAt": time.time()})
+
+    # Each target is attempted once. A target-specific refusal cannot cause a
+    # retry of a partially removed tree or authorize an overlapping selection.
+    for row in directories:
+        mutate_one(row, remove_directory)
+    for parent in sorted(file_groups):
+        rows = file_groups[parent]
+        removed = 0
+        for row in rows:
+            removed += int(mutate_one(row, remove_file))
+        if removed:
+            receipts.append({"parent": os.path.relpath(parent, root).replace(os.sep, "/"), "removedFiles": removed, "phase": "completed"})
+    if compaction_incomplete:
+        failures.extend({"relativePath": item["relativePath"], "code": "METADATA_COMPACTION_INCOMPLETE",
+                         "message": json.dumps(item["detail"], ensure_ascii=False, separators=(",", ":"))}
+                        for item in compaction_incomplete)
+    if failures:
+        only_metadata = all(item.get("code") == "METADATA_COMPACTION_INCOMPLETE" for item in failures)
+        failure = GuardError("METADATA_COMPACTION_INCOMPLETE" if only_metadata else "PARTIAL_TARGETS_UNVERIFIED", "",
+                             "目标删除后元数据收敛未完成" if only_metadata else "部分目标变化或不可核实；独立目标按实际结果处理")
+        failure.target_failures = failures
+        raise failure
     stage["mutate"] = time.monotonic() - started
     started = time.monotonic()
     groups = len(file_groups) + len(directories)
@@ -1778,6 +2386,7 @@ def delete_fast(root, identity, request):
     return {"ok": True, "rootIdentity": identity,
             "receipt": {"operationId": operation_id, "action": "delete-fast", "phase": "completed",
                         "metrics": metrics, "receipts": receipts[:220], "alreadyDeleted": already[:220]}}
+
 
 
 def top_identity(full, expected_type):
@@ -1852,7 +2461,7 @@ def isolate_inspect(root, target, operation_id=None):
     return value
 
 
-def frozen_isolation_completion(root, target, destination):
+def frozen_isolation_completion(root, target, destination, control=None):
     """v1.2 recovery proof: a finished isolation is proven only by the frozen
     pre-change identity still parked at the bound destination (rename keeps the
     source inode/device) or by the registered isolation record. A recreated
@@ -1867,7 +2476,7 @@ def frozen_isolation_completion(root, target, destination):
             return "destination_identity"
         return None
     destination_rel = os.path.relpath(destination, root).replace(os.sep, "/")
-    registered = isolation_state(root, destination_rel)
+    registered = isolation_state(control or root, destination_rel)
     if not registered:
         return None
     if registered.get("state") == "deleted":
@@ -1882,12 +2491,20 @@ def subtree_lock_rel(component_rel):
         ("subtree:" + os.path.normcase(component_rel)).encode("utf-8")).hexdigest() + ".lock"
 
 
-def acquire_target_locks(root, rels):
+def acquire_target_locks(root, rels, target_root=None):
     """C2 exact subtree single writer: leaf exclusive, ancestors shared.
     Non-overlapping targets run in parallel; parent/child overlap blocks."""
     wanted = {}
     for rel in rels:
-        parts = relative(rel).split("/")
+        rel = relative(rel)
+        if target_root is not None:
+            # All users of a shared control root name locks by the actual
+            # target path, rather than by a relative path under another root.
+            absolute = os.path.normcase(os.path.abspath(os.path.join(target_root, *rel.split("/"))))
+            drive, tail = os.path.splitdrive(absolute)
+            parts = ([drive] if drive else []) + [part for part in tail.replace("\\", "/").split("/") if part]
+        else:
+            parts = rel.split("/")
         for index in range(1, len(parts) + 1):
             component = "/".join(parts[:index])
             mode = "exclusive" if index == len(parts) else "shared"
@@ -1922,6 +2539,27 @@ def acquire_target_locks(root, rels):
     return opened
 
 
+def cleanup_control_root(request, target_root, rels):
+    """Validate the separate state root without widening the target scope."""
+    binding = request.get("controlRootIdentity")
+    if binding is None:
+        return target_root, None
+    if not isinstance(binding, dict):
+        deny("CONTROL_ROOT_INVALID")
+    if root_guard(target_root)[1] != request.get("rootIdentity"):
+        deny("ROOT_IDENTITY_CHANGED")
+    control, identity = root_guard(binding.get("path", ""))
+    if identity != binding:
+        deny("CONTROL_ROOT_CHANGED")
+    for rel in rels:
+        target = os.path.join(target_root, *relative(rel).split("/"))
+        control_key, target_key = os.path.normcase(control), os.path.normcase(target)
+        if os.path.splitdrive(control_key)[0] == os.path.splitdrive(target_key)[0] \
+                and os.path.commonpath((control_key, target_key)) in (control_key, target_key):
+            deny("CONTROL_SCOPE_OVERLAP", target)
+    return control, target_root
+
+
 def finalize_managed_window(root, request, completion=None):
     """C3 server-side self close: persist the minimal anti-replay completion
     identity first, then release exactly this request's bound pane — proven
@@ -1938,7 +2576,10 @@ def finalize_managed_window(root, request, completion=None):
                          "operationId": request["operationId"], "action": request["action"], "completedAt": time.time()}
     if isinstance(completion, dict):
         completion_record["completion"] = {name: completion[name] for name in ISOLATION_COMPLETION_KEYS if name in completion}
-    write_control_json(root, completion_control_rel(key), completion_record)
+    target = request.get("target") or {}
+    rels = [value for value in (target.get("relativePath"), target.get("destination")) if isinstance(value, str) and value]
+    control, _ = cleanup_control_root(request, root, rels)
+    write_control_json(control, completion_control_rel(key), completion_record)
     try:
         pane = os.environ.get("TMUX_PANE", "")
         if not pane:
@@ -1972,27 +2613,32 @@ def managed_key(request):
                    "path": request["target"]["relativePath"], "action": request["cleanupAction"], "fingerprint": request["target"]["fingerprint"]})
 
 
-def current_cleanup_executors(root, full, exclude_operation=None):
+def current_cleanup_executors(root, full, exclude_operation=None, exclude_pane=None):
     if os.name == "nt":
         return []
     result = []
     for line in managed_tmux(["list-panes", "-a", "-F", "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@sftp_cleanup_target}"]).splitlines():
         fields = line.split("\t")
-        if len(fields) != 4 or fields[2] == "1" or not fields[3]:
+        if len(fields) != 4 or fields[2] not in ("0", "1"):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if fields[2] == "1" or not fields[3]:
             continue
         try:
             binding = json.loads(base64.urlsafe_b64decode(fields[3]).decode("utf-8"))
         except (ValueError, UnicodeError):
             deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", fields[0])
+        if not isinstance(binding, dict):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED", fields[0])
         if binding.get("root") != root:
             continue
         # A managed window is never an external writer against itself.
-        if exclude_operation is not None and binding.get("operationId") == exclude_operation:
+        if exclude_operation is not None and binding.get("operationId") == exclude_operation \
+                and (exclude_pane is None or fields[1] == exclude_pane):
             continue
-        for name in ("relativePath", "destination"):
-            if not binding.get(name):
+        for name in cleanup_window_paths(root, fields[1], fields[3], binding):
+            if not name:
                 continue
-            active = path_guard(root, relative(binding[name]), True, True)
+            active = path_guard(root, relative(name), True, True)
             if full == active or below(full, active) or below(active, full):
                 result.append({"windowId": fields[0], "paneId": fields[1]})
                 break
@@ -2059,12 +2705,12 @@ def managed_delete_progress(root, target):
             "totalBytes": sum(row.get("size", 0) for row in inventory)}
 
 
-def frozen_observation_target(root, request, key):
+def frozen_observation_target(control, root, request, key):
     expected = request.get("frozenTargetDigest")
     if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
         deny("CLEANUP_INPUT_CHANGED")
-    file = path_guard(root, "clean_dir/.operations/managed/" + key + ".json", True, True)
-    if not os.path.lexists(file):
+    file = path_guard(control, "clean_dir/.operations/managed/" + key + ".json", True, True)
+    if not observed_path_exists(file):
         return None
     before = os.lstat(file)
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > MAX_CLEANUP_REQUEST_BYTES:
@@ -2098,6 +2744,8 @@ def managed_observe(request):
     if identity != request.get("rootIdentity"):
         deny("ROOT_IDENTITY_CHANGED")
     key, target = managed_key(request), request["target"]
+    rels = [value for value in (target.get("relativePath"), target.get("destination")) if isinstance(value, str) and value]
+    control, _ = cleanup_control_root(request, root, rels)
     archived_source = request["cleanupAction"] == "restore" or archived_control_rel(target) is not None
     source = path_guard(root, target["relativePath"], archived_source, True)
     destination = path_guard(root, target["destination"], True, True)
@@ -2105,22 +2753,25 @@ def managed_observe(request):
     inventory = "" if request.get("localObservation") else managed_tmux(["list-panes", "-a", "-F", "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@sftp_cleanup}"])
     for line in inventory.splitlines():
         fields = line.split("\t")
-        if len(fields) == 5 and fields[4] == key:
+        if len(fields) != 5:
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if fields[4] == key:
+            if fields[2] not in ("0", "1"):
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+            if executor is not None:
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
             executor = {"windowId": fields[0], "paneId": fields[1], "dead": fields[2] == "1",
                         "exitCode": int(fields[3]) if re.fullmatch(r"-?\d+", fields[3]) else None}
-            if not executor["dead"]:
-                break
-    # A persisted completion identity is authoritative even while the bound
-    # pane lingers: never re-delete and never re-capture a recreated canonical
-    # directory as this operation's source.
-    if not request.get("localObservation"):
-        receipt = read_control_json(root, completion_control_rel(key), 4096)
+    # A move receipt records the original move. Deletion must instead observe
+    # both the current path and its exact executor.
+    if not request.get("localObservation") and request["cleanupAction"] != "delete":
+        receipt = read_control_json(control, completion_control_rel(key), 4096)
         if receipt is not None and (receipt.get("schemaVersion") != 1 or receipt.get("cleanupKey") != key
                 or receipt.get("operationId") != request.get("operationId") or receipt.get("action") != request.get("cleanupAction")
                 or receipt.get("state") != "completed"):
             deny("CLEANUP_INPUT_CHANGED")
         if receipt is not None:
-            answer = {"ok": True, "state": "completed", "verifiedBy": "completion_receipt", "irreversible": request["cleanupAction"] == "delete",
+            answer = {"ok": True, "state": "completed", "verifiedBy": "completion_receipt", "irreversible": False,
                       "finalizePending": bool(executor and not executor["dead"]), "rootIdentity": identity, "executor": executor}
             completion = receipt.get("completion")
             if isinstance(completion, dict) and request.get("cleanupAction") == "isolate":
@@ -2129,20 +2780,34 @@ def managed_observe(request):
                 # never re-derived from the current filesystem here.
                 answer["completion"] = {name: completion[name] for name in ISOLATION_COMPLETION_KEYS if name in completion}
             return answer
-    if request.get("frozenTargetDigest") and (executor and not executor["dead"] or os.path.lexists(source)):
-        frozen = frozen_observation_target(root, request, key)
+    if request.get("frozenTargetDigest") and (executor and not executor["dead"] or observed_path_exists(source)):
+        frozen = frozen_observation_target(control, root, request, key)
         if frozen is None:
             if executor and not executor["dead"]:
                 return {"ok": True, "state": "executing", "executor": executor, "rootIdentity": identity, "progress": None}
-            return {"ok": True, "state": "unknown", "code": "CLEANUP_FROZEN_INPUT_MISSING", "rootIdentity": identity}
+            return {"ok": True, "state": "unknown", "code": "CLEANUP_FROZEN_INPUT_MISSING", "rootIdentity": identity,
+                    "executor": executor}
         target = frozen
     if executor and not executor["dead"]:
         progress = managed_delete_progress(root, target) if request["cleanupAction"] == "delete" else None
         return {"ok": True, "state": "executing", "executor": executor, "rootIdentity": identity, "progress": progress}
-    if not os.path.lexists(source):
+    if request["cleanupAction"] == "delete" and executor and executor["dead"]:
+        if not isinstance(executor["exitCode"], int):
+            return {"ok": True, "state": "unknown", "code": "CLEANUP_EXECUTOR_UNKNOWN",
+                    "rootIdentity": identity, "executor": executor}
+        if observed_path_exists(source):
+            return {"ok": True, "state": "changed", "code": "TARGET_CHANGED_AFTER_EXIT",
+                    "rootIdentity": identity, "executor": executor}
+        return {"ok": True, "state": "completed", "verifiedBy": "active_absence", "irreversible": True,
+                "rootIdentity": identity, "executor": executor}
+    if not observed_path_exists(source):
         if request["cleanupAction"] == "delete":
-            return {"ok": True, "state": "completed", "verifiedBy": "source_absence", "irreversible": True, "rootIdentity": identity, "executor": executor}
-        if not os.path.lexists(destination):
+            if request.get("localObservation"):
+                # The caller independently verifies the local executor exit.
+                return {"ok": True, "state": "completed", "verifiedBy": "active_absence",
+                        "irreversible": True, "rootIdentity": identity, "executor": None}
+            return {"ok": True, "state": "unknown", "code": "CLEANUP_EXECUTOR_UNKNOWN", "rootIdentity": identity, "executor": executor}
+        if not observed_path_exists(destination):
             return {"ok": True, "state": "partial", "code": "SOURCE_AND_DESTINATION_MISSING", "rootIdentity": identity, "executor": executor}
         if target.get("fingerprintMode") == "top_level":
             after = top_identity(destination, target["type"])
@@ -2154,7 +2819,7 @@ def managed_observe(request):
             return {"ok": True, "state": "changed", "code": "DESTINATION_CHANGED", "rootIdentity": identity, "executor": executor}
         return {"ok": True, "state": "completed", "verifiedBy": "destination_identity", "rootIdentity": identity, "executor": executor}
     if target.get("fingerprintMode") == "top_level":
-        proven = frozen_isolation_completion(root, target, destination)
+        proven = frozen_isolation_completion(root, target, destination, control)
         if proven is not None:
             # The canonical source reappeared as new-run data while no receipt
             # was readable (crash before finalize): the frozen binding keeps
@@ -2164,7 +2829,7 @@ def managed_observe(request):
     elif target.get("chunked") is True and request["cleanupAction"] == "delete" and archived_control_rel(target) is not None:
         # Pending observation of a chunked deletion stays bounded: it reports
         # the frozen summary watermark instead of walking the archive again.
-        manifest = chunked_manifest_read(root, manifest_key(request.get("operationId"), archived_control_rel(target), target["destination"]), "summary.json")
+        manifest = chunked_manifest_read(control, manifest_key(request.get("operationId"), archived_control_rel(target), target["destination"]), "summary.json")
         return {"ok": True, "state": "pending", "rootIdentity": identity, "executor": executor, "chunked": True,
                 "applied": manifest.get("applied", 0) if isinstance(manifest, dict) else 0, "count": target.get("count")}
     else:
@@ -2222,6 +2887,9 @@ def managed_start(request):
     if proof["state"] != "pending":
         deny("CLEANUP_TARGET_CHANGED")
     root, _ = root_guard(request["root"])
+    target = request["target"]
+    rels = [value for value in (target.get("relativePath"), target.get("destination")) if isinstance(value, str) and value]
+    control, _ = cleanup_control_root(request, root, rels)
     key = managed_key(request)
     # Immutable confirmed input is an audit asset, never a live state record.
     # The window may only execute the verified program already pinned in the
@@ -2229,18 +2897,20 @@ def managed_start(request):
     # supplied source and never an argv-embedded copy of the engine.
     program = os.path.abspath(__file__) if "__file__" in globals() else ""
     pinned = RUNTIME_PROGRAM_RE.fullmatch(os.path.basename(program)) if program else None
-    managed_dir = path_guard(root, "clean_dir/.operations/managed", True)
+    managed_dir = path_guard(control, "clean_dir/.operations/managed", True)
     if not pinned or os.path.normcase(os.path.dirname(program)) != os.path.normcase(managed_dir):
         deny("RUNTIME_PROGRAM_REQUIRED", program, "清理托管窗口只能由已固化的受验程序路径启动")
     code_name = "clean_dir/.operations/managed/" + pinned.group(0)
-    code_full = path_guard(root, code_name, True)
+    code_full = path_guard(control, code_name, True)
     with open(code_full, "rb") as handle:
         if hashlib.sha256(handle.read()).hexdigest() != pinned.group(1):
             deny("RUNTIME_CODE_MISMATCH", code_full)
     command = {name: request[name] for name in ("root", "rootIdentity", "operationId", "target")}
+    if request.get("controlRootIdentity") is not None:
+        command["controlRootIdentity"] = request["controlRootIdentity"]
     command.update(action=request["cleanupAction"], managedInner=True)
     input_name = "clean_dir/.operations/managed/" + key + ".json"
-    full = path_guard(root, input_name, True, True)
+    full = path_guard(control, input_name, True, True)
     data = json.dumps(command, ensure_ascii=False, sort_keys=True).encode("utf-8")
     if os.path.lexists(full):
         with open(full, "rb") as handle:
@@ -2256,8 +2926,21 @@ def managed_start(request):
     # options: a pane that finished under remain-on-exit=off and was flagged
     # on afterwards lingers dead forever. The wrapper waits (bounded) for the
     # exact binding, then execs the engine.
-    launch = ("for i in $(seq 1 500); do [ -n \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_cleanup}')\" ] && break; sleep 0.01; done; exec "
-              + shlex.join([sys.executable, "-B", "-X", "utf8", path_guard(root, code_name, True)]) + " < " + shlex.quote(path_guard(root, input_name, True)))
+    admission = request.get("admissionScript")
+    admission_sha = request.get("admissionSha256")
+    instance = request.get("cleanupInstanceId")
+    if not isinstance(admission, str) or hashlib.sha256(admission.encode("utf-8")).hexdigest() != admission_sha \
+            or not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
+        deny("TRANSFER_ADMISSION_INPUT_INVALID")
+    child = shlex.join([sys.executable, "-B", "-X", "utf8", path_guard(control, code_name, True)])
+    header = json.dumps([root, rels, request["operationId"], instance, child, False, [], [], False], ensure_ascii=False).encode("utf-8")
+    framed = format(len(header), "016x").encode("ascii") + header
+    encoded_header = base64.b64encode(framed).decode("ascii")
+    ready = shlex.quote(key)
+    launch = ("for i in $(seq 1 500); do [ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_ready}')\" = " + ready + " ] && break; sleep 0.01; done; "
+              + "[ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_ready}')\" = " + ready + " ] || exit 1; set -o pipefail; "
+              + "{ printf %s " + shlex.quote(encoded_header) + " | base64 -d; cat " + shlex.quote(path_guard(control, input_name, True)) + "; } | "
+              + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", admission]))
     # The parent holds the existing mutation lock until window binding is published;
     # the child acquires that same lock before touching any approved target.
     pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
@@ -2267,18 +2950,250 @@ def managed_start(request):
     binding = {"root": root, "operationId": request["operationId"], "relativePath": request["target"]["relativePath"],
                "destination": request["target"]["destination"]}
     managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup_target", base64.urlsafe_b64encode(json.dumps(binding).encode("utf-8")).decode("ascii")])
+    managed_tmux(["set-option", "-w", "-t", pane, "@sftp_ready", key])
     return {"ok": True, "state": "requested", "rootIdentity": request["rootIdentity"]}
+
+
+def managed_fast_key(request):
+    operation = request.get("operationId")
+    if not isinstance(operation, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", operation):
+        deny("CLEANUP_OPERATION_REQUIRED")
+    entries = request.get("entries")
+    if not isinstance(entries, list) or not entries or any(not isinstance(item, dict) for item in entries):
+        deny("FAST_BATCH_INVALID")
+    targets = [{name: item.get(name) for name in ("relativePath", "type", "device", "inode")} for item in entries]
+    action = request.get("managedAction", "delete-fast")
+    if action not in ("delete-fast", "prune-isolation-parents"):
+        deny("INVALID_ACTION")
+    destinations = request.get("destinations") if action == "prune-isolation-parents" else None
+    if action == "prune-isolation-parents":
+        isolation_parent_paths(destinations)
+    binding = {"operation": operation, "root": request["rootIdentity"], "control": request["controlRootIdentity"], "targets": targets}
+    if request.get("reviewInstance") is not None:
+        if not isinstance(request["reviewInstance"], str) or not re.fullmatch(r"[a-f0-9]{48}", request["reviewInstance"]):
+            deny("CONFIRM_REQUIRED")
+        binding["reviewInstance"] = request["reviewInstance"]
+    if action == "prune-isolation-parents":
+        binding.update(action=action, destinations=destinations)
+    return digest(binding)
+
+
+def managed_fast_observe(request):
+    root, identity = root_guard(request["root"])
+    if identity != request.get("rootIdentity"):
+        deny("ROOT_IDENTITY_CHANGED")
+    entries = request.get("entries")
+    if not isinstance(entries, list) or not entries:
+        deny("FAST_BATCH_INVALID")
+    rels = [entry.get("relativePath") for entry in entries if isinstance(entry, dict)]
+    if len(rels) != len(entries):
+        deny("FAST_BATCH_INVALID")
+    destinations = request.get("destinations", []) if request.get("managedAction") == "prune-isolation-parents" else []
+    control, _ = cleanup_control_root(request, root, rels + destinations)
+    key = managed_fast_key(request)
+    executor = None
+    for line in managed_tmux(["list-panes", "-a", "-F", "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@sftp_cleanup}"]).splitlines():
+        fields = line.split("\t")
+        if len(fields) != 5:
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if fields[4] == key:
+            if fields[2] not in ("0", "1"):
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+            if executor is not None:
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+            executor = {"windowId": fields[0], "paneId": fields[1], "dead": fields[2] == "1",
+                        "exitCode": int(fields[3]) if re.fullmatch(r"-?\d+", fields[3]) else None}
+    expected = request.get("expectedExecutor")
+    if expected is not None:
+        if not isinstance(expected, dict) or not re.fullmatch(r"@\d+", str(expected.get("windowId", ""))) \
+                or not re.fullmatch(r"%\d+", str(expected.get("paneId", ""))):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        if executor and (executor["windowId"] != expected["windowId"] or executor["paneId"] != expected["paneId"]):
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+    if executor and not executor["dead"]:
+        return {"ok": True, "state": "executing", "rootIdentity": identity, "executor": executor}
+    if not executor:
+        return {"ok": True, "state": "unknown", "rootIdentity": identity, "executor": None}
+    if executor["exitCode"] != 0:
+        try:
+            observed = managed_tmux(["display-message", "-p", "-t", executor["paneId"],
+                                     "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@sftp_cleanup}"]).split("\t")
+            if observed != [executor["windowId"], executor["paneId"], "1", str(executor["exitCode"]), key]:
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+            capture = subprocess.run(["tmux", "capture-pane", "-p", "-t", executor["paneId"], "-S", "-"], capture_output=True, timeout=5)
+            if capture.returncode:
+                raise GuardError("CLEANUP_WINDOW_LOG_UNAVAILABLE", capture.stderr.decode("utf-8", "replace"))
+            if managed_tmux(["display-message", "-p", "-t", executor["paneId"],
+                             "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@sftp_cleanup}"]).split("\t") != observed:
+                deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+            output = capture.stdout.decode("utf-8")
+            try:
+                parsed = json.loads(output)
+            except (ValueError, TypeError):
+                parsed = None
+            engine_error = parsed.get("error") if isinstance(parsed, dict) and parsed.get("ok") is False else None
+            return {"ok": True, "state": "failed", "rootIdentity": identity, "executor": executor,
+                    "executorOutput": output,
+                    **({"executionError": engine_error} if isinstance(engine_error, dict) else {})}
+        except (GuardError, OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
+            if isinstance(error, GuardError) and error.code == "CLEANUP_WINDOW_BINDING_UNVERIFIED":
+                raise
+            return {"ok": True, "state": "failed", "rootIdentity": identity, "executor": executor,
+                    "executorOutputError": {"code": error.code if isinstance(error, GuardError) else type(error).__name__, "message": str(error)}}
+    try:
+        if request.get("managedAction") == "prune-isolation-parents":
+            allowed = set(isolation_parent_paths(destinations))
+            if any(entry.get("relativePath") not in allowed or entry.get("type") != "directory" for entry in entries):
+                deny("EMPTY_ISOLATION_SCOPE_INVALID")
+            proof = {"targets": [{"relativePath": entry["relativePath"], "type": "directory",
+                                  "status": "present" if observed_path_exists(path_guard(root, entry["relativePath"], True, True)) else "gone"}
+                                 for entry in entries]}
+        else:
+            proof = batch_verify(root, identity, {"authorizationMode": "confirmed_paths", "entries": entries})
+    except (GuardError, OSError) as error:
+        return {"ok": True, "state": "unknown", "rootIdentity": identity, "executor": executor,
+                "verificationError": {"code": error.code if isinstance(error, GuardError) else type(error).__name__, "message": str(error)}}
+    return {"ok": True, "state": "completed" if all(row.get("status") == "gone" for row in proof["targets"]) else "unknown",
+            "rootIdentity": identity, "executor": executor, "verification": proof}
+
+
+def managed_fast_start(request):
+    root, identity = root_guard(request["root"])
+    if identity != request.get("rootIdentity"):
+        deny("ROOT_IDENTITY_CHANGED")
+    entries = request.get("entries")
+    if not isinstance(entries, list) or not entries or any(not isinstance(item, dict) or not item.get("relativePath") for item in entries):
+        deny("FAST_BATCH_INVALID")
+    action = request.get("managedAction", "delete-fast")
+    destinations = request.get("destinations", []) if action == "prune-isolation-parents" else []
+    if action == "prune-isolation-parents":
+        isolation_parent_paths(destinations)
+    control, _ = cleanup_control_root(request, root, [item["relativePath"] for item in entries] + destinations)
+    if control == root or request.get("controlRootIdentity") is None:
+        deny("CONTROL_ROOT_INVALID")
+    if request.get("branchWorktreeDelete") is True:
+        if len(entries) != 1 or entries[0].get("type") != "directory":
+            deny("INVALID_BRANCH_TARGET")
+        if branch_worktree_identity(root, entries[0]["relativePath"], request.get("branchWorktreeBinding"), True) \
+                != request.get("branchWorktreeIdentity"):
+            deny("ENTRY_IDENTITY_CHANGED")
+    key = managed_fast_key(request)
+    existing = managed_fast_observe(request)
+    if existing.get("executor"):
+        return existing
+    prefix = str(request.get("tmuxSessionPrefix") or "simple").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", prefix):
+        deny("INVALID_TMUX_SESSION_PREFIX")
+    program = os.path.abspath(__file__) if "__file__" in globals() else ""
+    pinned = RUNTIME_PROGRAM_RE.fullmatch(os.path.basename(program)) if program else None
+    managed_dir = path_guard(control, "clean_dir/.operations/managed", True)
+    if not pinned or os.path.dirname(program) != managed_dir:
+        deny("RUNTIME_PROGRAM_REQUIRED")
+    with open(program, "rb") as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != pinned.group(1):
+            deny("RUNTIME_CODE_MISMATCH")
+    command = {name: request[name] for name in ("root", "rootIdentity", "controlRootIdentity", "operationId", "entries")}
+    command.update(action=action, authorizationMode="confirmed_paths", managedInner=True)
+    if action == "prune-isolation-parents":
+        command.update(parentConfirmations=2, destinations=destinations)
+    for name in ("reviewInstance", "branchRootDelete", "branchGitIdentity", "branchWorktreeDelete",
+                 "branchWorktreeBinding", "branchWorktreeIdentity"):
+        if name in request:
+            command[name] = request[name]
+    admission = request.get("admissionScript")
+    admission_sha = request.get("admissionSha256")
+    instance = request.get("cleanupInstanceId")
+    if not isinstance(admission, str) or hashlib.sha256(admission.encode("utf-8")).hexdigest() != admission_sha \
+            or not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
+        deny("TRANSFER_ADMISSION_INPUT_INVALID")
+    admission_root = os.path.realpath(os.path.join(os.path.expanduser("~"), ".simple-cluster", "worker-state"))
+    # The account admission state is protected against the actual confirmed
+    # paths. A broader project root may contain that state without being a
+    # deletion target itself.
+    targets = [os.path.join(root, *relative(item["relativePath"]).split("/")) for item in entries]
+    for target in targets:
+        if not isinstance(target, str) or not os.path.isabs(target) or os.path.normpath(target) != target:
+            deny("CONTROL_SCOPE_OVERLAP")
+        for candidate in (target, os.path.realpath(target)):
+            if os.path.commonpath((admission_root, candidate)) in (admission_root, candidate):
+                deny("CONTROL_SCOPE_OVERLAP", target)
+    child = shlex.join([sys.executable, "-B", "-X", "utf8", program])
+    header = json.dumps([root, [item["relativePath"] for item in entries], request["operationId"], instance,
+                         child, False, [], [], False], ensure_ascii=False).encode("utf-8")
+    data = format(len(header), "016x").encode("ascii") + header + json.dumps(command, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    encoded = base64.b64encode(data).decode("ascii")
+    chunks = [encoded[index:index + 8192] for index in range(0, len(encoded), 8192)]
+    session = prefix + "-clean-" + digest(control)[:16]
+    if subprocess.run(["tmux", "has-session", "-t", session], capture_output=True, timeout=3).returncode:
+        managed_tmux(["new-session", "-d", "-s", session])
+    expected_key = shlex.quote(key)
+    decoder = "import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read().replace(bytes([10]),b''),validate=True))"
+    launch = ("n=" + str(len(chunks)) + "; finish(){ rc=$?; trap - EXIT; for ((i=0;i<n;i++)); do "
+              + "tmux set-option -uw -t \"$TMUX_PANE\" \"@sftp_payload_$i\" >/dev/null 2>&1 || rc=1; done; exit \"$rc\"; }; trap finish EXIT; "
+              + "while :; do [ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_ready}')\" = " + expected_key + " ] && break; "
+              + "[ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_abort}')\" = " + expected_key + " ] && exit 1; sleep 0.05; done; set -o pipefail; "
+              + "for ((i=0;i<n;i++)); do tmux show-option -wv -t \"$TMUX_PANE\" \"@sftp_payload_$i\" || exit 1; done | "
+              + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", decoder]) + " | "
+              + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", admission]))
+    pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
+                         "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
+    try:
+        managed_tmux(["set-option", "-w", "-t", pane, "remain-on-exit", "on"])
+        managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup", key])
+        for index, chunk in enumerate(chunks):
+            managed_tmux(["set-option", "-w", "-t", pane, "@sftp_payload_" + str(index), chunk])
+        binding = {"root": root, "operationId": request["operationId"], "fastPayload": True, "payloadCount": len(chunks)}
+        encoded_binding = base64.urlsafe_b64encode(json.dumps(binding, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup_target", encoded_binding])
+        managed_tmux(["set-option", "-w", "-t", pane, "@sftp_ready", key])
+    except (GuardError, OSError, subprocess.TimeoutExpired):
+        try:
+            managed_tmux(["set-option", "-w", "-t", pane, "@sftp_abort", key])
+        except (GuardError, OSError, subprocess.TimeoutExpired):
+            pass  # The window remains unknown; a later observation must not resend it.
+        raise
+    bound = managed_tmux(["display-message", "-p", "-t", pane,
+                          "#{window_id}\t#{pane_id}\t#{@sftp_cleanup}"]).split("\t")
+    if len(bound) != 3 or not re.fullmatch(r"@\d+", bound[0]) or bound[1] != pane or bound[2] != key:
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+    return {"ok": True, "state": "requested", "rootIdentity": identity,
+            "executor": {"windowId": bound[0], "paneId": bound[1]}}
+
+
+def enforce_git_root_boundary(request, root):
+    parts = os.path.normcase(root).replace("\\", "/").split("/")
+    if ".git" not in [part.lower() for part in parts]:
+        return
+    action = request.get("action")
+    mutations = ("runtime-prepare", "move", "delete", "restore", "settle", "isolate", "managed-start",
+                 "managed-fast-start", "delete-fast", "prune-isolation-parents")
+    worktree = action in ("delete-fast", "managed-fast-start") and request.get("branchWorktreeDelete") is True \
+        and isinstance(request.get("branchWorktreeBinding"), dict) and isinstance(request.get("controlRootIdentity"), dict)
+    if action in mutations and not worktree:
+        deny("PROTECTED_PATH", root, "Git 元数据只能按已核实的 worktree 登记清理")
 
 
 def main(request):
     root, identity = root_guard(request["root"])
+    enforce_git_root_boundary(request, root)
     if request.get("action") == "check-isolation-parents":
         entries = request.get("entries") or []
-        allowed = set(isolation_parent_paths(request.get("destinations")))
-        if any(row.get("relativePath") not in allowed for row in entries):
+        if not isinstance(entries, list) or len(entries) > FAST_BATCH_LIMIT:
             deny("EMPTY_ISOLATION_SCOPE_INVALID")
-        return {"ok": True, "rootIdentity": identity, "state": "completed" if all(
-            not os.path.lexists(path_guard(root, row["relativePath"], True, True)) for row in entries) else "unknown"}
+        if request.get("observationOnly") is True:
+            for row in entries:
+                rel = relative(row.get("relativePath") if isinstance(row, dict) else None)
+                if row.get("type") != "directory" or not re.fullmatch(r"clean_dir/job-[a-f0-9]{48}(?:/[^/]+)*", rel):
+                    deny("EMPTY_ISOLATION_SCOPE_INVALID")
+        else:
+            allowed = set(isolation_parent_paths(request.get("destinations")))
+            if any(row.get("relativePath") not in allowed for row in entries):
+                deny("EMPTY_ISOLATION_SCOPE_INVALID")
+        targets = [{"relativePath": row["relativePath"], "type": "directory",
+                    "status": "present" if observed_path_exists(path_guard(root, row["relativePath"], True, True)) else "gone"}
+                   for row in entries]
+        return {"ok": True, "rootIdentity": identity, "state": "completed" if all(row["status"] == "gone" for row in targets) else "unknown",
+                "targets": targets}
     if request.get("action") == "inspect-isolation-parents":
         return inspect_isolation_parents(root, identity, request)
     if request.get("action") == "prune-isolation-parents":
@@ -2295,6 +3210,10 @@ def main(request):
         return batch_verify(root, identity, request)
     if action == "batch-observe":
         return batch_observe(root, identity, request)
+    if action == "managed-fast-observe":
+        return managed_fast_observe(request)
+    if action == "managed-fast-start":
+        return managed_fast_start(request)
     if action == "delete-fast":
         return delete_fast(root, identity, request)
     if request.get("target", {}).get("authorizationMode") == "confirmed_paths":
@@ -2313,10 +3232,11 @@ def main(request):
         deny("UNKNOWN_ACTION")
     if action == "inventory":
         target = request["target"]
-        full = path_guard(root, target["relativePath"], missing=request.get("allowMissing") is True)
+        rel = target["relativePath"]
+        full = path_guard(root, rel, isinstance(rel, str) and bool(ARCHIVED_BATCH_RE.match(rel)), missing=request.get("allowMissing") is True)
         checked_parent(root, full)
         live = {"executorsChecked": True, "executors": current_cleanup_executors(root, full)} if request.get("observeExecutors") else {}
-        if not os.path.lexists(full):
+        if not observed_path_exists(full):
             return {"ok": True, "rootIdentity": identity, **live, "target": {"missing": True, "type": target["type"], "absolutePath": full}}
         if request.get("presenceOnly"):
             actual = os.lstat(full)
@@ -2342,6 +3262,9 @@ def main(request):
             value["formalOwnerSha256"] = owner_hash
             value["fingerprint"] = digest({"target": value["fingerprint"], "formalOwnerSha256": owner_hash})
         return {"ok": True, "rootIdentity": identity, **live, "target": {**value, "absolutePath": full}}
+    bound_target = request.get("target") or {}
+    bound_rels = [value for value in (bound_target.get("relativePath"), bound_target.get("destination")) if isinstance(value, str) and value]
+    control, _ = cleanup_control_root(request, root, bound_rels)
     if action in ("check", "settle", "verify"):
         if request.get("rootIdentity") and request["rootIdentity"] != identity:
             deny("ROOT_IDENTITY_CHANGED")
@@ -2349,16 +3272,15 @@ def main(request):
         archived_rel = archived_control_rel(target)
         already_deleted = False
         if archived_rel is not None:
-            archived_state = isolation_state(root, archived_rel)
+            archived_state = isolation_state(control, archived_rel)
             already_deleted = bool(archived_state and archived_state.get("state") == "deleted")
         source = path_guard(root, target["relativePath"], archived_rel is not None, True)
         destination = path_guard(root, target["destination"], True, True)
         if already_deleted:
-            # A finished permanent deletion stays completed even if the same
-            # name reappears; a rebuilt path never authorizes re-deletion.
-            return {"ok": True, "state": "completed", "verifiedBy": "isolation_deleted", "irreversible": True, "rootIdentity": identity}
-        if os.path.lexists(source):
-            proven_isolation = target.get("fingerprintMode") == "top_level" and frozen_isolation_completion(root, target, destination)
+            # Historical state cannot prove the current path or executor.
+            return {"ok": True, "state": "unknown", "code": "CLEANUP_REQUERY_REQUIRED", "rootIdentity": identity}
+        if observed_path_exists(source):
+            proven_isolation = target.get("fingerprintMode") == "top_level" and frozen_isolation_completion(root, target, destination, control)
             if proven_isolation and action == "check":
                 # The frozen binding proves the isolation finished before the
                 # new run recreated the canonical path; that new data never
@@ -2369,7 +3291,7 @@ def main(request):
                     if target.get("chunked") is True and archived_rel is not None:
                         # Bounded resumable proof: the frozen summary watermark,
                         # never a full re-walk, answers a chunked preflight.
-                        manifest = chunked_manifest_read(root, manifest_key(request.get("operationId"), archived_rel, target["destination"]), "summary.json")
+                        manifest = chunked_manifest_read(control, manifest_key(request.get("operationId"), archived_rel, target["destination"]), "summary.json")
                         return {"ok": True, "state": "pending", "rootIdentity": identity, "chunked": True,
                                 "applied": manifest.get("applied", 0) if isinstance(manifest, dict) else 0, "count": target.get("count")}
                     if target.get("fingerprintMode") == "top_level":
@@ -2378,7 +3300,7 @@ def main(request):
                         value = inspect(root, target) if target.get("authorizationMode") == "confirmed_paths" or (target.get("expectedOwner") or {}).get("resultPathPolicy") == "declared" else contents(root, source, target["type"])
                     if value["fingerprint"] != target["fingerprint"]:
                         deny("SOURCE_RECREATED_OR_CHANGED")
-                    if os.path.lexists(destination):
+                    if observed_path_exists(destination):
                         deny("DESTINATION_EXISTS")
                     return {"ok": True, "state": "pending", "rootIdentity": identity}
                 deny("SOURCE_RECREATED_OR_NOT_MOVED")
@@ -2386,16 +3308,14 @@ def main(request):
             # destination verification and idempotent record repair; the
             # recreated source itself is never read, moved or deleted.
         if request.get("deleted") is True:
-            if action == "check":
-                return {"ok": True, "state": "completed" if request.get("receiptCompleted") is True else "absent_unverified", "rootIdentity": identity}
-            return {"ok": True, "irreversible": True}
-        if target.get("fingerprintMode") == "top_level" and not os.path.lexists(destination):
-            registered = isolation_state(root, os.path.relpath(destination, root).replace(os.sep, "/"))
+            return {"ok": True, "state": "unknown", "code": "CLEANUP_REQUERY_REQUIRED", "rootIdentity": identity}
+        if target.get("fingerprintMode") == "top_level" and not observed_path_exists(destination):
+            registered = isolation_state(control, os.path.relpath(destination, root).replace(os.sep, "/"))
             if registered and registered.get("state") == "deleted":
                 # The isolated subtree already finished its user-confirmed
                 # permanent deletion: that proves (and closes) the isolation.
                 return {"ok": True, "state": "completed", "verifiedBy": "isolation_deleted", "irreversible": True, "rootIdentity": identity}
-        if not os.path.lexists(destination):
+        if not observed_path_exists(destination):
             deny("RECEIPT_UNVERIFIED")
         if target.get("fingerprintMode") == "top_level":
             value = top_identity(destination, target["type"])
@@ -2413,10 +3333,10 @@ def main(request):
                 # record never did. Trust only the frozen binding; re-register
                 # idempotently, never re-move and never auto-rollback.
                 destination_rel = os.path.relpath(destination, root).replace(os.sep, "/")
-                if isolation_state(root, destination_rel) is None:
-                    register_isolation(root, destination_rel, relative(target["relativePath"]), request["operationId"],
+                if isolation_state(control, destination_rel) is None:
+                    register_isolation(control, destination_rel, relative(target["relativePath"]), request["operationId"],
                                        {"type": target["type"], "inode": target.get("inode")}, time.time())
-            audit(root, {"operationId": request["operationId"], "action": request.get("settledAction", "move"), "phase": "completed-after-settlement",
+            audit(control, {"operationId": request["operationId"], "action": request.get("settledAction", "move"), "phase": "completed-after-settlement",
                          "source": source, "destination": destination,
                          **({"fingerprintMode": "top_level", "fingerprint": target.get("fingerprint")} if target.get("fingerprintMode") == "top_level" else value)})
         return {"ok": True, "rootIdentity": identity, "receipt": ({"fingerprintMode": "top_level", "fingerprint": target.get("fingerprint"), "destination": value}
@@ -2454,11 +3374,11 @@ def main(request):
         value = isolate_inspect(root, target, request.get("operationId"))
         record = {"operationId": request["operationId"], "action": "isolate", "source": value["absolutePath"], "destination": value["destination"],
                   "type": target["type"], "fingerprint": value["fingerprint"], "sourceRelativePath": target["relativePath"], "time": time.time()}
-        audit(root, {**record, "phase": "intent"})
+        audit(control, {**record, "phase": "intent"})
         path_guard(root, target["destination"], True, True)
-        if os.path.lexists(value["destination"]):
+        if observed_path_exists(value["destination"]):
             deny("DESTINATION_EXISTS", value["destination"])
-        make_isolation_parents(root, value["destination"])
+        make_isolation_parents(root, value["destination"], control)
         path_guard(root, target["destination"], True, True)
         child = parent_cd(root, value["absolutePath"])
         # Staged slots additionally prove the slot lock is FREE at THIS rename moment
@@ -2481,7 +3401,7 @@ def main(request):
             # registration lands, and the durable completion audit line below
             # closes the record. The isolated copy itself is NOT re-read here;
             # this receipt never claims the isolated content was re-verified.
-            if os.path.lexists(value["absolutePath"]):
+            if observed_path_exists(value["absolutePath"]):
                 deny("SOURCE_STILL_EXISTS")
         finally:
             release_staged_slot_lock(slot_lock)
@@ -2490,16 +3410,15 @@ def main(request):
                       "sourceRelativePath": target["relativePath"], "destinationRelativePath": target["destination"],
                       "renameCommitted": True, "sourceMissingAtMove": True, "registered": True,
                       "executorsChecked": True, "executors": value["executors"]}
-        register_isolation(root, destination_rel, relative(target["relativePath"]),
+        register_isolation(control, destination_rel, relative(target["relativePath"]),
                            request["operationId"], value, time.time(), completion)
-        audit(root, {**record, "phase": "completed"})
+        audit(control, {**record, "phase": "completed"})
         return {"ok": True, "rootIdentity": identity, "receipt": {**record, "phase": "completed", **completion}}
     archived_control = archived_control_rel(target)
     if archived_control is not None and action == "delete":
-        archived_state = isolation_state(root, archived_control)
+        archived_state = isolation_state(control, archived_control)
         if archived_state and archived_state.get("state") == "deleted":
-            # Replay of a completed permanent deletion: minimal identity only.
-            return {"ok": True, "rootIdentity": identity, "alreadyDeleted": True, "state": "completed", "verifiedBy": "isolation_deleted"}
+            deny("CLEANUP_REQUERY_REQUIRED", archived_control, "旧删除状态不能证明当前路径和执行器状态，请先重新查询。")
         if not archived_state or archived_state.get("state") != "isolated":
             deny("NOT_REGISTERED_ISOLATION", archived_control, "只有已登记的隔离产物子树可以经确认路径永久删除")
         if target.get("chunked") is True:
@@ -2511,7 +3430,7 @@ def main(request):
     if action == "inspect":
         full = path_guard(root, target["relativePath"], archived, True)
         checked_parent(root, full)
-        if not os.path.lexists(full):
+        if not observed_path_exists(full):
             return {"ok": True, "rootIdentity": identity, "target": {"missing": True, "type": target["type"], "absolutePath": full}}
         if archived and archived_control is not None and target.get("authorizationMode") == "confirmed_paths" and target["type"] == "directory":
             # A registered archive may exceed the single-message inventory cap.
@@ -2552,7 +3471,7 @@ def main(request):
         deny("UNSAFE_DESTINATION")
     record = {"operationId": request["operationId"], "action": action, "source": value["absolutePath"], "destination": value["destination"], "type": target["type"], "fingerprint": value["fingerprint"], "contentFingerprint": value["contentFingerprint"], "inventory": value["inventory"], "time": time.time()}
     if target.get("authorizationMode") != "confirmed_paths":
-        audit(root, {**record, "phase": "intent"})
+        audit(control, {**record, "phase": "intent"})
     # Repeat after durable intent; no stale inspection authorizes mutation.
     checked = inspect(root, target, archived)
     if checked["fingerprint"] != value["fingerprint"]:
@@ -2580,20 +3499,20 @@ def main(request):
         after = contents(root, value["destination"], target["type"])
         if after["contentFingerprint"] != value["contentFingerprint"] or after["inode"] != value["inode"]:
             deny("MOVE_VERIFICATION_FAILED")
-    if os.path.lexists(value["absolutePath"]):
+    if observed_path_exists(value["absolutePath"]):
         deny("SOURCE_STILL_EXISTS")
     if archived_control is not None and action == "delete":
         # Separate lifecycles: the pending isolation mapping ends here with a
         # minimal opaque completion identity; no frozen list or fingerprint stays.
-        write_control_json(root, isolation_control_rel(archived_control), {"schemaVersion": 1, "state": "deleted",
+        write_control_json(control, isolation_control_rel(archived_control), {"schemaVersion": 1, "state": "deleted",
                                                                            "operationId": request["operationId"], "destination": archived_control, "deletedAt": time.time()})
     if action == "restore" and ARCHIVED_BATCH_RE.match(target["relativePath"]):
-        restored_state = isolation_state(root, target["relativePath"])
+        restored_state = isolation_state(control, target["relativePath"])
         if restored_state and restored_state.get("state") == "isolated":
-            write_control_json(root, isolation_control_rel(target["relativePath"]), {"schemaVersion": 1, "state": "restored",
+            write_control_json(control, isolation_control_rel(target["relativePath"]), {"schemaVersion": 1, "state": "restored",
                                                                                      "operationId": request["operationId"], "destination": target["relativePath"], "restoredAt": time.time()})
     if target.get("authorizationMode") != "confirmed_paths":
-        audit(root, {**record, "phase": "completed"})
+        audit(control, {**record, "phase": "completed"})
     return {"ok": True, "rootIdentity": identity, "receipt": {**record, "phase": "completed"}}
 
 
@@ -2615,15 +3534,20 @@ if __name__ == "__main__":
         raw = sys.stdin.buffer.read(MAX_CLEANUP_REQUEST_BYTES + 1).rstrip(b"\x00")
         request = decode_request(raw)
         action = request.get("action")
-        if action in ("move", "delete", "restore", "settle", "isolate", "managed-start", "delete-fast", "prune-isolation-parents"):
+        if action in ("move", "delete", "restore", "settle", "isolate", "managed-start", "managed-fast-start", "delete-fast", "prune-isolation-parents"):
             checked_root, _ = root_guard(request["root"])
-        if action == "managed-start":
+            enforce_git_root_boundary(request, checked_root)
+        if action in ("managed-start", "managed-fast-start"):
             # C2: the root lock stays a short control transaction covering the
             # frozen input write and exact window admission only.
+            target = request.get("target") or {}
+            rels = ([item.get("relativePath") for item in request.get("entries", []) if isinstance(item, dict)] if action == "managed-fast-start"
+                    else [value for value in (target.get("relativePath"), target.get("destination")) if isinstance(value, str) and value])
+            lock_root, _ = cleanup_control_root(request, checked_root, rels)
             deadline = time.monotonic() + (3 if request.get("managedInner") else 0)
             while True:
                 try:
-                    lock = mutation_lock(checked_root)
+                    lock = mutation_lock(lock_root)
                     break
                 except GuardError as error:
                     if error.code != "OPERATION_BUSY" or time.monotonic() >= deadline:
@@ -2634,10 +3558,11 @@ if __name__ == "__main__":
             rels = [entry.get("relativePath") for entry in entries if isinstance(entry, dict)] \
                 if isinstance(entries, list) else []
             rels = [value for value in rels if isinstance(value, str) and value]
+            lock_root, target_root = cleanup_control_root(request, checked_root, rels)
             deadline = time.monotonic() + 3
             while True:
                 try:
-                    locks = acquire_target_locks(checked_root, rels)
+                    locks = acquire_target_locks(lock_root, rels, target_root)
                     break
                 except GuardError as error:
                     if error.code != "OPERATION_BUSY" or time.monotonic() >= deadline:
@@ -2650,10 +3575,11 @@ if __name__ == "__main__":
             rels = [value for value in (target.get("relativePath"),
                                         None if action == "delete" else target.get("destination"))
                     if isinstance(value, str) and value]
+            lock_root, target_root = cleanup_control_root(request, checked_root, rels)
             deadline = time.monotonic() + (3 if request.get("managedInner") else 0)
             while True:
                 try:
-                    locks = acquire_target_locks(checked_root, rels)
+                    locks = acquire_target_locks(lock_root, rels, target_root)
                     break
                 except GuardError as error:
                     if error.code != "OPERATION_BUSY" or time.monotonic() >= deadline:
@@ -2680,7 +3606,8 @@ if __name__ == "__main__":
     except GuardError as error:
         result = {"ok": False, "error": {"code": error.code, "message": str(error),
                   **({"blockingPath": error.blocking_path} if error.blocking_path else {}),
-                  **({"reason": error.reason} if error.reason else {})}}
+                  **({"reason": error.reason} if error.reason else {}),
+                  **({"targetFailures": error.target_failures} if error.target_failures else {})}}
     except PermissionError as error:
         result = {"ok": False, "error": {"code": "PERMISSION_DENIED", "message": "Permission denied", "reason": "没有权限读取或修改该路径",
                   **({"blockingPath": error.filename} if error.filename and os.path.isabs(error.filename) else {})}}
@@ -2693,7 +3620,7 @@ if __name__ == "__main__":
             stream.close()
         if lock is not None:
             lock.close()
-    if request.get("action") == "delete-fast" and not result.get("ok"):
+    if request.get("action") in ("delete-fast", "prune-isolation-parents") and not result.get("ok"):
         # Explicit transport fact for every failure envelope of a fast batch:
         # whether any mutation syscall of this process had already begun. It is
         # set immediately before each rename/unlink/rmdir, so false proves a

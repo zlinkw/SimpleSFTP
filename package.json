@@ -34,6 +34,7 @@
 		"workspace-path.js",
 		"cleanup-file-api.js",
 		"cleanup-files.py",
+		"cleanup-local-manager.py",
 		"tar-writer.js",
 		"readme.md",
 		"LICENSE.txt",

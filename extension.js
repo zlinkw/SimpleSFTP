@@ -182,6 +182,7 @@ let serverStatusButton;
 let quickAccess;
 let sharedWatcher;
 const hostOperationLease = new HostOperationLeaseManager();
+const cleanupLedgerManagers = new Map();
 
 function activate(context) {
   extensionDeactivating = false;
@@ -292,7 +293,10 @@ function activate(context) {
   });
   startLocalApiServer(context);
   if (typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') context.subscriptions.push(
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { void localApiReady.then(() => localApiServer?.writeDiscovery()).catch(error => console.warn(formatError(error))); }));
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      cleanupFileApi?.invalidateStaleHumanReviews();
+      void localApiReady.then(() => localApiServer?.writeDiscovery()).catch(error => console.warn(formatError(error)));
+    }));
   return Object.freeze({
     apiVersion: 1,
     getLocalApiDiscovery: async () => {
@@ -313,14 +317,309 @@ function cleanupActivityGuard(selfController = apiRouteController.getStore()) {
   return snapshot;
 }
 
+function cleanupResourceInput(node, targets, includeIsolation = false) {
+  const entries = targets.flatMap(target => [
+    ...(typeof target.relativePath === "string" && target.relativePath ? [{ path: target.relativePath,
+      type: target.leaseFileVerified === true && !target.missing ? target.type : undefined }] : []),
+    ...[target.destination, ...(includeIsolation ? [target.isolationAbsolutePath] : [])].filter(value => typeof value === "string" && value).map(path => ({ path })),
+  ]);
+  const input = fileResourceInput("PLAN 安全清理", node.root, entries.map(entry => entry.path),
+    node.kind === "local" ? "local" : remoteResourceServer({ host: node.host, port: node.port }));
+  entries.forEach((entry, index) => { if (entry.type === "file") input.resources[index].targetType = "file"; });
+  return input;
+}
+let branchRegistrySeen = false;
+let lastBranchConnectionProjection;
+async function cleanupSshEndpoint(host, user, port) {
+  if (!host || String(host).startsWith("-") || /[\s\x00-\x1f@\\/]/.test(String(host))) return undefined;
+  const target = user ? `${user}@${host}` : host;
+  const args = ["-G", ...(Number(port) !== 22 ? ["-p", String(port)] : []), "--", target];
+  try {
+    const output = await new Promise((resolve, reject) => execFile("ssh", args, { windowsHide: true, timeout: 5000, encoding: "utf8" },
+      (error, stdout) => error ? reject(error) : resolve(stdout)));
+    const values = new Map();
+    for (const line of String(output).split(/\r?\n/)) {
+      const match = /^(hostname|user|port)\s+(.+)$/i.exec(line.trim());
+      if (match && !values.has(match[1].toLowerCase())) values.set(match[1].toLowerCase(), match[2].trim());
+    }
+    const hostname = values.get("hostname"), resolvedUser = values.get("user"), resolvedPort = Number(values.get("port"));
+    return hostname && resolvedUser && Number.isInteger(resolvedPort) && resolvedPort > 0 && resolvedPort <= 65535
+      ? [hostname.toLowerCase(), resolvedUser, resolvedPort] : undefined;
+  } catch { return undefined; }
+}
+async function classifyBranchCleanupTarget(node, targets, consumerRoot, binding = {}) {
+  const file = path.join(APPDATA, "SimpleExperiment", "branch-projects.json");
+  let text;
+  try { text = await fs.promises.readFile(file, "utf8"); branchRegistrySeen = true; }
+  catch (error) {
+    if (error?.code === "ENOENT" && !branchRegistrySeen) return { kind: "ordinary" };
+    return { kind: "unknown", reason: "分支登记无法读取，请在审核中核对目标。" };
+  }
+  try {
+    const data = JSON.parse(text);
+    if (!data || Number(data.schemaVersion) !== 1 || !Array.isArray(data.ancestors) || !Array.isArray(data.branches)) throw Error("INVALID_REGISTRY");
+    const textValid = (value, max) => typeof value === "string" && !!value.trim() && value.trim().length <= max;
+    const timestampValid = value => textValid(value, 64) && Number.isFinite(Date.parse(value));
+    const registryRoots = new Set();
+    const uniqueRoot = value => {
+      if (!textValid(value, 1000) || !path.isAbsolute(value)) throw Error("INVALID_REGISTRY");
+      const normalized = path.resolve(value).replace(/[\\/]+$/, "");
+      const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+      if (registryRoots.has(key)) throw Error("INVALID_REGISTRY");
+      registryRoots.add(key);
+    };
+    const ids = new Set(), ancestorRoots = new Map(), ancestorCanonicalRoots = new Map();
+    for (const ancestor of data.ancestors) {
+      if (!ancestor || !/^[a-f0-9]{16,64}$/.test(String(ancestor.id || "")) || ids.has(ancestor.id)
+          || !textValid(ancestor.label, 300) || !textValid(ancestor.targetBranch, 300)
+          || !timestampValid(ancestor.registeredAt) || !timestampValid(ancestor.updatedAt)) throw Error("INVALID_REGISTRY");
+      uniqueRoot(ancestor.gitRoot);
+      ids.add(ancestor.id);
+      ancestorRoots.set(ancestor.id, path.resolve(ancestor.gitRoot));
+      try { ancestorCanonicalRoots.set(ancestor.id, await fs.promises.realpath(ancestor.gitRoot)); }
+      catch (error) { if (error?.code !== "ENOENT") throw error; ancestorCanonicalRoots.set(ancestor.id, path.resolve(ancestor.gitRoot)); }
+    }
+    const roots = [], branchIds = new Set();
+    for (const branch of data.branches) {
+      if (!branch || !/^[a-f0-9]{16,64}$/.test(String(branch.id || "")) || branchIds.has(branch.id) || !ids.has(branch.ancestorId)
+          || !textValid(branch.label, 300) || !textValid(branch.branch, 300)
+          || !["registered-existing", "created-worktree"].includes(branch.source)
+          || !timestampValid(branch.registeredAt) || !timestampValid(branch.updatedAt)) throw Error("INVALID_REGISTRY");
+      uniqueRoot(branch.workspaceRoot);
+      branchIds.add(branch.id);
+      let root = path.resolve(branch.workspaceRoot);
+      let present = true;
+      try { root = await fs.promises.realpath(root); }
+      catch (error) { if (error?.code !== "ENOENT") throw error; present = false; }
+      roots.push({ id: branch.id, root, present, ancestorRoot: ancestorRoots.get(branch.ancestorId) });
+    }
+    const contains = (parent, child) => {
+      const left = process.platform === "win32" ? parent.toLowerCase() : parent;
+      const right = process.platform === "win32" ? child.toLowerCase() : child;
+      const relative = path.relative(left, right);
+      return relative === "" || relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+    };
+    const gitCommonDir = async root => {
+      const gitEnv = { ...process.env };
+      for (const key of Object.keys(gitEnv)) if (key.toUpperCase().startsWith("GIT_")) delete gitEnv[key];
+      gitEnv.GIT_OPTIONAL_LOCKS = "0";
+      const output = await new Promise((resolve, reject) => execFile("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        { windowsHide: true, timeout: 10000, encoding: "utf8", env: gitEnv }, (error, stdout) => error ? reject(error) : resolve(stdout)));
+      return fs.promises.realpath(String(output).trim());
+    };
+    if (node.kind === "remote") {
+      if (!roots.length) return { kind: "ordinary" };
+      const sameRoot = value => typeof value === "string" && path.isAbsolute(value)
+        && (process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value))
+          === (process.platform === "win32" ? path.resolve(consumerRoot || "").toLowerCase() : path.resolve(consumerRoot || ""));
+      const potentialProject = roots.some(item => sameRoot(item.root));
+      const overlaps = (a, b) => a === "/" || b === "/" || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+      const endpoints = new Map();
+      const endpoint = async (host, user, port) => {
+        const key = JSON.stringify([host, user, port]);
+        if (!endpoints.has(key)) endpoints.set(key, await cleanupSshEndpoint(host, user, port));
+        return endpoints.get(key);
+      };
+      const related = async (projection, exact = false, forceEndpoint = false) => {
+        let actual;
+        for (const branch of projection?.branches || []) for (const worker of branch.workers) {
+        if (!targets.some(target => typeof target.absolutePath === "string" && (exact
+          ? target.type === "directory" && target.absolutePath === worker.remoteRoot
+          : [worker.remoteRoot, ...worker.protectedPaths].some(root => overlaps(target.absolutePath, root))))) continue;
+        const alias = String(node.sshBinding?.alias || node.host || "").toLowerCase();
+        const requestedUser = String(node.sshBinding?.requestedUser || node.user || "");
+        const requestedPort = Number(node.sshBinding?.requestedPort || node.port || 22), workerPort = Number(worker.port || 22);
+        if (!exact && !forceEndpoint && alias && alias === String(worker.host || "").toLowerCase()
+            && !(requestedUser && worker.user && requestedUser !== String(worker.user))
+            && !(requestedPort !== 22 && workerPort !== 22 && requestedPort !== workerPort)) return true;
+        actual ||= node.sshBinding ? [String(node.sshBinding.hostname).toLowerCase(), node.sshBinding.user, Number(node.sshBinding.port)]
+          : await endpoint(node.host, requestedUser, requestedPort);
+        if (!actual) continue;
+        const candidate = await endpoint(worker.host, worker.user, workerPort);
+        if (candidate && JSON.stringify(actual) === JSON.stringify(candidate)) return true;
+        }
+        return false;
+      };
+      const extension = vscode.extensions.getExtension("simple-local.simple-experiment");
+      if (!extension?.isActive || typeof extension.exports?.branchCleanupConnectionProjection !== "function")
+        return potentialProject && !!node.host && !!node.root || await related(lastBranchConnectionProjection)
+          ? { kind: "unknown", related: true, reason: "分支连接投影不可用，相关远端目标须重新审核。" } : { kind: "ordinary" };
+      let projection;
+      try {
+        projection = await extension.exports.branchCleanupConnectionProjection();
+        if (projection?.schemaVersion !== 1 || !Array.isArray(projection.branches) || projection.branches.length !== roots.length
+            || !Array.isArray(projection.ancestors) || projection.ancestors.length !== ancestorCanonicalRoots.size
+            || new Set(projection.ancestors.map(item => item?.id)).size !== ancestorCanonicalRoots.size
+            || projection.ancestors.some(item => !item || !ancestorCanonicalRoots.has(item.id) || !Array.isArray(item.workers)
+              || typeof item.root !== "string" || !path.isAbsolute(item.root)
+              || !contains(ancestorCanonicalRoots.get(item.id), item.root) || !contains(item.root, ancestorCanonicalRoots.get(item.id)))
+            || new Set(projection.branches.map(branch => branch?.id)).size !== roots.length
+            || projection.branches.some(branch => !branch || !branchIds.has(branch.id) || !Array.isArray(branch.workers)
+              || !roots.some(item => item.id === branch.id && typeof branch.root === "string" && path.isAbsolute(branch.root) && contains(item.root, branch.root) && contains(branch.root, item.root))
+              || branch.workers.some(worker => !worker || typeof worker.host !== "string" || !worker.host
+                || typeof worker.remoteRoot !== "string" || !path.posix.isAbsolute(worker.remoteRoot)
+                || worker.remoteRoot === "/" || path.posix.normalize(worker.remoteRoot) !== worker.remoteRoot
+                || !Array.isArray(worker.protectedPaths) || worker.protectedPaths.some(value => typeof value !== "string"
+                  || !path.posix.isAbsolute(value) || path.posix.normalize(value) !== value)))
+            || projection.ancestors.some(item => item.workers.some(worker => !worker || typeof worker.host !== "string" || !worker.host
+              || typeof worker.remoteRoot !== "string" || !path.posix.isAbsolute(worker.remoteRoot) || worker.remoteRoot === "/"
+              || path.posix.normalize(worker.remoteRoot) !== worker.remoteRoot || !Array.isArray(worker.protectedPaths)
+              || worker.protectedPaths.some(value => typeof value !== "string" || !path.posix.isAbsolute(value) || path.posix.normalize(value) !== value)))) throw Error("INVALID_PROJECTION");
+        lastBranchConnectionProjection = projection;
+      } catch {
+        return potentialProject && !!node.host && !!node.root || await related(lastBranchConnectionProjection)
+          ? { kind: "unknown", related: true, reason: "分支连接投影无法读取，相关远端目标须重新审核。" } : { kind: "ordinary" };
+      }
+      const matches = [];
+      const exactRoots = [];
+      const requiredProtectedPaths = new Set();
+      const allowedStateRoots = new Set();
+      for (const branch of projection.branches) if (await related({ branches: [branch] })) matches.push(branch.id);
+      for (const branch of projection.branches) if (await related({ branches: [branch] }, true)) exactRoots.push(branch.id);
+      for (const project of [...projection.branches, ...projection.ancestors]) for (const worker of project.workers) {
+        const relevant = worker.protectedPaths.filter(value => targets.some(target => typeof target.absolutePath === "string" && overlaps(target.absolutePath, value)));
+        const ownsRoot = worker.remoteRoot === node.root || targets.some(target => target.absolutePath === worker.remoteRoot);
+        if ((relevant.length || ownsRoot) && await related({ branches: [{ workers: [worker] }] }, false, true)) {
+          for (const value of relevant) requiredProtectedPaths.add(value);
+          if (ownsRoot && worker.id === node.id && matches.includes(project.id) && typeof worker.stateRoot === "string"
+              && (!worker.stateRoot || worker.stateRoot === worker.controlContainer))
+            allowedStateRoots.add(worker.stateRoot);
+        }
+      }
+      matches.sort();
+      exactRoots.sort();
+      return matches.length ? { kind: "branch", roots: matches, exactRoots, requiredProtectedPaths: [...requiredProtectedPaths].sort(), allowedStateRoots: [...allowedStateRoots].sort(),
+        ...(binding.includeProjection ? { _projection: projection } : {}) } : { kind: "ordinary" };
+    }
+    const matches = roots.filter(({ root }) => targets.some(target => {
+      if (typeof target.absolutePath !== "string" || !path.isAbsolute(target.absolutePath)) throw Error("INVALID_TARGET");
+      const absolute = path.resolve(target.absolutePath);
+      return contains(root, absolute) || target.type === "directory" && contains(absolute, root);
+    })).map(item => item.root);
+    const exactRoots = roots.filter(({ root }) => targets.some(target => target.type === "directory"
+      && typeof target.absolutePath === "string" && contains(root, path.resolve(target.absolutePath))
+      && contains(path.resolve(target.absolutePath), root))).map(item => item.id).sort();
+    const presentOtherRoots = roots.filter(item => item.present && !exactRoots.includes(item.id) && targets.some(target =>
+      target.type === "directory" && typeof target.absolutePath === "string" && contains(path.resolve(target.absolutePath), item.root)))
+      .map(item => item.root).sort();
+    const workspace = binding.branchWorktreeBinding?.workspace;
+    const worktreeRoots = [];
+    if (typeof workspace === "string" && path.isAbsolute(workspace)) {
+      for (const branch of roots.filter(({ root }) => contains(root, path.resolve(workspace)) && contains(path.resolve(workspace), root))) {
+        const commonDir = binding.branchWorktreeBinding?.commonDir;
+        if (typeof commonDir !== "string" || !path.isAbsolute(commonDir)) throw Error("INVALID_WORKTREE_BINDING");
+        const actual = await gitCommonDir(branch.ancestorRoot);
+        const expected = await fs.promises.realpath(commonDir);
+        if (contains(actual, expected) && contains(expected, actual)) worktreeRoots.push(branch.id);
+      }
+    }
+    worktreeRoots.sort();
+    const protectedAncestors = [];
+    for (const root of ancestorCanonicalRoots.values()) if (targets.some(target => target.type === "directory"
+      && typeof target.absolutePath === "string" && contains(path.resolve(target.absolutePath), root))) {
+      try { await fs.promises.lstat(root); protectedAncestors.push(root); }
+      catch (error) { if (error?.code !== "ENOENT") throw error; }
+    }
+    protectedAncestors.sort();
+    const protectedCommonDirs = [];
+    if (binding.branchRootReadOnly && exactRoots.length === 1) {
+      const otherRoots = [...ancestorCanonicalRoots.values(), ...roots.filter(item => item.present && item.id !== exactRoots[0]).map(item => item.root)];
+      for (const root of new Set(otherRoots)) {
+        try { await fs.promises.lstat(root); } catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+        const common = await gitCommonDir(root);
+        if (targets.some(target => target.type === "directory" && typeof target.absolutePath === "string"
+          && (contains(path.resolve(target.absolutePath), common) || contains(common, path.resolve(target.absolutePath)))))
+          protectedCommonDirs.push(common);
+      }
+    }
+    protectedCommonDirs.sort();
+    const protectedMachineState = [];
+    for (const branch of roots) {
+      for (const plugin of ["simple-experiment", "simple-sftp"]) {
+        const state = path.join(branch.root, "simple_cluster", "state", plugin);
+        if (!targets.some(target => typeof target.absolutePath === "string" && (contains(state, path.resolve(target.absolutePath))
+            || contains(path.resolve(target.absolutePath), state)))) continue;
+        try { await fs.promises.lstat(state); protectedMachineState.push(state); }
+        catch (error) { if (error?.code !== "ENOENT") throw error; }
+      }
+    }
+    protectedMachineState.sort();
+    return matches.length || worktreeRoots.length ? { kind: "branch", roots: [...new Set(matches)].sort(), exactRoots, worktreeRoots,
+      presentOtherRoots, protectedAncestors, protectedCommonDirs, protectedMachineState } : { kind: "ordinary" };
+  } catch { return { kind: "unknown", reason: "分支登记损坏或路径身份无法核实，请在审核中核对目标。" }; }
+}
+
 function startLocalApiServer(context) {
   cleanupFileApi = new CleanupFileApi({
     storageRoot: path.join(context.globalStorageUri.fsPath, "cleanup-operations"),
     transport: cleanupFileTransport,
+    inspectControl: inspectBranchControlRoot,
+    inspectBranchPeers: inspectBranchCleanupPeers,
+    inspectLocalControl: inspectLocalBranchControlRoot,
+    classifyBranchCleanup: classifyBranchCleanupTarget,
+    resolveRecoverySshBinding: node => resolveBranchPeerBinding(node),
+    verifyRecoverySshBinding: async (node, binding) => {
+      if (!binding || binding.alias !== node.host || (node.sshBinding
+          ? JSON.stringify(node.sshBinding) !== JSON.stringify(binding)
+          : binding.requestedUser !== String(node.user || "") || binding.requestedPort !== normalizeSshPort(node.port, 22)))
+        throw new Error("SSH_BINDING_CHANGED");
+      boundSshIdentity(binding, binding.alias, binding.user, binding.port);
+      await assertBoundSshIdentity(binding);
+    },
+    logExecutionFailure: async entry => {
+      try {
+        const extension = vscode.extensions.getExtension("simple-local.simple-experiment");
+        if (!extension?.isActive || typeof extension.exports?.recordCleanupExecutionFailure !== "function")
+          throw new Error("CLEANUP_OPERATION_LOG_UNAVAILABLE");
+        await extension.exports.recordCleanupExecutionFailure(entry);
+      } catch (error) {
+        void vscode.window.showErrorMessage("清理执行器失败记录无法写入操作日志；原始错误已保留在扩展开发者控制台。");
+        throw error;
+      }
+    },
+    prepareLocalControl: prepareLocalBranchControlRoot,
+    prepareControl: async (node, spec, targetIdentity, expectedIdentity) => {
+      const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+        taskObservationRoot: node.root, projectBoundTarget: true, sshBinding: node.sshBinding }, "清理节点", true);
+      await assertBoundSshIdentity(source.sshBinding);
+      const script = fs.readFileSync(path.join(__dirname, "cleanup-files.py"), "utf8");
+      const prepared = await prepareBoundCleanupRuntime(source, node, script, spec, targetIdentity, expectedIdentity);
+      return prepared.identity;
+    },
     activity: async () => { cleanupActivityGuard(); },
-    lease: (node, targets, work) => withFileResourceLease("PLAN 安全清理", node.root,
-      targets.flatMap(target => [target.relativePath, target.destination].filter(value => typeof value === "string" && value)),
-      node.kind === "local" ? "local" : remoteResourceServer({ host: node.host, port: node.port }), work),
+    lease: (node, targets, work) => withFileResourceLeases([cleanupResourceInput(node, targets)], work),
+    ledgerLease: async (root, file) => {
+      const physicalRoot = await fs.promises.realpath(root);
+      const parent = await fs.promises.realpath(path.dirname(file));
+      const physicalFile = path.join(parent, path.basename(file));
+      const keyPath = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+      const container = path.join(parent, ".ledger-leases");
+      try { await fs.promises.mkdir(container, { mode: 0o700 }); }
+      catch (error) { if (error?.code !== "EEXIST") throw error; }
+      const info = await fs.promises.lstat(container);
+      if (!info.isDirectory() || info.isSymbolicLink() || keyPath(await fs.promises.realpath(container)) !== keyPath(container))
+        cleanupFail("CLEANUP_LEDGER_LOCK_UNAVAILABLE", "清理账本租约目录身份未核实。");
+      const leasePath = path.join(container, process.platform === "win32" ? path.basename(physicalFile).toLowerCase() : path.basename(physicalFile));
+      const key = keyPath(leasePath);
+      let manager = cleanupLedgerManagers.get(key);
+      if (!manager) {
+        manager = new HostOperationLeaseManager({ leasePath, windowId: hostOperationLease.windowId });
+        cleanupLedgerManagers.set(key, manager);
+      }
+      try {
+        return await manager.acquire({
+          pluginId: "simple-local.simple-sftp", workspaceUri: "file://" + physicalRoot, hostProjectPath: physicalRoot,
+          actionType: "cleanup-ledger-write", strictLedger: true,
+          resources: [{ server: "cleanup-ledger", project: physicalRoot, target: physicalFile, targetType: "file" }],
+        });
+      } catch (error) {
+        if (error?.code === "RESOURCE_CONFLICT") { error.code = "CLEANUP_LEDGER_BUSY"; error.message = "该清理账本正由其他窗口更新，请重查后重试。"; }
+        throw error;
+      }
+    },
+    reservePending: (key, node, targets) => hostOperationLease.reservePendingCleanup(key, cleanupResourceInput(node, targets, true)),
+    resolvePending: key => hostOperationLease.resolvePendingCleanup(key),
+    observePendingLocalCleanups: entries => hostOperationLease.observePendingCleanups(entries.map(entry => cleanupResourceInput(entry.node, entry.targets, true))),
   });
   const server = new LocalApiServer({
     name: "SimpleSFTP",
@@ -885,6 +1184,29 @@ async function assertBoundSshIdentity(binding) {
     throw new Error("SSH_BINDING_CHANGED：有效 SSH 目标或认证来源已变化，请重新确认。");
 }
 
+// Resolve the same OpenSSH arguments used by a registered peer. No credentials
+// are copied; only the existing authentication-source comparison is retained.
+async function resolveBranchPeerBinding(worker) {
+  const alias = String(worker.host || "").trim(), requestedUser = String(worker.user || "").trim();
+  if (worker.port !== undefined && worker.port !== null && (!Number.isInteger(Number(worker.port)) || Number(worker.port) < 1 || Number(worker.port) > 65535))
+    cleanupFail("SSH_BINDING_INVALID");
+  const requestedPort = normalizeSshPort(worker.port, 22);
+  if (!alias || alias.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(alias)
+      || requestedUser.startsWith("-") || /[\s\x00-\x1f@\\/]/.test(requestedUser)) cleanupFail("SSH_BINDING_INVALID");
+  const target = requestedUser ? `${requestedUser}@${alias}` : alias;
+  const args = ["-G", ...(requestedPort !== 22 ? ["-p", String(requestedPort)] : []), "--", target];
+  const output = sshConfigInspectionTransport ? await sshConfigInspectionTransport(args)
+    : await new Promise((resolve, reject) => execFile("ssh", args, { windowsHide: true, timeout: 5000, encoding: "utf8" },
+      (error, stdout) => error ? reject(error) : resolve(stdout)));
+  const { values, authentication } = parsedSshConfiguration(output);
+  const binding = { alias, requestedUser, requestedPort, hostname: values.get("hostname"), user: values.get("user"),
+    port: Number(values.get("port")), authentication };
+  if (!binding.user || !Number.isInteger(binding.port) || binding.port < 1 || binding.port > 65535) cleanupFail("SSH_BINDING_INVALID");
+  boundSshIdentity(binding, alias, binding.user, binding.port);
+  await assertBoundSshIdentity(binding);
+  return binding;
+}
+
 function directSyncTarget(value, label, allowDefaultUsername = false) {
   const item = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const host = String(item.host || "").trim();
@@ -960,22 +1282,25 @@ function removeLocalStagingDirectory(tempDir, options = {}) {
   });
 }
 
-async function deleteProjectPath(options = {}) {
+async function deleteProjectPath(options = {}, onAccepted) {
   const target = directSyncTarget(options.target, "删除目标");
   const relativePath = directSyncRelativePath(options.relativePath);
   const absolutePath = path.posix.join(target.remotePath, relativePath);
-  if (options.confirmedAbsolutePath !== absolutePath || options.confirm !== true || options.pathConfirmed !== true || options.secondConfirmation !== true)
+  if (!projectTreePathAllowed(relativePath) || relativePath === "simple_cluster") throw new Error("删除路径属于机器状态或包含机器状态。");
+  if (typeof options.cleanupToken !== "string" || typeof options.cleanupDigest !== "string" || typeof options.consumerRoot !== "string")
     throw confirmationRequired({ method: "sync.deletePath", operation: "永久删除单台 Worker 的项目路径", target, relativePath, absolutePath,
-      requires: ["confirm", "pathConfirmed", "secondConfirmation", "confirmedAbsolutePath"] });
-  const command = guardedRemoteDeleteCommand(target, relativePath);
-  try {
-    await withFileResourceLease("删除确认目标", target.remotePath, [relativePath], remoteResourceServer(target), () => runSsh(target, command, transferTimeoutMs(target, options)));
-  } catch (error) {
-    const message = formatError(error);
-    if (message.includes("PARENT_CD_FAILED")) throw new Error(`PARENT_CD_FAILED：无法进入或验证父目录 ${path.posix.dirname(absolutePath)}；禁止删除。`);
-    throw error;
-  }
-  return { ok: true, target: target.host, relativePath, absolutePath };
+      requires: ["已展示完整路径和类型的清理预览", "两次确认", "cleanupToken", "cleanupDigest", "consumerRoot"] });
+  const row = await cleanupFileApi.read(options.cleanupToken, options.consumerRoot, options.cleanupDigest);
+  const node = row.node || {}, item = row.targets?.[0];
+  const sameNode = node.kind === "remote" && String(node.host || "").toLowerCase() === target.host.toLowerCase()
+    && normalizeSshPort(node.port, 22) === target.port && String(node.user || node.username || "") === target.username
+    && String(node.root || "").replace(/\/+$/, "") === target.remotePath;
+  if (row.digest !== options.cleanupDigest || row.action !== "delete" || row.authorizationMode !== "confirmed_paths" || row.confirmations !== 2
+      || !sameNode || row.targets?.length !== 1 || item?.relativePath !== relativePath || item?.absolutePath !== absolutePath
+      || !["file", "directory"].includes(item?.type) || row.safety?.entryIdentityBind !== 1
+      || (typeof options.directory === "boolean" && options.directory !== (item.type === "directory")))
+    throw new Error("清理审核与目标、类型或两次确认不一致；请重新预览并确认。");
+  return cleanupFileApi.execute({ token: options.cleanupToken, digest: options.cleanupDigest, consumerRoot: options.consumerRoot, index: 0 }, onAccepted);
 }
 
 function directSyncCommand(source, destination, relativePath, directory, deleteOnly = false) {
@@ -1000,10 +1325,13 @@ function directSyncCommand(source, destination, relativePath, directory, deleteO
   return `${sourceGuard} && ${prepare} && ${sync} && ${verify}`;
 }
 
-async function syncServerToServer(options = {}) {
-  const source = directSyncTarget(options.source, "来源");
+async function syncServerToServer(options = {}, onAccepted) {
   const destination = directSyncTarget(options.destination, "目标");
   const relativePath = directSyncRelativePath(options.relativePath);
+  if (options.deleteOnly === true) {
+    return deleteProjectPath({ ...options, target: destination, relativePath }, onAccepted);
+  }
+  const source = directSyncTarget(options.source, "来源");
   if (options.directory === true && relativePath.split("/").length < 2 && options.manualRetain !== true) throw new Error("目录同步必须限定到 Plan 独立子目录，禁止清理项目顶层目录。");
   if (options.manualRetain === true && (!projectTreePathAllowed(relativePath) || options.directory === true && relativePath === "simple_cluster")) throw new Error("手动保留版本路径属于机器状态或包含机器状态。");
   if (source.host === destination.host && source.port === destination.port && source.remotePath === destination.remotePath) throw new Error("来源与目标相同。" );
@@ -1012,10 +1340,6 @@ async function syncServerToServer(options = {}) {
     requires: ["confirm", "pathConfirmed"],
     source, destination, relativePath, directory: options.directory === true, deleteOnly: options.deleteOnly === true, deleteStale: true,
   });
-  if (options.deleteOnly === true) {
-    await withFileResourceLease("删除确认目标", destination.remotePath, [relativePath], remoteResourceServer(destination), () => runSsh(destination, guardedRemoteDeleteCommand(destination, relativePath), transferTimeoutMs(destination, options)));
-    return { ok: true, source, destination, relativePath, directory: options.directory === true, deletedStale: true };
-  }
   const packed = await syncServerToServerFpsync({ ...options, source, destination,
     ...(options.directory === true ? { relativePath, directory: true } : { relativePaths: [relativePath], directory: false }),
     confirm: true, pathConfirmed: true });
@@ -1604,9 +1928,19 @@ function transferErrorLog(paths = []) {
 
 async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}) {
   if (remoteBatchTransport) return Promise.resolve().then(() => remoteBatchTransport(source, command, paths, timeoutMs, options));
-  if (source?.sshBinding) await assertBoundSshIdentity(source.sshBinding);
-  currentApiRequestContext()?.signal?.throwIfAborted();
-  currentApiRequestContext()?.assertCurrent?.();
+  try {
+    if (source?.sshBinding) await assertBoundSshIdentity(source.sshBinding);
+    if (source?.recoverySshBinding && JSON.stringify(source.recoverySshBinding) !== JSON.stringify(source.sshBinding))
+      await assertBoundSshIdentity(source.recoverySshBinding);
+    currentApiRequestContext()?.signal?.throwIfAborted();
+    currentApiRequestContext()?.assertCurrent?.();
+  } catch (error) {
+    if (options.cleanupLaunch) {
+      if (!error || typeof error !== "object") error = new Error(String(error));
+      error.cleanupNotStarted = true;
+    }
+    throw error;
+  }
   const stage = options.stage || remoteBatchStage(command);
   return new Promise((resolve, reject) => {
     // Explicitly bound transfers never need the source Worker to authenticate
@@ -1623,14 +1957,19 @@ async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}
       clearTimeout(timer);
       if (error) reject(error); else { options.onWireBytes?.(wireBytes); resolve(value); }
     };
-    const timer = null;
-    const monitor = watchTransferProcess(child, finish, true, paths, options.remoteMutation,
-      { stdoutBytesArePayload: false, filenamePhase: /内容清单|清单校验|分块检查点/.test(stage) ? "hashing" : "packing" });
+    // Only optional, read-only alias attribution has a short deadline; wait
+    // for this exact SSH process to close before reporting an unknown peer.
+    let optionalTimedOut = false;
+    const timer = options.optionalAliasTimeoutMs && options.remoteMutation === false && options.controlRequest === true
+      ? setTimeout(() => { optionalTimedOut = true; child.kill(); }, options.optionalAliasTimeoutMs) : null;
+    const monitor = watchTransferProcess(child, finish, options.controlRequest !== true, paths, options.remoteMutation,
+      { stdoutBytesArePayload: false, cancellableRead: options.controlRequest === true,
+        filenamePhase: /内容清单|清单校验|分块检查点/.test(stage) ? "hashing" : "packing" });
     child.stdout.on("data", (chunk) => {
       monitor.receive(chunk);
       try { stdout += stdoutDecoder.decode(chunk, { stream: true }); }
       catch { child.kill(); finish(new Error("远端批量清单包含无效 UTF-8，未核实文件路径。")); return; }
-      if (!options.completeCodeInventory && stdout.length > 4 * 1024 * 1024) { child.kill(); finish(new Error("远端批量清单超过 4 MB。")); }
+      if (!options.completeCodeInventory && !options.completeCleanupInventory && stdout.length > 4 * 1024 * 1024) { child.kill(); finish(new Error("远端批量清单超过 4 MB。")); }
     });
     child.stderr.on("data", (chunk) => {
       errors.receive(chunk);
@@ -1646,6 +1985,7 @@ async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}
     });
     child.on("error", (error) => finish(error));
     child.on("close", (code) => {
+      if (optionalTimedOut) return finish(Object.assign(new Error("别名关联查询超时，状态未知。"), { code: "ALIAS_OBSERVATION_TIMEOUT" }));
       try { stdout += stdoutDecoder.decode(); }
       catch { return finish(new Error("远端批量清单包含无效 UTF-8，未核实文件路径。")); }
       if (code === 0) return finish(null, stdout.trim());
@@ -1918,13 +2258,21 @@ const API_METHOD_CAPABILITIES = {
       "files.cleanup.verify": { readOnly: true, completedReceiptRequired: true },
       "files.cleanup.settle": { frozenApprovalRequired: true, receiptOnly: true, startsNewMoves: false },
       "files.cleanup.preview": { readOnly: true, maxTargets: 500, fixedTypes: ["file", "directory"], zeroWrites: true, gitRepositoryAncestors: true, readOnlyReceiptCheck: true, formalJobOwnerGuard: 1, immutableArchiveBatch: 1, confirmedPathDeletion: 1, confirmedPathMetadata: 1, confirmedPathNestedRepositories: 1, isolateFast: 1, requiredInputGuard: 1, registeredIsolationDeletion: 1, backgroundIsolatedDelete: 1, branchBoundReadOnly: 1, handleScan: "visible_same_user_processes", procVisibilityLimit: "reported", activeHandleBlocks: true },
+      "files.branchRoot.inspect": { readOnly: true, zeroWrites: true, branchRootReadOnly: 1, confirmedContentSnapshot: 1, resolvedSshBinding: 1 },
+      "files.branchRoot.inspectWorktree": { readOnly: true, zeroWrites: true, confirmedContentSnapshot: 1 },
+      "files.branchRoot.nodeIdentity": { readOnly: true, zeroWrites: true, resolvedSshBinding: 1 },
+      "files.branchRoot.controlRoot": { readOnly: true, zeroWrites: true, resolvedSshBinding: 1 },
+      "files.branchRoot.bindControl": { readOnly: true, zeroWrites: true, exactPreviewRequired: true },
+      "files.branchRoot.aliasStatus": { readOnly: true, zeroWrites: true, exactHumanReviewRequired: true },
+      "files.branchRoot.bindLocalControl": { readOnly: true, zeroWrites: true, exactPreviewRequired: true },
+      "files.branchCleanup.review": { interactiveHumanReview: true, completePathBatch: true, confirmationCount: 2 },
       "files.cleanup.isolationParentsPreview": { readOnly: true, zeroWrites: true, emptyDirectoriesOnly: 1, exactParentPaths: 1, deleteConfirmationCount: 2 },
       "files.cleanup.confirm": { exactBatchDigest: true, deleteConfirmationCount: 2, rememberedPaths: false },
+      "files.cleanup.cancelReview": { exactNativeReview: true },
       "files.cleanup.stagedSlots": { readOnly: true, incomingGenerationPreview: true, retainedGenerations: 2, expiredCommittedReclaim: 0, defaultExpiryMs: 86400000, virtualRetentionWindow: 2, structuredBlockEvidence: 1, releaseConfirmationCount: 2 },
       "files.cleanup.execute": { noOverwrite: true, parentCwdRequired: true, targetArgument: "./direct-child", journaled: true, managedObservation: 1, tmuxSessionPrefix: 1, subtreeSingleWriter: 1, serverWindowSelfClose: 1, isolationCompletionReceipt: 1 },
-      // 0.2.111 后台删除入口：只接受已登记隔离 token，删除集合由插件登记记录派生；
-      // 它仍是远端修改（不声明 readOnly），但作为隔离区维护任务不长期占用传输忙。
-      "files.cleanup.isolatedMaintenanceDelete": { registeredIsolationTokenOnly: 1, pluginDerivedDeleteSet: 1, isolationCompletionReceiptRequired: 1, clientSuppliedDestinations: false, maintenanceChannel: 1, executorEvidenceAtMoveOnly: 1, userConfirmedSlotRelease: 1, twiceConfirmedParentRequired: 1 },
+      // 后台清理从审核目标派生，发送前重新检查实际执行器。
+      "files.cleanup.isolatedMaintenanceDelete": { registeredIsolationTokenOnly: 1, pluginDerivedDeleteSet: 1, confirmedPathsReviewRequired: 1, activeExecutorCheckRequired: 1, clientSuppliedDestinations: false, maintenanceChannel: 1, userConfirmedSlotRelease: 1, twiceConfirmedParentRequired: 1 },
       "sync.projectInventory": { scopeTransport: "stdin",
         readOnly: true, ownCacheWritesOnly: true, maxScopePaths: 5000, maxScopeBytes: 1048576, idlePolicy: "observe-filesystem", scopedTraversal: "direct-roots-v1", codeInventoryLane: 1, capacityTiming: 1, metadataOnly: 1, contentIdentity: 1, declaredEnvAndTbLock: 1, declaredExcludedScope: 1, workerWorkDirsInventory: 1, managedCodeManifest: 1, codeResidualInventory: 1, scopedCodeReadLease: 1, projectBoundTarget: 1, resolvedSshBinding: 1 },
       "sync.projectTree": { readOnly: true, workerWorkDirsTree: 1 },
@@ -2147,7 +2495,8 @@ async function reclaimExpiredStagedSlots(options = {}) {
   if (!/^[0-9a-f]{64}$/.test(String(identity || "")) || !/^[0-9a-f]{64}$/.test(String(generation || ""))) return { attempted: false, reason: "invalid-scope" };
   const root = String(consumerRoot || "");
   if (!root || !path.isAbsolute(root) || /[\x00\r\n]/.test(root)) return { attempted: false, reason: "no-consumer-root" };
-  const node = { kind: "remote", host: destination.host, user: destination.username, port: destination.port, root: destination.remotePath };
+  const node = { kind: "remote", host: destination.host, user: destination.username, port: destination.port, root: destination.remotePath,
+    ...(destination.sshBinding ? { sshBinding: destination.sshBinding } : {}) };
   const report = await stagedSlotStaleReport(node, identity, generation, expiryMs);
   const leaving = (report.stale || [])[0];
   if (!leaving) return { attempted: false, reason: "no-leaving-candidate", lane, identity };
@@ -2214,7 +2563,9 @@ function stagedSlotStaleReportCommand(target, identity, generation, expiryMs) {
 async function stagedSlotStaleReport(node, identity, generation, expiryMs) {
   if (node?.kind === "local") return { stale: [], held: [], slots: [] };
   if (!/^[0-9a-f]{64}$/.test(String(identity || "")) || (generation != null && generation !== "" && !/^[0-9a-f]{64}$/.test(String(generation)))) cleanupFail("INVALID_REQUEST");
-  const target = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root }, "清点暂存槽");
+  const target = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+    ...(node.sshBinding ? { projectBoundTarget: true, taskObservationRoot: node.root, sshBinding: node.sshBinding } : {}) }, "清点暂存槽", true);
+  if (target.sshBinding) await assertBoundSshIdentity(target.sshBinding);
   const reply = await runRemoteBatchSsh(target, stagedSlotStaleReportCommand(target, identity, generation ? String(generation) : undefined, expiryMs), [], 20000, { stage: "清点暂存槽" });
   const report = JSON.parse(reply);
   return { stale: Array.isArray(report.stale) ? report.stale : [], held: Array.isArray(report.held) ? report.held : [],
@@ -5172,6 +5523,233 @@ async function agentLifecycle(options = {}) {
   return protocol.runAgentRemote(getSshArgs(sftp, protocol.agentRemoteCommand()), payload);
 }
 
+function acceptCleanupCall(method, params) {
+  return new Promise((resolve, reject) => {
+    let accepted = false;
+    const controller = apiRouteController.getStore();
+    const completion = Promise.resolve().then(() => cleanupFileApi[method](params, receipt => { accepted = true; resolve(receipt); })).then(async result => {
+      if (!accepted) resolve(result);
+      else if (result?.state === "waiting") await cleanupFileApi.recordExecutionError(params,
+        { code: result.reason || "CLEANUP_WAITING", message: "清理尚未启动，请查询状态后继续。" }).catch(error => console.error("清理状态记录失败", error));
+    }, async error => {
+      if (!accepted) reject(error);
+      else await cleanupFileApi.recordExecutionError(params, error).catch(recordError => console.error("清理失败且状态记录失败", error, recordError));
+    });
+    if (controller) controller.cleanupBackground = completion;
+  });
+}
+
+function acceptDirectCleanup(params, invoke = deleteProjectPath) {
+  return new Promise((resolve, reject) => {
+    let accepted = false;
+    const controller = apiRouteController.getStore();
+    const completion = Promise.resolve().then(() => invoke(params, receipt => { accepted = true; resolve(receipt); })).then(result => {
+      if (!accepted) resolve(result);
+    }, async error => {
+      if (!accepted) reject(error);
+      else await cleanupFileApi.recordExecutionError({ token: params.cleanupToken, digest: params.cleanupDigest, consumerRoot: params.consumerRoot, index: 0 }, error)
+        .catch(recordError => console.error("后台清理失败且状态记录失败", error, recordError));
+    });
+    if (controller) controller.cleanupBackground = completion;
+  });
+}
+
+async function requestBranchCleanupReview(params) {
+  const requests = params?.requests;
+  const references = params?.references === undefined ? [] : params.references;
+  if (!Array.isArray(requests) || !Array.isArray(references) || references.length > 2 || !requests.length && !references.length
+      || references.some(item => !item || !["local", "github"].includes(item.kind) || typeof item.repository !== "string" || !item.repository
+        || typeof item.ref !== "string" || !item.ref.startsWith("refs/heads/")
+        || !(item.kind === "local" ? /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i : /^[a-f0-9]{40}$/i).test(String(item.oid || "")))
+      || new Set(references.map(item => item.kind)).size !== references.length
+      || new Set(requests.map(item => item?.token)).size !== requests.length)
+    cleanupFail("INVALID_REQUEST");
+  const frozenReferences = references.map(item => ({ kind: item.kind, repository: item.repository, ref: item.ref, oid: item.oid }));
+  const apiContext = currentApiRequestContext();
+  const assertCurrent = () => { apiContext?.signal?.throwIfAborted(); apiContext?.assertCurrent?.(); };
+  const rows = [], reviewArtifacts = new Map(), preRejected = [], absent = [];
+  for (const item of requests) {
+    assertCurrent();
+    try {
+    const row = await cleanupFileApi.read(item.token, item.consumerRoot, item.digest);
+    if (row.digest !== item.digest || row.confirmations !== 0 || row.authorizationMode !== "confirmed_paths"
+      || row.action !== "delete" || Date.now() > row.expiresAt) cleanupFail("PREVIEW_EXPIRED");
+    const missing = row.targets.filter(target => target.missing);
+    if (missing.length) {
+      const observationId = crypto.randomBytes(12).toString("hex");
+      const observation = await cleanupFileApi.observeBatch({ node: row.node, consumerRoot: row.consumerRoot,
+        rootIdentity: row.rootIdentity, observationId, readConcurrency: 1,
+        ...(row.recoverySshBinding ? { expectedRecoverySshBinding: row.recoverySshBinding } : {}),
+        targets: missing.map((target, index) => ({ key: String(index), relativePath: target.relativePath, type: target.type })) });
+      const answers = new Map(), duplicates = new Set();
+      for (const value of Array.isArray(observation?.observations) ? observation.observations : []) {
+        if (typeof value?.key !== "string") continue;
+        if (answers.has(value.key)) duplicates.add(value.key); else answers.set(value.key, value);
+      }
+      if (observation?.ok !== true || observation.observationId !== observationId || observation.capabilities?.batchCleanupObservation !== 1
+          || !require("node:util").isDeepStrictEqual(observation.rootIdentity, row.rootIdentity) || !Array.isArray(observation.observations)
+          || missing.some((target, index) => {
+            const key = String(index), value = answers.get(key);
+            return duplicates.has(key) || !value || value.relativePath !== target.relativePath || value.type !== target.type || value.status !== "gone"
+              || value.executorsChecked !== true || !Array.isArray(value.executors) || value.executors.length !== 0
+              || row.node.kind === "local" && value.executorScope !== "local_managed_cleanup_and_pending" || value.error;
+          })) cleanupFail("CLEANUP_TARGET_CHANGED", "缺失目标或执行窗口尚未核实，请重新查询。");
+    }
+    if (!row.isolationParentCleanup && row.targets.length && row.targets.every(target => target.missing)) {
+      if (row.batchExecuting !== false || row.batchExecutorFailed || !Array.isArray(row.states)
+          || row.states.some(state => state !== "absent")) cleanupFail("CLEANUP_EXECUTOR_OUTCOME_UNKNOWN", "原请求结束状态尚未核实；请查询原请求。");
+      const current = await cleanupFileApi.read(row.token, row.consumerRoot, row.digest);
+      if (current.digest !== row.digest || current.confirmations !== 0 || current.batchExecuting !== false || current.batchExecutorFailed
+          || !Array.isArray(current.states) || current.states.some(state => state !== "absent"))
+        cleanupFail("CLEANUP_EXECUTOR_OUTCOME_UNKNOWN", "原请求状态已变化；请重新查询。");
+      absent.push(row.token);
+      continue;
+    }
+    const branchRelated = row.branchRootReadOnly || row.branchWorktreeBinding || row.branchRelated
+      || row.registryReview?.kind === "branch" || row.registryReview?.related === true;
+    if ((branchRelated || row.targets.some(target => !target.missing) || row.includeIsolatedArtifacts)
+        && (row.node.kind === "local" ? !row.localControlSpec : !row.controlSpec)) cleanupFail("CONTROL_ROOT_UNVERIFIED");
+    if (row.isolationParentCleanup && row.includeIsolatedArtifacts) {
+      const snapshot = await cleanupFileApi.read(row.artifactSnapshotToken, row.consumerRoot, row.artifactSnapshotDigest);
+      if (snapshot.digest !== row.artifactSnapshotDigest || Date.now() > snapshot.expiresAt) cleanupFail("PREVIEW_EXPIRED");
+      reviewArtifacts.set(row.token, snapshot.targets);
+    }
+    rows.push(row);
+    } catch (error) {
+      assertCurrent();
+      preRejected.push({ token: item.token, reason: String(error?.message || error) });
+    }
+  }
+  assertCurrent();
+  // Different SSH routes are not proof of different kernels. Reuse the
+  // identity returned by each preview; an unverified route stays out of this
+  // multi-route review rather than being assigned its own backend.
+  const remoteRows = rows.filter(row => row.node.kind === "remote");
+  const routeKey = row => {
+    const binding = row.node.sshBinding || row.recoverySshBinding;
+    return binding?.hostname && binding.user && Number.isInteger(Number(binding.port))
+      ? JSON.stringify([String(binding.hostname).toLowerCase(), binding.user, Number(binding.port)]) : "unknown:" + row.token;
+  };
+  const multiRoute = new Set(remoteRows.map(routeKey)).size > 1;
+  const unverifiedRemoteRelations = multiRoute && remoteRows.some(row => !(row.nodeIdentity?.bootId && row.nodeIdentity?.user)
+    && !(row.controlSpec?.observed?.bootId && row.controlSpec?.observed?.user));
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    try {
+      cleanupFileApi.humanReviewBackendIdentities(row);
+      if (row.node.kind === "remote" && unverifiedRemoteRelations)
+        cleanupFail("NODE_IDENTITY_UNVERIFIED", "不同 SSH 路由的节点关系未核实，请重新预览。");
+    } catch (error) {
+      preRejected.push({ token: row.token, reason: String(error?.message || error) });
+      rows.splice(index, 1);
+    }
+  }
+  if (!rows.length && !frozenReferences.length) {
+    if (absent.length) return { ok: true, reviewed: 0, references: [], aliasProofs: [], rejected: preRejected, absent, backendGroups: [] };
+    cleanupFail("PREVIEW_EXPIRED", "所有节点均未核实，请重新预览。");
+  }
+  if (rows.length && new Set(rows.map(row => row.consumerRoot)).size !== 1) cleanupFail("CONSUMER_ROOT_MISMATCH");
+  const { backendKeys: reviewBackendKeys } = cleanupFileApi.groupHumanReviewBackends(new Map(rows.map(row => [row.token, row])));
+  assertCurrent();
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const reviewId = crypto.randomBytes(16).toString("hex");
+  const escape = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  const display = rows.map(row => {
+    const node = row.node || {}, ssh = node.sshBinding || row.recoverySshBinding || {};
+    const endpoint = node.kind === "local" ? "本机" : `${node.id || "Worker"} · ${ssh.user || node.user || ""}@${ssh.hostname || node.host || ""}:${ssh.port || node.port || ""}`;
+    const control = row.controlSpec?.observed?.root || row.localControlSpec?.observed?.root || "无待执行目标";
+    const entries = [...row.targets, ...(reviewArtifacts.get(row.token) || [])].map(target => `<tr><td>${escape(target.type)}</td><td>${escape(target.absolutePath)}</td><td>${target.future ? "尚不存在，隔离完成后核实" : target.missing ? "不存在，不删除" : "待确认"}${target.snapshotMode === "stream-v1" && Number.isSafeInteger(target.snapshotCount) ? `；快照 ${target.snapshotCount} 项` : ""}${target.isolationHintError ? "；旧隔离登记损坏，状态未知" : ""}</td></tr>`).join("");
+    const git = row.targets.map(target => target.branchGitStatus || "").filter(Boolean).join("\n");
+    const metadata = row.targets.filter(target => target.branchGitDir || target.branchGitCommonDir)
+      .map(target => `Git 元数据：${target.branchGitDir || "未核实"}\nGit 公共目录：${target.branchGitCommonDir || "未核实"}`).join("\n");
+    const worktree = row.branchWorktreeBinding ? `worktree 元数据属于：${row.branchWorktreeBinding.workspace}\n共享 Git 目录：${row.branchWorktreeBinding.commonDir}\n${row.targets.some(target => target.inventory?.some(item => item.path === "locked")) ? "该 worktree 已锁定；本次确认包含其登记元数据。" : "该 worktree 未发现锁定标记。"}` : "";
+    const protectedPaths = (row.controlSpec?.observed?.protectedPaths || []).map(item => `${item.path} · ${item.state}`).join("\n");
+    const peerPaths = (row.controlSpec?.peers?.peers || []).flatMap(peer => (peer.identity?.paths || [])
+      .map(item => `${peer.kind === "ancestor" ? "祖先" : "分支"} ${peer.id} · ${peer.workerId} · ${peer.binding.user}@${peer.binding.hostname}:${peer.binding.port} · ${item.path} · ${item.state}${item.physical ? ` · ${item.physical}` : ""}`)).join("\n");
+    const aliases = (row.controlSpec?.peers?.aliases || []).map(item => `${item.workerId} · ${item.host}${item.user && item.hostname && item.port ? ` → ${item.user}@${item.hostname}:${item.port}` : ""} · ${item.path || "路径未知"}：${item.state === "same_directory"
+      ? "已核实指向同一目录，删除会同时影响该别名" : "关联未核实，可能指向同一目录"}`).join("\n");
+    const registry = row.registryReview?.kind === "unknown" ? row.registryReview.reason
+      : row.registryReview?.kind === "branch" ? (row.branchRootReadOnly
+        ? `登记分支副本：${row.targets[0]?.absolutePath || ""}`
+        : "目标涉及登记分支；普通清理不会获得整体分支或 Git 元数据删除例外。") : "";
+    const sharedRoots = row.registryReview?.presentOtherRoots?.length
+      ? `<p>目标包含其他登记目录，删除会影响这些路径：</p><pre>${escape(row.registryReview.presentOtherRoots.join("\n"))}</pre>` : "";
+    const kernel = row.nodeIdentity || row.controlSpec?.observed;
+    const sharedKernel = kernel?.bootId && kernel.user && rows.some(other => {
+      const identity = other.nodeIdentity || other.controlSpec?.observed;
+      return other !== row && other.node.kind === "remote" && identity?.bootId === kernel.bootId && identity.user;
+    });
+    return `<section data-token="${escape(row.token)}"><h3>${escape(endpoint)}</h3><p>安全根：${escape(node.root)}<br>控制根：${escape(control)}</p>${sharedKernel ? `<p>同内核节点按一组复查；此节点 UID ${escape(kernel.user)}，各账号和路径仍分别确认。</p>` : ""}${registry ? `<p>${escape(registry)}</p>` : ""}${sharedRoots}<table><thead><tr><th>类型</th><th>完整路径</th><th>状态</th></tr></thead><tbody>${entries}</tbody></table>${git ? `<p>未提交修改：</p><pre>${escape(git)}</pre>` : ""}${metadata ? `<p>Git 身份：</p><pre>${escape(metadata)}</pre>` : ""}${worktree ? `<p>worktree 信息：</p><pre>${escape(worktree)}</pre>` : ""}${protectedPaths ? `<p>保护路径：</p><pre>${escape(protectedPaths)}</pre>` : ""}${peerPaths ? `<p>相关节点的保护路径：</p><pre>${escape(peerPaths)}</pre>` : ""}${aliases ? `<p>同分支节点关联：</p><pre>${escape(aliases)}</pre>` : ""}</section>`;
+  }).join("") + (preRejected.length ? `<section><h3>未进入本轮审核的节点</h3><p>这些节点不会单独发送；若与其他节点共享目录仍可能受影响。</p><pre>${escape(preRejected.map(item => item.reason).join("\n"))}</pre></section>` : "");
+  const refDisplay = frozenReferences.map(item => `<tr><td>${item.kind === "local" ? "本地 Git" : "GitHub"}</td><td>${escape(item.repository)}</td><td>${escape(item.ref)}</td><td>${escape(item.oid)}</td></tr>`).join("");
+  const panel = vscode.window.createWebviewPanel("simpleSftp.branchCleanupReview", "永久删除审核", vscode.ViewColumn.Active, { enableScripts: true });
+  panel.webview.html = `<!DOCTYPE html><html lang="zh"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>body{font:var(--vscode-font-size) var(--vscode-font-family);padding:20px;color:var(--vscode-foreground)}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--vscode-panel-border);padding:8px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}button{padding:10px;margin:16px 8px 0 0}</style></head><body><h2 id="title">第 1 页：核对永久删除范围</h2>${rows.length ? `<p>项目：${escape(rows[0].consumerRoot)}。</p>` : ""}<p>请完整核对全部节点、路径和引用；两次确认后仍由原请求执行并查询结果。</p>${display}${refDisplay ? `<section><h3>已选 Git 引用</h3><table><thead><tr><th>类型</th><th>仓库</th><th>完整引用</th><th>当前提交</th></tr></thead><tbody>${refDisplay}</tbody></table></section>` : ""}<p id="message">第一次确认全部目标。</p><button id="confirm">第一次确认</button><button id="cancel">取消</button><script nonce="${nonce}">const api=acquireVsCodeApi();let phase=1;const button=document.getElementById('confirm'),message=document.getElementById('message'),title=document.getElementById('title');button.onclick=()=>{button.disabled=true;api.postMessage({type:'confirm',phase});};document.getElementById('cancel').onclick=()=>api.postMessage({type:'cancel'});window.addEventListener('message',event=>{const value=event.data;if(value.type==='next'){for(const item of value.rejected||[]){for(const section of document.querySelectorAll('section[data-token]'))if(section.dataset.token===item.token){const notice=document.createElement('p');notice.textContent='本节点未核实，不单独发送；若与其他节点共享目录仍会受影响：'+item.reason;section.prepend(notice);}}phase=2;title.textContent='第 2 页：最终确认永久删除';message.textContent='第二次确认其余已核实目标；未核实节点不单独发送，共享目录仍可能受影响。';button.textContent='确认永久删除';button.disabled=false;window.scrollTo(0,0);}else if(value.type==='error'){message.textContent=value.message;button.disabled=true;}});</script></body></html>`;
+  return new Promise((resolve, reject) => {
+    let phase = 1, busy = false, settled = false, cancelled = false;
+    const aliasProofs = [], rejected = [...preRejected];
+    let subscription;
+    const abort = () => finish(null, { ok: false, cancelled: true });
+    const finish = (error, value) => { if (settled) return; settled = true; apiContext?.signal?.removeEventListener("abort", abort); if (error || !value?.ok) { cancelled = true; cleanupFileApi.invalidateHumanReview(reviewId); } subscription?.dispose(); panel.dispose(); error ? reject(error) : resolve(value); };
+    subscription = panel.webview.onDidReceiveMessage(async message => {
+      if (message?.type === "cancel") return finish(null, { ok: false, cancelled: true });
+      if (busy || message?.type !== "confirm" || message.phase !== phase) return;
+      busy = true;
+      try {
+        assertCurrent();
+        for (let index = 0; index < rows.length; index++) {
+          if (settled) throw new Error("HUMAN_REVIEW_CANCELLED");
+          const frozen = rows[index];
+          if (rejected.some(item => item.token === frozen.token)) continue;
+          try {
+          const current = await cleanupFileApi.read(frozen.token, frozen.consumerRoot, frozen.digest);
+          if (settled) throw new Error("HUMAN_REVIEW_CANCELLED");
+          if (current.digest !== frozen.digest || JSON.stringify(current.node) !== JSON.stringify(frozen.node)
+              || current.confirmations !== phase - 1) cleanupFail("CLEANUP_TARGET_CHANGED");
+          if (frozen.isolationParentCleanup && frozen.includeIsolatedArtifacts) {
+            const snapshot = await cleanupFileApi.read(frozen.artifactSnapshotToken, frozen.consumerRoot, frozen.artifactSnapshotDigest);
+            if (snapshot.digest !== frozen.artifactSnapshotDigest || Date.now() > snapshot.expiresAt
+                || JSON.stringify(snapshot.targets) !== JSON.stringify(reviewArtifacts.get(frozen.token))) cleanupFail("CLEANUP_TARGET_CHANGED");
+          }
+          assertCurrent();
+          const confirmation = await cleanupFileApi.confirm({ token: frozen.token, digest: frozen.digest, consumerRoot: frozen.consumerRoot,
+            phase, confirm: true, exactTargets: frozen.isolationParentCleanup ? frozen.confirmationPaths
+              : frozen.targets.filter(target => !target.missing).map(target => target.absolutePath) }, true);
+          if (phase === 2 && frozen.branchRootReadOnly && frozen.controlSpec) {
+            const reviewed = frozen.controlSpec.peers?.aliases || [], current = confirmation.aliases || [];
+            aliasProofs.push({ token: frozen.token, aliases: reviewed.map(item => ({ ...item, reviewedSame: item.state === "same_directory",
+              state: current.some(other => other.workerId === item.workerId
+                && other.host === item.host && other.user === item.user && other.hostname === item.hostname && other.port === item.port
+                && other.state === "same_directory") ? "same_directory" : "unknown" })) });
+          }
+          } catch (error) {
+            if (settled) throw error;
+            assertCurrent();
+            for (const peer of rows.filter(item => reviewBackendKeys.get(frozen.token) === reviewBackendKeys.get(item.token))) {
+              if (!rejected.some(item => item.token === peer.token)) rejected.push({ token: peer.token,
+                reason: String(error?.message || error) + (peer === frozen ? "" : "；同一节点的审核目标发生变化") });
+            }
+          }
+        }
+        if (settled) throw new Error("HUMAN_REVIEW_CANCELLED");
+        assertCurrent();
+        const approved = requests.filter(item => !absent.includes(item.token) && !rejected.some(failure => failure.token === item.token));
+        if (!approved.length && !frozenReferences.length) throw new Error("所有节点均未核实；请重新预览。");
+        if (phase === 1) { phase = 2; busy = false; await panel.webview.postMessage({ type: "next", rejected }); return; }
+        const result = approved.length ? await cleanupFileApi.finishHumanReview(approved, reviewId, () => { assertCurrent(); return !cancelled && !apiContext?.signal?.aborted; })
+          : { ok: true, reviewed: 0, backendGroups: [] };
+        assertCurrent();
+        finish(null, { ...result, references: frozenReferences, aliasProofs, rejected, absent });
+      } catch (error) {
+        await panel.webview.postMessage({ type: "error", message: String(error.message || error) + "；请关闭并重新预览。" });
+        finish(error);
+      }
+    });
+    panel.onDidDispose(() => { if (!settled) { settled = true; cancelled = true; apiContext?.signal?.removeEventListener("abort", abort); cleanupFileApi.invalidateHumanReview(reviewId); subscription.dispose(); resolve({ ok: false, cancelled: true }); } });
+    apiContext?.signal?.addEventListener("abort", abort, { once: true });
+    if (apiContext?.signal?.aborted) abort();
+  });
+}
+
 function createLocalApiMethods() {
   const methods = {
     "agents.lifecycle": params => agentLifecycle(params),
@@ -5181,6 +5759,14 @@ function createLocalApiMethods() {
     "files.cleanup.inspect": params => cleanupFileApi.inspect(params),
     "files.cleanup.observeBatch": params => cleanupFileApi.observeBatch(params),
     "files.cleanup.preview": params => cleanupFileApi.preview(params),
+    "files.branchRoot.inspect": params => cleanupFileApi.preview({ ...params, action: "delete", authorizationMode: "confirmed_paths", branchRootReadOnly: true }),
+    "files.branchRoot.inspectWorktree": params => cleanupFileApi.preview({ ...params, action: "delete", authorizationMode: "confirmed_paths", branchWorktreeReadOnly: true }),
+    "files.branchRoot.nodeIdentity": params => inspectBranchNodeIdentity(params),
+    "files.branchRoot.controlRoot": params => inspectBranchControlRoot(params),
+    "files.branchRoot.bindControl": params => cleanupFileApi.bindBranchControl(params, inspectBranchControlRoot),
+    "files.branchRoot.aliasStatus": params => cleanupFileApi.branchAliasStatus(params),
+    "files.branchRoot.bindLocalControl": params => cleanupFileApi.bindLocalBranchControl(params),
+    "files.branchCleanup.review": params => requestBranchCleanupReview(params),
     "files.cleanup.isolationParentsPreview": params => cleanupFileApi.previewIsolationParents(params),
     "files.cleanup.stagedSlots": async params => {
       // params.generation (a stable incoming run id) turns this into an admission preview; without
@@ -5199,9 +5785,17 @@ function createLocalApiMethods() {
         expiry: { enabled: expiry.enabled, ms: expiry.expiryMs } };
     },
     "files.cleanup.confirm": params => cleanupFileApi.confirm(params),
-    "files.cleanup.execute": params => cleanupFileApi.execute(params),
-    "files.cleanup.status": params => cleanupFileApi.status(params),
-    "files.cleanup.isolatedMaintenanceDelete": params => cleanupFileApi.isolatedMaintenanceDelete(params),
+    "files.cleanup.cancelReview": params => cleanupFileApi.cancelHumanReview(params),
+    "files.cleanup.execute": params => acceptCleanupCall("execute", params),
+    "files.cleanup.status": async params => {
+      const result = await cleanupFileApi.status(params);
+      if (result?.action === "delete" && result.authorizationMode === "confirmed_paths") {
+        for (const target of result.targets || []) delete target.inventory;
+        for (const observation of result.observations || []) if (observation?.target) delete observation.target.inventory;
+      }
+      return result;
+    },
+    "files.cleanup.isolatedMaintenanceDelete": params => acceptCleanupCall("isolatedMaintenanceDelete", params),
     status: async () => {
       const active = getActiveSharedServer();
       return {
@@ -5517,10 +6111,11 @@ function createLocalApiMethods() {
     "sync.projectFileStats": async (params = {}) => projectFileStats(params),
     "sync.projectTree": async (params = {}) => projectTree(params),
     "sync.projectTreeState": async (params = {}) => projectTreeState(params),
-    "sync.deletePath": async (params = {}) => deleteProjectPath(params),
+    "sync.deletePath": async (params = {}) => acceptDirectCleanup(params),
     "sync.serverToServerBatch": async (params = {}) => syncServerToServerBatch({ ...params, apiMode: true }),
     "sync.serverToServerFpsync": async (params = {}) => syncServerToServerFpsync({ ...params, apiMode: true }),
     "sync.serverToServer": async (params = {}) => {
+      if (params.deleteOnly === true) return acceptDirectCleanup({ ...params, apiMode: true }, syncServerToServer);
       const result = await syncServerToServer({ ...params, apiMode: true });
       publishLocalApiEvent("sync.serverToServer", {
         sourceId: params.source && params.source.id,
@@ -5711,13 +6306,15 @@ function createLocalApiMethods() {
       const controllerId = nextTransferId(name);
       const operationId = String(params._operationId || controllerId);
       // 清理仍是修改；路径冲突由受理前的持久目标租约处理，不占用全局传输忙状态。
-      const remoteMutation = name === "files.cleanup.isolatedMaintenanceDelete"
+      const cleanupMutation = ["files.cleanup.execute", "files.cleanup.isolatedMaintenanceDelete", "sync.deletePath"].includes(name)
+        || name === "sync.serverToServer" && params.deleteOnly === true;
+      const remoteMutation = cleanupMutation
         || /^(upload[.]|handoff[.]|sync[.](?:serverToServer|deletePath)|remote[.])/.test(name);
       const recoveryContext = name === "sync.serverToServerFpsync" || READ_ONLY_SETTLEMENT_METHODS.includes(name)
         ? { method: name, params: retryIdentity(params) } : undefined;
       // Metadata is a cancellable read. A scoped read can persist its own
       // unsettled range without preventing another read of the same files.
-      const cleanupRequest = name.startsWith("files.cleanup.");
+      const cleanupRequest = name.startsWith("files.cleanup.") || name === "sync.deletePath" || name === "sync.serverToServer" && params.deleteOnly === true;
       // downloadMappedPaths reads the server but writes local destinations.
       // It needs writer settlement/cancellation receipts, unlike pure metadata.
       const metadataRead = (READ_ONLY_SETTLEMENT_METHODS.includes(name) && (name !== "sync.downloadMappedPaths" || params.memoryOnly === true))
@@ -5752,7 +6349,7 @@ function createLocalApiMethods() {
         // No file operation is failed or killed because a filesystem call is slow.
         // Errors and explicit cancellation still settle through the original path.
         // 清理身份由路由固定登记，客户端参数不能伪装。
-        observeOnlyIdle: true, readObserver, remoteMutation, maintenanceCleanup: name === "files.cleanup.isolatedMaintenanceDelete" });
+        observeOnlyIdle: true, readObserver, remoteMutation, maintenanceCleanup: cleanupMutation });
       controller.operationId = operationId;
       controller.codeTakeoverKeys = codeTakeover.keys;
       controller.codeTakeoverOwners = codeTakeover.owners;
@@ -5769,12 +6366,14 @@ function createLocalApiMethods() {
         const codeInventory = name === "sync.projectInventory" && ["code-sync", "code-readiness"].includes(params.inventoryPurpose)
           && Array.isArray(params.scopePaths) && params.scopePaths.length > 0 && !params.scopePaths.includes(".");
         const memoryRead = name === "sync.downloadMappedPaths" && params.memoryOnly === true;
-        const cleanupRead = ["files.cleanup.preview", "files.cleanup.isolationParentsPreview", "files.cleanup.inspect", "files.cleanup.check", "files.cleanup.verify", "files.cleanup.status", "files.cleanup.observeBatch", "files.cleanup.stagedSlots"].includes(name);
+        const cleanupRead = ["files.cleanup.preview", "files.branchRoot.inspect", "files.branchRoot.inspectWorktree", "files.branchRoot.nodeIdentity", "files.branchRoot.controlRoot", "files.branchRoot.bindControl", "files.branchRoot.bindLocalControl", "files.branchRoot.aliasStatus", "files.cleanup.isolationParentsPreview", "files.cleanup.inspect", "files.cleanup.check", "files.cleanup.verify", "files.cleanup.status", "files.cleanup.observeBatch", "files.cleanup.stagedSlots"].includes(name);
         const metadataInventory = name === "sync.projectInventory" && params.metadataOnly === true;
         const maintenanceDelete = name === "files.cleanup.isolatedMaintenanceDelete";
         const pool = maintenanceDelete ? maintenanceCleanupCapacity : cleanupRead ? cleanupReadCapacity : metadataInventory ? metadataInventoryCapacity : memoryRead ? memoryResultCapacity : codeInventory ? codeInventoryCapacity
           : ["sync.projectTree", "sync.projectTreeState", "sync.projectFileStats"].includes(name) ? metadataTreeCapacity : transferCapacity;
-        const result = await transferContext.run(controller, () => withTransferCapacity(params, async () => {
+        const result = await transferContext.run(controller, () => cleanupMutation
+          ? apiRouteController.run(controller, () => method(params))
+          : withTransferCapacity(params, async () => {
             await checkTargets();
             currentApiRequestContext()?.signal?.throwIfAborted();
             currentApiRequestContext()?.assertCurrent?.();
@@ -5792,7 +6391,9 @@ function createLocalApiMethods() {
         return observation && result && typeof result === "object" ? { ...result, taskObservation: observation } : result;
       } finally {
         readSignal?.removeEventListener("abort", cancelRead);
-        controller.dispose();
+        if (controller.cleanupBackground) {
+          void controller.cleanupBackground.catch(error => console.error("后台清理处理失败", error)).finally(() => controller.dispose());
+        } else controller.dispose();
         if (!metadataRead) await finishTransferOperation(operationId);
       }
     };
@@ -6183,13 +6784,13 @@ function watchTransferProcess(child, onIdle, fileStep = true, filenames = [], re
     if (observeOnlyIdle) { parent?.markStalled(); return; }
     child.kill(); onIdle(new Error(fileStep ? "文件步骤 120 秒无真实进展，已停止。" : "控制请求 30 秒无有效响应，执行结果待确认。"));
   }, Date.now, observeOnlyIdle);
-  const cancellation = parent?.onCancel((reason) => { child.kill(); idle.dispose(); onIdle(new Error(reason)); });
+  const cancellation = options.preserveExecutor ? undefined : parent?.onCancel((reason) => { child.kill(); idle.dispose(); onIdle(new Error(reason)); });
   const cancelledRead = () => { if (parent?.status === "cancelled") return; child.kill(); idle.dispose(); onIdle(apiContext.signal.reason); };
   if (apiContext?.readOnly) {
     apiContext.signal.addEventListener("abort", cancelledRead, { once: true });
     if (apiContext.signal.aborted) cancelledRead();
   }
-  if (parent?.status === "cancelled") { child.kill(); idle.dispose(); throw new Error("传输已取消"); }
+  if (parent?.status === "cancelled" && !options.preserveExecutor) { child.kill(); idle.dispose(); throw new Error("传输已取消"); }
   const update = (evidence) => {
     if (parent) parent.firstProgressAt ||= new Date().toISOString();
     evidence = { ...evidence, scope: String(evidence.metric === "wire" && options.wireScope || child.pid || child) };
@@ -6233,6 +6834,288 @@ function watchTransferProcess(child, onIdle, fileStep = true, filenames = [], re
 
 const remoteRuntimePrograms = new Set();
 const remoteRuntimeIdentities = new Map();
+function inspectLocalBranchControlRoot(targets, expectedAnchor, focus) {
+  if (!extensionContext?.globalStorageUri?.fsPath || !Array.isArray(targets) || !targets.length) cleanupFail("CONTROL_ROOT_UNVERIFIED");
+  const key = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+  if (typeof focus !== "string" || !path.isAbsolute(focus)) cleanupFail("CONTROL_ROOT_UNVERIFIED");
+  const namespace = crypto.createHash("sha256").update(key(focus), "utf8").digest("hex");
+  const root = path.resolve(extensionContext.globalStorageUri.fsPath, "branch-cleanup-control", namespace);
+  if (root.split(/[\\/]+/).some(part => part.toLowerCase() === ".git")) cleanupFail("CONTROL_ROOT_INVALID");
+  const contains = (left, right) => {
+    const relative = path.relative(key(left), key(right));
+    return !relative || relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+  };
+  for (const target of targets) {
+    if (typeof target !== "string" || !path.isAbsolute(target) || contains(root, target) || contains(target, root))
+      cleanupFail("CONTROL_SCOPE_OVERLAP");
+  }
+  const statePaths = [process.env.SIMPLE_EXPERIMENT_AGENT_STATE_DIR, process.env.SIMPLE_EXPERIMENT_WORKER_STATE_DIR,
+    path.join(os.homedir(), ".simple-cluster", "worker-state"), extensionContext.globalStorageUri.fsPath, __dirname].filter(Boolean);
+  for (const state of statePaths) {
+    if (!path.isAbsolute(state)) cleanupFail("CONTROL_ROOT_UNVERIFIED", "本机状态目录配置不是绝对路径。");
+    let physical;
+    try { fs.lstatSync(state); physical = fs.realpathSync.native(state); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    if ([state, physical].some(candidate => targets.some(target => contains(candidate, target) || contains(target, candidate))))
+      cleanupFail("PROTECTED_PATH", "目标与本机现存状态目录重叠：" + state);
+  }
+  const parsed = path.parse(root), parts = root.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let cursor = parsed.root, anchor;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    let info;
+    try { info = fs.lstatSync(cursor, { bigint: true }); }
+    catch (error) { if (error?.code === "ENOENT") break; throw error; }
+    if (!info.isDirectory() || info.isSymbolicLink() || key(fs.realpathSync.native(cursor)) !== key(cursor)) cleanupFail("CONTROL_ROOT_CHANGED");
+    anchor = { path: cursor, device: String(info.dev), inode: String(info.ino) };
+  }
+  if (!anchor) cleanupFail("CONTROL_ROOT_UNVERIFIED");
+  if (expectedAnchor) {
+    if (!contains(expectedAnchor.path, root)) cleanupFail("CONTROL_ROOT_CHANGED");
+    const info = fs.lstatSync(expectedAnchor.path, { bigint: true });
+    if (!info.isDirectory() || info.isSymbolicLink() || key(fs.realpathSync.native(expectedAnchor.path)) !== key(expectedAnchor.path)
+      || String(info.dev) !== expectedAnchor.device || String(info.ino) !== expectedAnchor.inode) cleanupFail("CONTROL_ROOT_CHANGED");
+    anchor = expectedAnchor;
+  }
+  const programs = ["cleanup-local-manager.py", "cleanup-files.py"].map(name => {
+    const file = path.join(__dirname, name), info = fs.lstatSync(file, { bigint: true });
+    if (!info.isFile() || info.isSymbolicLink() || key(fs.realpathSync.native(file)) !== key(file)) cleanupFail("CONTROL_ROOT_CHANGED");
+    return { path: file, device: String(info.dev), inode: String(info.ino), sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+  });
+  return { root, anchor, programs };
+}
+async function prepareLocalBranchControlRoot(spec, targetIdentity, expectedIdentity) {
+  const before = inspectLocalBranchControlRoot(spec.targets, spec.observed.anchor, spec.focus);
+  if (JSON.stringify(before) !== JSON.stringify(spec.observed)) cleanupFail("CONTROL_ROOT_CHANGED");
+  let cursor = before.anchor.path;
+  for (const part of path.relative(cursor, before.root).split(path.sep).filter(Boolean)) {
+    inspectLocalBranchControlRoot(spec.targets, spec.observed.anchor, spec.focus);
+    cursor = path.join(cursor, part);
+    try { fs.mkdirSync(cursor, { mode: 0o700 }); }
+    catch (error) { if (error?.code !== "EEXIST") throw error; }
+    inspectLocalBranchControlRoot(spec.targets, spec.observed.anchor, spec.focus);
+  }
+  const result = await cleanupFileTransport({ node: { id: "branch-control", kind: "local", root: before.root }, root: before.root,
+    action: "batch-inspect", authorizationMode: "confirmed_paths", operationId: "control-identity", targets: [] });
+  const samePath = (left, right) => process.platform === "win32" ? path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase() : path.resolve(left) === path.resolve(right);
+  if (!result?.ok || typeof result.rootIdentity?.path !== "string" || !samePath(result.rootIdentity.path, before.root) || result.rootIdentity?.machine !== targetIdentity.machine
+      || result.rootIdentity?.user !== targetIdentity.user || expectedIdentity && JSON.stringify(result.rootIdentity) !== JSON.stringify(expectedIdentity))
+    cleanupFail("CONTROL_ROOT_CHANGED");
+  inspectLocalBranchControlRoot(spec.targets, spec.observed.anchor, spec.focus);
+  return result.rootIdentity;
+}
+async function inspectBranchNodeIdentity(params) {
+  const node = params?.node;
+  if (node?.kind !== "remote" || !node.sshBinding || !path.posix.isAbsolute(String(node.root || ""))) cleanupFail("INVALID_REQUEST");
+  const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+    taskObservationRoot: node.root, projectBoundTarget: true, sshBinding: node.sshBinding }, "分支清理节点", true);
+  await assertBoundSshIdentity(source.sshBinding);
+  const script = "import json,os,pathlib,socket; p=pathlib.Path('/proc/sys/kernel/random/boot_id'); print(json.dumps({'bootId':p.read_text(encoding='ascii').strip(),'machine':socket.gethostname(),'user':str(os.getuid())}))";
+  const output = await runRemoteBatchSsh(source, "python3 -B -X utf8 -c " + shellQuote(script), [], 60000,
+    { remoteMutation: false, controlRequest: true, stage: "核实分支节点身份" });
+  const identity = JSON.parse(output);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identity?.bootId || "")
+      || typeof identity.machine !== "string" || !identity.machine || typeof identity.user !== "string" || !identity.user)
+    cleanupFail("NODE_IDENTITY_UNVERIFIED");
+  identity.bootId = identity.bootId.toLowerCase();
+  return identity;
+}
+async function inspectBranchPeerPaths(node, paths, timeoutMs = 60000) {
+  if (!node?.sshBinding || !Array.isArray(paths) || !paths.length || paths.some(value => typeof value !== "string"
+      || !path.posix.isAbsolute(value) || path.posix.normalize(value) !== value || /[\x00-\x1f*?\\]/.test(value))) cleanupFail("INVALID_REQUEST");
+  const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+    taskObservationRoot: node.root, projectBoundTarget: true, sshBinding: node.sshBinding }, "分支保护节点", true);
+  await assertBoundSshIdentity(source.sshBinding);
+  const script = [
+    "import json,os,pathlib,re,socket,sys",
+    "paths=json.loads(sys.stdin.buffer.read(1048577).rstrip(bytes([0])).decode('utf-8'))",
+    "rows=[]",
+    "for value in paths:",
+    " try:",
+    "  info=os.stat(value); rows.append({'path':value,'state':'present','physical':os.path.realpath(value),'device':str(info.st_dev),'inode':str(info.st_ino)})",
+    " except FileNotFoundError: rows.append({'path':value,'state':'missing'})",
+    "boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip().lower()",
+    "if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',boot): raise ValueError('NODE_IDENTITY_UNVERIFIED')",
+    "print(json.dumps({'bootId':boot,'machine':socket.gethostname(),'user':str(os.getuid()),'paths':rows},ensure_ascii=False))",
+  ].join("\n");
+  const output = await runRemoteBatchSsh(source, "python3 -B -X utf8 -c " + shellQuote(script), [JSON.stringify(paths)], timeoutMs,
+    { remoteMutation: false, controlRequest: true, stage: "核实分支保护路径身份", ...(timeoutMs === 5000 ? { optionalAliasTimeoutMs: 5000 } : {}) });
+  const result = JSON.parse(String(output));
+  if (!result || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(result.bootId || "")
+      || typeof result.user !== "string" || !/^\d+$/.test(result.user) || typeof result.machine !== "string" || !result.machine
+      || !Array.isArray(result.paths) || result.paths.length !== paths.length
+      || result.paths.some((row, index) => row.path !== paths[index] || !["present", "missing"].includes(row.state)
+        || row.state === "present" && (!path.posix.isAbsolute(String(row.physical || "")) || !/^\d+$/.test(row.device || "") || !/^\d+$/.test(row.inode || ""))))
+    cleanupFail("NODE_IDENTITY_UNVERIFIED");
+  return result;
+}
+async function inspectBranchCleanupPeers(row, control) {
+  if (!row.branchRootReadOnly || row.node.kind !== "remote") return undefined;
+  const classification = await classifyBranchCleanupTarget(row.node, row.targets, row.consumerRoot, { includeProjection: true });
+  if (classification.kind !== "branch" || classification.exactRoots?.length !== 1 || !classification._projection)
+    cleanupFail("BRANCH_REGISTRATION_UNVERIFIED");
+  const selectedId = classification.exactRoots[0], selectedPath = row.targets[0].absolutePath;
+  const aliases = [];
+  const sameBranch = classification._projection.branches.find(record => record.id === selectedId);
+  const aliasWorkers = (sameBranch?.workers || []).filter(worker => worker.id !== row.node.id);
+  if (aliasWorkers.length) {
+    const selectedIdentity = await inspectBranchPeerPaths(row.node, [selectedPath]);
+    if (selectedIdentity.bootId !== control.bootId || selectedIdentity.machine !== control.machine || selectedIdentity.user !== control.user)
+      cleanupFail("NODE_IDENTITY_UNVERIFIED");
+    const selectedEntry = selectedIdentity.paths[0];
+    await Promise.all(aliasWorkers.map(async worker => {
+      const alias = { workerId: String(worker.id), host: String(worker.host || ""), path: String(worker.remoteRoot || ""), state: "unknown" };
+      if (worker.remoteRoot !== selectedPath) { aliases.push(alias); return; }
+      try {
+        const binding = await resolveBranchPeerBinding(worker);
+        const node = { id: worker.id, kind: "remote", host: binding.alias, user: binding.user, port: binding.port,
+          root: worker.remoteRoot, sshBinding: binding };
+        const identity = JSON.stringify(binding) === JSON.stringify(row.node.sshBinding) ? selectedIdentity : await inspectBranchPeerPaths(node, [selectedPath], 5000);
+        const entry = identity.paths[0];
+        if (identity.bootId === selectedIdentity.bootId && identity.user === selectedIdentity.user
+            && entry.state === "present" && selectedEntry.state === "present" && entry.physical === selectedEntry.physical
+            && entry.device === selectedEntry.device && entry.inode === selectedEntry.inode) alias.state = "same_directory";
+        alias.host = binding.alias;
+        alias.user = binding.user; alias.hostname = binding.hostname; alias.port = binding.port;
+      } catch {
+        currentApiRequestContext()?.signal?.throwIfAborted();
+        currentApiRequestContext()?.assertCurrent?.();
+        // An unrelated or offline alias does not block this target.
+      }
+      aliases.push(alias);
+    }));
+    aliases.sort((left, right) => left.workerId.localeCompare(right.workerId));
+  }
+  const overlaps = (a, b) => a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/");
+  const candidates = [];
+  for (const [kind, records] of [["branch", classification._projection.branches], ["ancestor", classification._projection.ancestors]]) {
+    for (const record of records) for (const worker of record.workers) {
+      // The managed control namespace is deliberately below its configured
+      // state container; the container is not itself a deletion target.
+      const values = worker.protectedPaths.filter(value => !(value === control.stateRoot && value === worker.controlContainer
+        && (control.root === value || control.root.startsWith(value.replace(/\/+$/, "") + "/"))
+        && !overlaps(value, selectedPath)));
+      if (kind === "ancestor") values.push(worker.remoteRoot);
+      const paths = [...new Set(values.filter(value => overlaps(value, selectedPath) || overlaps(value, control.root)))].sort();
+      if (paths.length) candidates.push({ kind, id: record.id, worker, paths });
+    }
+  }
+  if (!candidates.length) return { target: null, peers: [], aliases };
+  const allPaths = [...new Set(candidates.flatMap(candidate => candidate.paths))].sort();
+  const target = await inspectBranchPeerPaths(row.node, allPaths);
+  if (target.bootId !== control.bootId || target.machine !== control.machine || target.user !== control.user) cleanupFail("NODE_IDENTITY_UNVERIFIED");
+  const byPath = new Map(target.paths.map(item => [item.path, item]));
+  const cache = new Map(), routes = new Map(), peers = [];
+  for (const candidate of candidates) {
+    const worker = candidate.worker;
+    const route = JSON.stringify([worker.host, worker.user || "", worker.port || 22]);
+    let binding, identity;
+    try {
+      if (!routes.has(route)) routes.set(route, await resolveBranchPeerBinding(worker));
+      binding = routes.get(route);
+      const key = JSON.stringify([binding, candidate.paths]);
+      if (!cache.has(key)) {
+        if (JSON.stringify(binding) === JSON.stringify(row.node.sshBinding))
+          cache.set(key, { ...target, paths: candidate.paths.map(value => byPath.get(value)) });
+        else {
+          const peer = { id: worker.id, kind: "remote", host: binding.alias, user: binding.user, port: binding.port,
+            root: worker.remoteRoot, sshBinding: binding };
+          cache.set(key, await inspectBranchPeerPaths(peer, candidate.paths));
+        }
+      }
+      identity = cache.get(key);
+    } catch (error) {
+      currentApiRequestContext()?.signal?.throwIfAborted();
+      currentApiRequestContext()?.assertCurrent?.();
+      if (candidate.kind !== "branch" || candidate.id !== selectedId) throw error;
+      if (!aliases.some(item => item.workerId === String(worker.id) && item.host === String(worker.host || "")))
+        aliases.push({ workerId: String(worker.id), host: String(worker.host || ""), path: String(worker.remoteRoot || ""), state: "unknown" });
+      continue;
+    }
+    if (identity.bootId === target.bootId) for (const item of identity.paths) {
+      const local = byPath.get(item.path);
+      if (item.state === "present" && local?.state === "present" && item.physical === local.physical
+          && item.device === local.device && item.inode === local.inode)
+        cleanupFail("PROTECTED_PATH", `分支目标或控制根与登记项目的现存保护路径重叠：${item.path}`);
+    }
+    peers.push({ kind: candidate.kind, id: candidate.id, workerId: worker.id, binding, identity });
+  }
+  peers.sort((a, b) => JSON.stringify([a.kind, a.id, a.workerId, a.binding]).localeCompare(JSON.stringify([b.kind, b.id, b.workerId, b.binding])));
+  return { target, peers, aliases };
+}
+async function inspectBranchControlRoot(params) {
+  const node = params?.node, targets = params?.targets, focusTarget = params?.focusTarget, stateRoot = params?.stateRoot || "", protectedPaths = params?.protectedPaths || [], runtimeBinding = params?.runtimeBinding, expectedAnchor = params?.expectedAnchor;
+  const protectedTargets = params?.protectedTargets || [focusTarget];
+  if (node?.kind !== "remote" || !path.posix.isAbsolute(String(node.root || "")) || !Array.isArray(targets) || !targets.length
+      || typeof stateRoot !== "string" || stateRoot && (!path.posix.isAbsolute(stateRoot) || path.posix.normalize(stateRoot) !== stateRoot || /[\x00-\x1f*?\\]/.test(stateRoot))
+      || !targets.includes(focusTarget) || runtimeBinding !== undefined && (!runtimeBinding || !/^[a-f0-9]{32}$/.test(runtimeBinding.branchId || "") || !/^worker-[1-9][0-9]*$/.test(runtimeBinding.workerKey || ""))
+      || !Array.isArray(protectedPaths) || !Array.isArray(protectedTargets) || !protectedTargets.length
+      || [...targets, ...protectedPaths, ...protectedTargets].some(value => typeof value !== "string" || !path.posix.isAbsolute(value) || path.posix.normalize(value) !== value || /[\x00-\x1f*?\\]/.test(value)))
+    cleanupFail("INVALID_REQUEST");
+  const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
+    taskObservationRoot: node.root, projectBoundTarget: true, ...(node.sshBinding ? { sshBinding: node.sshBinding } : {}) }, "分支清理节点", true);
+  if (source.sshBinding) await assertBoundSshIdentity(source.sshBinding);
+  const script = [
+    "import hashlib,json,os,pathlib,re,socket,stat,sys",
+    "req=json.loads(sys.stdin.buffer.read(1048577).rstrip(bytes([0])).decode('utf-8'))",
+    "targets=req.get('targets')",
+    "if not isinstance(targets,list) or not targets: raise ValueError('INVALID_TARGETS')",
+    "base=req.get('stateRoot') or os.environ.get('SIMPLE_EXPERIMENT_WORKER_STATE_DIR')",
+    "if not base:",
+    " candidate=os.path.join(os.path.expanduser('~'),'.simple-cluster','worker-state')",
+    " if os.path.isdir(candidate) and not os.path.islink(candidate) and os.path.realpath(candidate)==candidate: base=candidate",
+    "if not isinstance(base,str) or not os.path.isabs(base) or base=='/' or os.path.normpath(base)!=base or any(ord(ch)<32 or ch in '*?\\\\' for ch in base): raise ValueError('CONTROL_ROOT_INVALID')",
+    "binding=req.get('runtimeBinding')",
+    "if binding is not None and (not isinstance(binding,dict) or not re.fullmatch('[a-f0-9]{32}',str(binding.get('branchId') or '')) or not re.fullmatch('worker-[1-9][0-9]*',str(binding.get('workerKey') or ''))): raise ValueError('INVALID_RUNTIME_BINDING')",
+    "focus=req.get('focusTarget')",
+    "control=os.path.join(base,'branch-runtimes',binding['branchId'],binding['workerKey']) if binding is not None else os.path.join(base,'branch-cleanup',hashlib.sha256(focus.encode('utf-8')).hexdigest())",
+    "if '.git' in [part.lower() for part in control.split('/')]: raise ValueError('CONTROL_ROOT_INVALID')",
+    "for target in targets:",
+    " if not isinstance(target,str) or not os.path.isabs(target) or os.path.normpath(target)!=target or any(ord(ch)<32 or ch in '*?\\\\' for ch in target): raise ValueError('INVALID_TARGETS')",
+    "protected=req.get('protectedPaths') or []",
+    "protected_targets=req.get('protectedTargets') or [focus]",
+    "if focus not in targets: raise ValueError('INVALID_TARGETS')",
+    "for target in protected_targets:",
+    " if not isinstance(target,str) or not os.path.isabs(target) or os.path.normpath(target)!=target or any(ord(ch)<32 or ch in '*?\\\\' for ch in target): raise ValueError('INVALID_TARGETS')",
+    " for candidate in (target,os.path.realpath(target)):",
+    "  if os.path.commonpath((control,candidate)) in (control,candidate): raise ValueError('CONTROL_SCOPE_OVERLAP')",
+    "if not isinstance(protected,list): raise ValueError('INVALID_PROTECTED_PATHS')",
+    "checked=[]",
+    "for value in protected:",
+    " if not isinstance(value,str) or not os.path.isabs(value) or os.path.normpath(value)!=value or any(ord(ch)<32 or ch in '*?\\\\' for ch in value): raise ValueError('INVALID_PROTECTED_PATHS')",
+    " try: info=os.lstat(value)",
+    " except FileNotFoundError:",
+    "  checked.append({'path':value,'physical':os.path.realpath(value),'state':'missing'}); continue",
+    " if not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode)): raise ValueError('PROTECTED_PATH_TYPE_UNKNOWN')",
+    " physical=os.path.realpath(value)",
+    " conflict=any(os.path.commonpath((target,value)) in (target,value) or os.path.commonpath((target,physical)) in (target,physical) for target in protected_targets)",
+    " actual=os.stat(value)",
+    " checked.append({'path':value,'physical':physical,'state':'present','overlaps':conflict,'device':str(actual.st_dev),'inode':str(actual.st_ino),'type':'directory' if stat.S_ISDIR(info.st_mode) else 'link' if stat.S_ISLNK(info.st_mode) else 'file'})",
+    "cursor='/'; anchor=None",
+    "for part in control.strip('/').split('/'):",
+    " cursor=os.path.join(cursor,part)",
+    " try: st=os.lstat(cursor)",
+    " except FileNotFoundError: break",
+    " if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or os.path.realpath(cursor)!=cursor: raise ValueError('CONTROL_PATH_INVALID')",
+    " anchor={'path':cursor,'device':str(st.st_dev),'inode':str(st.st_ino)}",
+    "if anchor is None: raise ValueError('CONTROL_ROOT_INVALID')",
+    "expected=req.get('expectedAnchor')",
+    "if expected is not None:",
+    " if not isinstance(expected,dict) or not isinstance(expected.get('path'),str) or os.path.commonpath((control,expected['path']))!=expected['path']: raise ValueError('CONTROL_ROOT_CHANGED')",
+    " info=os.lstat(expected['path'])",
+    " if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or os.path.realpath(expected['path'])!=expected['path'] or str(info.st_dev)!=expected.get('device') or str(info.st_ino)!=expected.get('inode'): raise ValueError('CONTROL_ROOT_CHANGED')",
+    " anchor=expected",
+    "boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()",
+    "if not re.fullmatch('[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',boot): raise ValueError('NODE_IDENTITY_UNVERIFIED')",
+    "print(json.dumps({'root':control,'stateRoot':base,'anchor':anchor,'machine':socket.gethostname(),'user':str(os.getuid()),'bootId':boot.lower(),'protectedPaths':checked},ensure_ascii=False))",
+  ].join("\n");
+  const output = await runRemoteBatchSsh(source, "python3 -B -X utf8 -c " + shellQuote(script), [JSON.stringify({ targets, focusTarget, stateRoot, protectedPaths, protectedTargets, runtimeBinding, expectedAnchor })], 60000,
+    { remoteMutation: false, controlRequest: true, stage: "分支清理状态目录只读检查" });
+  const value = JSON.parse(output);
+  if (!value || typeof value.root !== "string" || !path.posix.isAbsolute(value.root) || !value.anchor || !value.machine || !value.user)
+    cleanupFail("CONTROL_ROOT_UNVERIFIED");
+  return value;
+}
 async function ensureRemoteRuntimeProgram(source, runtime) {
   // One bounded installer transaction per node and engine version: content
   // addressed exclusive install/verification inside the managed program area.
@@ -6253,46 +7136,191 @@ async function ensureRemoteRuntimeProgram(source, runtime) {
     if (runtime.request.rootIdentity && JSON.stringify(result.rootIdentity) !== JSON.stringify(runtime.request.rootIdentity)) cleanupFail("ROOT_IDENTITY_CHANGED");
     remoteRuntimeIdentities.set(runtime.cacheKey, result.rootIdentity);
     remoteRuntimePrograms.add(runtime.cacheKey);
+    return result.rootIdentity;
   };
   try {
-    await prepareOnce();
+    return await prepareOnce();
   } catch (error) {
-    if (String(error?.code || "") !== "ROOT_IDENTITY_CHANGED" || !runtime.request.rootIdentity) throw error;
+    if (runtime.request.controlAnchor || String(error?.code || "") !== "ROOT_IDENTITY_CHANGED" || !runtime.request.rootIdentity) throw error;
     // The root itself was recreated since the last session: rebind exactly once
     // against the freshly verified root; never install against an unverified path.
     remoteRuntimeIdentities.delete(runtime.cacheKey);
     delete runtime.request.rootIdentity;
-    await prepareOnce();
+    return await prepareOnce();
   }
+}
+
+// Bind the runtime to the actual account and an independently inspected root.
+// This prepares no target and grants no permission to remove one.
+async function prepareBoundCleanupRuntime(source, node, script, spec, targetIdentity, expectedIdentity) {
+  if (!source.sshBinding || !spec || !Array.isArray(spec.targets) || !spec.targets.length
+      || !spec.targets.includes(spec.focusTarget) || !targetIdentity) cleanupFail("CONTROL_ROOT_UNVERIFIED");
+  const observed = await inspectBranchControlRoot({ node, targets: spec.targets, focusTarget: spec.focusTarget,
+    stateRoot: spec.stateRoot || "", protectedPaths: spec.protectedPaths || [], protectedTargets: spec.protectedTargets, expectedAnchor: spec.observed?.anchor });
+  const original = spec.observed;
+  if (!original || observed.machine !== targetIdentity.machine || observed.user !== targetIdentity.user
+      || observed.root !== original.root || observed.stateRoot !== original.stateRoot || observed.machine !== original.machine
+      || observed.user !== original.user || observed.bootId !== original.bootId || JSON.stringify(observed.anchor) !== JSON.stringify(original.anchor)
+      || !Array.isArray(original.protectedPaths) || observed.protectedPaths.length !== original.protectedPaths.length
+      || observed.protectedPaths.some((item, index) => {
+        const prior = original.protectedPaths[index];
+        if (JSON.stringify(item) === JSON.stringify(prior)) return false;
+        return !(expectedIdentity && prior?.state === "missing" && item.state === "present" && item.type === "directory" && item.path === prior.path
+          && item.physical === prior.physical && (observed.root === item.path || observed.root.startsWith(item.path.replace(/\/+$/, "") + "/")));
+      })) cleanupFail("CONTROL_ROOT_CHANGED");
+  if (observed.protectedPaths.some(row => row.state === "present" && row.overlaps)) cleanupFail("CONTROL_SCOPE_OVERLAP");
+  const anchor = { ...observed.anchor, machine: observed.machine, user: observed.user };
+  const runtime = runtimePrepareRequest({ root: observed.root, source: script, controlAnchor: anchor });
+  runtime.cacheKey = JSON.stringify([node.sshBinding, observed.root, anchor, runtime.sha256]);
+  const known = expectedIdentity || remoteRuntimeIdentities.get(runtime.cacheKey);
+  if (known) runtime.request.rootIdentity = known;
+  const identity = await ensureRemoteRuntimeProgram(source, runtime);
+  if (identity.machine !== targetIdentity.machine || identity.user !== targetIdentity.user || identity.path !== observed.root)
+    cleanupFail("CONTROL_ROOT_CHANGED");
+  return { runtime, identity };
+}
+
+async function observeLocalFastExit(request) {
+  const control = request.controlRootIdentity, root = request.rootIdentity;
+  if (!control || !root || !/^[a-f0-9]{64}$/.test(String(request.cleanupDigest || ""))
+      || !/^cleanup-[a-f0-9]{32}$/.test(String(request.operationId || ""))
+      || request.reviewInstance !== undefined && !/^[a-f0-9]{48}$/.test(String(request.reviewInstance))) cleanupFail("CLEANUP_IDENTITY_INVALID");
+  const inspectControl = async () => cleanupFileTransport({ node: { kind: "local", root: control.path }, root: control.path,
+    action: "batch-inspect", authorizationMode: "confirmed_paths", operationId: "control-identity", targets: [] });
+  const same = require("node:util").isDeepStrictEqual;
+  if (!same((await inspectControl()).rootIdentity, control)) cleanupFail("CONTROL_ROOT_CHANGED");
+  const marker = path.join(control.path, request.operationId + (request.reviewInstance ? "." + request.reviewInstance : "") + ".exit.json");
+  let receipt;
+  try {
+    const info = fs.lstatSync(marker);
+    const canonical = fs.realpathSync.native(marker);
+    const key = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 8192 || key(canonical) !== key(marker)) cleanupFail("CLEANUP_EXIT_RECORD_INVALID");
+    const handle = fs.openSync(marker, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const opened = fs.fstatSync(handle), current = fs.lstatSync(marker);
+      if (!opened.isFile() || !current.isFile() || current.isSymbolicLink() || opened.size > 8192
+          || opened.dev !== info.dev || opened.ino !== info.ino || current.dev !== info.dev || current.ino !== info.ino)
+        cleanupFail("CLEANUP_EXIT_RECORD_INVALID");
+      receipt = JSON.parse(fs.readFileSync(handle, "utf8"));
+    } finally { fs.closeSync(handle); }
+  } catch (error) {
+    if (error?.code === "ENOENT") return { ok: true, state: "unknown", rootIdentity: root };
+    throw error;
+  }
+  if (!same((await inspectControl()).rootIdentity, control) || receipt?.schemaVersion !== 1
+      || receipt.operationId !== request.operationId || receipt.digest !== request.cleanupDigest
+      || (receipt.reviewInstance || undefined) !== request.reviewInstance
+      || receipt.action !== (request.managedAction || "delete-fast") || !Number.isInteger(receipt.exitCode)
+      || !same(receipt.rootIdentity, root) || !same(receipt.controlRootIdentity, control)) cleanupFail("CLEANUP_EXIT_RECORD_INVALID");
+  const executor = { dead: true, exitCode: receipt.exitCode };
+  if (receipt.exitCode !== 0) return { ok: true, state: "failed", rootIdentity: root, executor };
+  if (request.managedAction === "prune-isolation-parents") {
+    const proof = await cleanupFileTransport({ node: request.node, root: request.root, rootIdentity: root,
+      action: "check-isolation-parents", entries: request.entries, destinations: request.destinations });
+    const verified = same(proof.rootIdentity, root) && proof.state === "completed" && Array.isArray(proof.targets) && Array.isArray(request.entries)
+      && proof.targets.length === request.entries.length
+      && proof.targets.every((item, i) => item.relativePath === request.entries[i].relativePath && item.status === "gone");
+    return { ok: true, state: verified ? "completed" : "unknown", rootIdentity: proof.rootIdentity, executor, verification: proof };
+  }
+  const proof = await cleanupFileTransport({ node: request.node, root: request.root, rootIdentity: root,
+    action: "batch-verify", authorizationMode: "confirmed_paths", entries: request.entries });
+  const verified = same(proof.rootIdentity, root) && Array.isArray(proof.targets) && Array.isArray(request.entries) && proof.targets.length === request.entries.length
+    && proof.targets.every((item, i) => item.relativePath === request.entries[i].relativePath && item.status === "gone");
+  return { ok: true, state: verified ? "completed" : "unknown",
+    rootIdentity: proof.rootIdentity, executor, verification: proof };
 }
 
 async function cleanupFileTransport(request) {
   const node = request.node;
+  const recoverySshBinding = request.recoverySshBinding;
+  if (recoverySshBinding) { request = { ...request }; delete request.recoverySshBinding; }
   let output;
   const script = fs.readFileSync(path.join(__dirname, "cleanup-files.py"), "utf8");
   if (node?.kind === "local") {
     if (!path.isAbsolute(node.root)) cleanupFail("UNSAFE_ROOT");
+    if (request.action === "local-fast-observe") return observeLocalFastExit(request);
+    const completePreview = request.action === "batch-inspect";
+    const managed = ["delete-fast", "prune-isolation-parents"].includes(request.action)
+      && request.controlRootIdentity && request.cleanupDigest;
+    if (managed && (currentApiRequestContext()?.signal?.aborted || transferContext.getStore()?.status === "cancelled")) {
+      const error = new Error("CLEANUP_CANCELLED_BEFORE_START");
+      error.cleanupNotStarted = true;
+      throw error;
+    }
     output = await new Promise((resolve, reject) => {
-      const child = spawn(process.platform === "win32" ? "python" : "python3", ["-B", "-X", "utf8", path.join(__dirname, "cleanup-files.py")], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const program = path.join(__dirname, managed ? "cleanup-local-manager.py" : "cleanup-files.py");
+      const bootstrap = "import hashlib,sys; p=sys.argv[1]; b=open(p,'rb').read(); hashlib.sha256(b).hexdigest()!=sys.argv[2] and sys.exit('RUNTIME_PROGRAM_CHANGED'); exec(compile(b,p,'exec'),{'__file__':p,'__name__':'__main__'})";
+      const args = managed ? ["-B", "-X", "utf8", "-c", bootstrap, program, request.programBinding?.[0]?.sha256 || ""]
+        : ["-B", "-X", "utf8", program];
+      const child = spawn(process.platform === "win32" ? "python" : "python3", args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       let text = "";
-      const monitor = watchTransferProcess(child, reject, true, [], !["inspect", "check", "batch-inspect", "batch-verify", "inspect-isolation-parents", "check-isolation-parents"].includes(request.action));
-      child.stdout.on("data", chunk => { text += chunk.toString("utf8"); if (text.length > 16 * 1024 * 1024) { child.kill(); reject(new Error("INVENTORY_LIMIT")); } });
+      const decoder = new (require("node:string_decoder").StringDecoder)("utf8");
+      let previewError = "";
+      const errorDecoder = new (require("node:string_decoder").StringDecoder)("utf8");
+      child.stderr.on("data", chunk => { previewError += errorDecoder.write(chunk); });
+      const monitor = watchTransferProcess(child, reject, true, [], !["inspect", "check", "batch-inspect", "batch-verify", "inspect-isolation-parents", "check-isolation-parents"].includes(request.action),
+        { preserveExecutor: Boolean(managed) });
+      child.stdout.on("data", chunk => {
+        text += decoder.write(chunk);
+        if (!completePreview && !managed && text.length > 16 * 1024 * 1024) { child.kill(); reject(new Error("INVENTORY_LIMIT")); }
+      });
       child.on("error", error => { monitor.dispose(); reject(error); });
-      child.on("close", code => { monitor.dispose(); code === 0 ? resolve(text) : reject(new Error("LOCAL_CLEANUP_FAILED")); });
+      child.on("close", async code => {
+        monitor.dispose(); text += decoder.end();
+        previewError += errorDecoder.end();
+        if (managed) {
+          let proof;
+          try { proof = await observeLocalFastExit({ ...request, action: "local-fast-observe", managedAction: request.action }); }
+          catch (error) { reject(error); return; }
+          if (!proof.executor?.dead || !Number.isInteger(proof.executor.exitCode)) {
+            reject(new Error("LOCAL_CLEANUP_EXIT_UNKNOWN")); return;
+          }
+          if (proof.executor.exitCode !== 0) {
+            reject(Object.assign(new Error(previewError || "LOCAL_CLEANUP_FAILED"),
+              { localExecutorExited: true, exitCode: proof.executor.exitCode, executorOutput: text + previewError })); return;
+          }
+          if (code !== 0) { reject(new Error("LOCAL_CLEANUP_MANAGER_FAILED")); return; }
+          if (proof.state !== "completed") { reject(new Error("LOCAL_CLEANUP_ABSENCE_UNVERIFIED")); return; }
+          resolve(text); return;
+        }
+        code === 0 ? resolve(text) : reject(Object.assign(new Error(previewError ? `LOCAL_CLEANUP_FAILED: ${previewError}` : "LOCAL_CLEANUP_FAILED"),
+          { ...(Number.isInteger(code) ? { localExecutorExited: true, exitCode: code } : {}), executorOutput: text + previewError }));
+      });
       child.stdin.on("error", () => {}); child.stdin.end(JSON.stringify(request));
     });
   } else {
     const source = directSyncTarget({ host: node.host, username: node.user, port: node.port, remotePath: node.root,
-      ...(node.sshBinding ? { taskObservationRoot: node.root, projectBoundTarget: true, sshBinding: node.sshBinding } : {}) }, "清理节点");
+      ...(request.branchRootReadOnly === true || node.sshBinding ? { taskObservationRoot: node.root, projectBoundTarget: true, ...(node.sshBinding ? { sshBinding: node.sshBinding } : {}) } : {}) }, "清理节点", true);
+    if (recoverySshBinding) {
+      source.recoverySshBinding = recoverySshBinding;
+      // Recovery must use the frozen alias and its authentication options,
+      // not merely verify it before connecting with a different argv.
+      if (!source.sshBinding) {
+        if (recoverySshBinding.requestedUser !== String(node.user || "")
+            || recoverySshBinding.requestedPort !== normalizeSshPort(node.port, 22)) cleanupFail("SSH_BINDING_CHANGED");
+        source.sshBinding = boundSshIdentity(recoverySshBinding, node.host, recoverySshBinding.user, recoverySshBinding.port);
+      }
+    }
+    if (source.sshBinding) {
+      try { await assertBoundSshIdentity(source.sshBinding); }
+      catch (error) {
+        if (["managed-fast-start", "managed-start"].includes(request.action) && request.controlSpec && request.controlRootIdentity) {
+          if (!error || typeof error !== "object") error = new Error(String(error));
+          error.cleanupNotStarted = true;
+        }
+        throw error;
+      }
+    }
     // The frozen, fully specified node is the authority for this exact operation.
     // Never merge an active profile or require a second spelling of an SSH alias.
     // SSH authentication and canonical root/parent checks still apply.
     // The engine executes only as the pinned program in the managed program
     // area; requests cross as bounded stdin, never as an argv source copy.
     if (!path.isAbsolute(node.root)) cleanupFail("UNSAFE_ROOT");
-    if (source.sshBinding) await assertBoundSshIdentity(source.sshBinding);
-    const boundRead = ["batch-inspect", "inspect", "inventory", "check", "batch-verify"].includes(request.action);
-    if (node.sshBinding && boundRead) {
+    const boundRead = ["batch-inspect", "inspect", "inventory", "check", "batch-verify", "batch-observe", "managed-observe", "managed-fast-observe", "inspect-isolation-parents", "check-isolation-parents"].includes(request.action);
+    if (request.branchRootReadOnly === true || boundRead) {
+      if (request.branchRootReadOnly === true && (request.action !== "batch-inspect" || request.authorizationMode !== "confirmed_paths")) cleanupFail("INVALID_REQUEST");
       const code = Buffer.from(script, "utf8");
       const body = Buffer.from(JSON.stringify(request), "utf8");
       const header = Buffer.from(code.length.toString(16).padStart(16, "0"), "ascii");
@@ -6307,7 +7335,8 @@ async function cleanupFileTransport(request) {
         "c=s.read(n); b=s.read(33554433)",
         "if len(c)!=n or len(b)>33554432: raise ValueError('INVALID_FRAME')",
         "r=json.loads(b.rstrip(bytes([0])))",
-        "if not isinstance(r,dict) or r.get('action') not in ('batch-inspect','inspect','inventory','check','batch-verify'): raise ValueError('READ_ONLY_ACTION_REQUIRED')",
+        "if not isinstance(r,dict) or r.get('action') not in ('batch-inspect','inspect','inventory','check','batch-verify','batch-observe','managed-observe','managed-fast-observe','inspect-isolation-parents','check-isolation-parents'): raise ValueError('READ_ONLY_ACTION_REQUIRED')",
+        "if r.get('branchRootReadOnly') is True and (r.get('action')!='batch-inspect' or r.get('authorizationMode')!='confirmed_paths'): raise ValueError('READ_ONLY_ACTION_REQUIRED')",
         "sys.stdin=io.TextIOWrapper(io.BytesIO(b),encoding='utf-8')",
         "exec(compile(c,'<cleanup-read-only>','exec'),{'__name__':'__main__'})",
       ].join("\n");
@@ -6316,9 +7345,28 @@ async function cleanupFileTransport(request) {
       const result = JSON.parse(String(output));
       return result;
     }
-    if (node.sshBinding) cleanupFail("BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED");
+    if (source.sshBinding && ["managed-fast-start", "managed-start"].includes(request.action) && request.controlSpec && request.controlRootIdentity) {
+      let prepared;
+      try {
+        prepared = await prepareBoundCleanupRuntime(source, request.controlSpec.boundNode || node, script, request.controlSpec, request.rootIdentity, request.controlRootIdentity);
+        await assertBoundSshIdentity(source.sshBinding);
+      } catch (error) {
+        // The remote window launch has not been called yet. Preparing the
+        // separate control root cannot mutate any confirmed target.
+        if (!error || typeof error !== "object") error = new Error(String(error));
+        error.cleanupNotStarted = true;
+        throw error;
+      }
+      const program = prepared.identity.path.replace(/\/+$/, "") + "/" + prepared.runtime.programRelativePath;
+      const guardedRequest = { ...request, ...(request.action === "managed-start" ? { cleanupInstanceId: crypto.randomBytes(16).toString("hex") } : {}), admissionScript: remoteAdmissionScript,
+        admissionSha256: crypto.createHash("sha256").update(remoteAdmissionScript, "utf8").digest("hex") };
+      output = await runRemoteBatchSsh(source, remoteRuntimeCommand(program, shellQuote), [JSON.stringify(guardedRequest)], 60000,
+        { remoteMutation: true, cleanupLaunch: true, stage: "受管清理窗口启动" });
+      return JSON.parse(String(output));
+    }
+    if (node.sshBinding) cleanupFail("BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED", "分支清理尚未绑定独立程序和状态目录，未安装程序或处理目标。");
     const runtime = runtimePrepareRequest({ root: node.root, source: script });
-    runtime.cacheKey = `${node.host}|${node.port ?? 22}|${node.user ?? ""}|${node.root}|${runtime.sha256}`;
+    runtime.cacheKey = JSON.stringify([node.host, node.port ?? 22, node.user ?? "", node.root, runtime.sha256, node.sshBinding || null]);
     const knownIdentity = remoteRuntimeIdentities.get(runtime.cacheKey);
     if (knownIdentity) runtime.request.rootIdentity = knownIdentity;
     const programPath = node.root.replace(/\/+$/, "") + "/" + runtime.programRelativePath;
@@ -6327,21 +7375,50 @@ async function cleanupFileTransport(request) {
     const missingProgram = error => /can't open file|No such file or directory|RUNTIME_PROGRAM_MISSING|RUNTIME_CODE_MISMATCH/i.test(String(error?.stderr || "") + String(error?.message || ""));
     if (!remoteRuntimePrograms.has(runtime.cacheKey)) await ensureRemoteRuntimeProgram(source, runtime);
     try {
-      output = await runRemoteBatchSsh(source, command, [JSON.stringify(request)], 60000, options);
+      if (source.sshBinding) await assertBoundSshIdentity(source.sshBinding);
+      if (["delete-fast", "prune-isolation-parents", "isolate", "move", "delete", "restore", "settle"].includes(request.action)) {
+        const paths = Array.isArray(request.entries) ? request.entries.map(item => item.relativePath)
+          : [request.target?.relativePath, request.target?.destination].filter(value => typeof value === "string" && value);
+        const guarded = guardedRemoteWrite(node.root, paths, request.operationId, crypto.randomBytes(16).toString("hex"),
+          command, shellQuote, false, [], [], false);
+        output = await runRemoteBatchSsh(source, guarded.command, [], 60000,
+          { ...options, stdinData: Buffer.concat([guarded.header, Buffer.from(JSON.stringify(request), "utf8")]) });
+      } else {
+        const runtimeRequest = request.action === "managed-start" ? { ...request, admissionScript: remoteAdmissionScript,
+          admissionSha256: crypto.createHash("sha256").update(remoteAdmissionScript, "utf8").digest("hex"),
+          cleanupInstanceId: crypto.randomBytes(16).toString("hex") } : request;
+        output = await runRemoteBatchSsh(source, command, [JSON.stringify(runtimeRequest)], 60000, options);
+      }
     } catch (error) {
-      if (!missingProgram(error)) throw error;
-      // A removed or mutated pinned program is reinstalled for this exact
-      // version once and the same request retries once; there is no older
-      // source-argv channel to fall back to.
+      if (options.remoteMutation || !missingProgram(error)) throw error;
+      // Read-only queries may reinstall a missing pinned program and retry.
+      // A mutation with a lost response is never replayed automatically.
       remoteRuntimePrograms.delete(runtime.cacheKey);
       await ensureRemoteRuntimeProgram(source, runtime);
+      if (source.sshBinding) await assertBoundSshIdentity(source.sshBinding);
       output = await runRemoteBatchSsh(source, command, [JSON.stringify(request)], 60000, options);
     }
   }
-  return JSON.parse(String(output));
+  const result = JSON.parse(String(output));
+  // A parsed local error is returned only after this exact child exited with
+  // code zero; an interrupted client or a signalled child cannot prove exit.
+  if (node?.kind === "local" && result?.ok === false && result.error) {
+    result.error.localExecutorExited = true;
+    result.error.exitCode = 0;
+    result.error.executorOutput = String(output);
+  }
+  if (node?.kind === "remote" && ["delete-fast", "prune-isolation-parents"].includes(request.action) && result?.ok === false && result.error) {
+    result.error.remoteExecutorExited = true;
+    result.error.exitCode = 0;
+    result.error.executorOutput = String(output);
+  }
+  return result;
 }
 
-function runSsh(sftp, command, timeout) {
+async function runSsh(sftp, command, timeout) {
+  if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
   return new Promise((resolve, reject) => {
     const child = execFile("ssh", getSshArgs(sftp, command), { timeout: 0, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {

@@ -219,31 +219,42 @@ class LocalApiServer {
         return;
       }
       const controller = new AbortController();
-      const readOnly = /\.(list|get|status|schema)$/.test(payload.method) || ["files.cleanup.check", "files.cleanup.preview", "files.cleanup.isolationParentsPreview", "files.cleanup.inspect", "files.cleanup.verify", "files.cleanup.observeBatch"].includes(payload.method) || /^(project\.(inventory|fileStats|tree)|sync\.(?:projectInventory|projectFileStats|projectTree|projectTreeState|planLogPaths|listPlanLogs)|transfers\.reconcile)$/.test(payload.method)
+      const humanReview = payload.method === "files.branchCleanup.review";
+      const readOnly = /\.(list|get|status|schema)$/.test(payload.method) || ["files.cleanup.check", "files.cleanup.preview", "files.branchRoot.inspect", "files.branchRoot.inspectWorktree", "files.branchRoot.nodeIdentity", "files.branchRoot.controlRoot", "files.branchRoot.bindControl", "files.branchRoot.bindLocalControl", "files.branchRoot.aliasStatus", "files.cleanup.isolationParentsPreview", "files.cleanup.inspect", "files.cleanup.verify", "files.cleanup.observeBatch"].includes(payload.method) || /^(project\.(inventory|fileStats|tree)|sync\.(?:projectInventory|projectFileStats|projectTree|projectTreeState|planLogPaths|listPlanLogs)|transfers\.reconcile)$/.test(payload.method)
         || payload.method === "sync.downloadMappedPaths" && payload.params?.memoryOnly === true;
       let queued = true;
-      const cancelRead = () => { if (queued || readOnly) controller.abort(new Error("API_READ_CANCELLED")); };
-      request.on("aborted", cancelRead); response.on("close", cancelRead);
+      const cancelRead = () => { if (queued || readOnly || humanReview) controller.abort(new Error("API_READ_CANCELLED")); };
+      const cancelIncompleteResponse = () => { if (!response.writableFinished) cancelRead(); };
+      const removeCancellationListeners = () => {
+        request.removeListener("aborted", cancelRead);
+        response.removeListener("close", cancelIncompleteResponse);
+      };
+      request.on("aborted", cancelRead);
+      response.on("close", cancelIncompleteResponse);
+      response.once("finish", removeCancellationListeners);
       if (request.aborted || response.destroyed) cancelRead();
       let result;
       try {
         const lane = payload.method === 'sync.projectInventory' && payload.params?.metadataOnly === true ? 'summary'
-          : /^files\.cleanup\.(preview|isolationParentsPreview|inspect|check|verify)$/.test(payload.method) ? 'review'
+          : /^files\.cleanup\.(preview|isolationParentsPreview|inspect|check|verify)$/.test(payload.method) || payload.method === 'files.branchRoot.aliasStatus' ? 'review'
           : /^(sync\.project(?:Tree|TreeState|FileStats)|remote\.listDirs)$/.test(payload.method) ? 'browse'
           : /^(sync\.|upload\.|download\.|agents\.|project\.|handoff\.|downloadScope\.|transfers\.reconcile$|files\.cleanup\.(?:preview|inspect|execute|verify))/.test(payload.method) ? 'files' : 'control';
-        result = await this.rpcLanes[lane].run([Symbol(payload.method)], controller.signal, () => {
+        const invoke = () => {
           assertScope();
           queued = false;
           return apiRequestContext.run({ readOnly, signal: controller.signal, assertCurrent: assertScope }, () => {
             controller.signal.throwIfAborted();
             return handler(normalParams(payload.params), this, { signal: controller.signal });
           });
-        }).catch(error => {
+        };
+        result = await (humanReview ? Promise.resolve().then(invoke) : this.rpcLanes[lane].run([Symbol(payload.method)], controller.signal, invoke)).catch(error => {
           if (queued) throw apiError(429, error.message === 'TRANSFER_CAPACITY_EXCEEDED' ? 'API_CAPACITY_EXCEEDED' : error.message,
             { method: payload.method, notStarted: true, lane });
           throw error;
         });
-      } finally { request.removeListener("aborted", cancelRead); response.removeListener("close", cancelRead); }
+      } finally {
+        if (response.destroyed) { cancelIncompleteResponse(); removeCancellationListeners(); }
+      }
       if (id === undefined) {
         response.writeHead(204);
         response.end();
