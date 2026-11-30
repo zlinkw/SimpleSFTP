@@ -193,6 +193,8 @@ simpleex doctor
 
 `memoryOnly: true` 仅返回逐项 SHA256 核验后的 Base64 内容，不创建原始文件、接收槽、结果表或暂存目录；单文件和批次均限 4 MiB，必须提供每项的大小和 SHA256。0.2.60 新增能力 `methodOptions["sync.downloadMappedPaths"].memoryWrapperResults`：配合 `metricsOnly: true, wrapperResults: true`，支持包装器声明的 TSV、JSONL、YAML 和轻量二进制结果在审核页临时展示。该选项只扩展内存接收，权重、检查点、代码、状态和受保护目录继续拒绝，不放宽磁盘下载范围；不支持该能力时客户端应明确报告并保留版本，禁止回退到落盘缓存。
 
+明确指定 `memoryOnly: true, kind: "files"` 可按同一 4 MiB、长度和 SHA256 校验规则读取受支持的普通文件；服务端的项目路径和受保护目录边界仍然生效。
+
 ### 清单校验与进度
 
 `sync.projectInventory` 的精确 `scopePaths` 通过 SSH stdin 发送，每次最多 5000 路径、1 MiB；能力 `projectInventoryStdinScopes` 由 live capabilities 公布，旧客户端参数仍兼容。目录遍历只进入请求范围的祖先和子树；SQLite 分批索引读取本次范围的缓存，不载入整个项目历史。复用 SHA256 前核对 dev/ino/size/mtime/ctime、打开的文件身份和最终路径身份；内容或身份变化时重新哈希，缺失与未验证文件不能冒充成功。
@@ -217,4 +219,4 @@ npm test
 npm run package
 ```
 
-生成的 `.vsix` 位于仓库根目录。历史发布包不要覆盖。
+按改动先执行并记录必要测试。`npm run package` 检查运行时并组装 VSIX，不自动运行测试、安装或发行。生成的 `.vsix` 位于仓库根目录，历史发布包不要覆盖。
