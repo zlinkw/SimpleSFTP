@@ -498,13 +498,14 @@ class CleanupFileApi {
    * must not be split into per-project instances. storageRoot is the
    * LEGACY global folder, kept ONLY as the read-only byte source for exact digest-verified
    * imports; every new record lives under the consuming project's managed tree. */
-  constructor({ storageRoot, transport, activity, lease, ledgerLease, reservePending, resolvePending, observePendingLocalCleanups, prepareControl, inspectControl, inspectLocalControl, prepareLocalControl, classifyBranchCleanup, inspectBranchPeers, logExecutionFailure, verifyRecoverySshBinding, resolveRecoverySshBinding }) {
+  constructor({ storageRoot, transport, activity, lease, ledgerLease, reservePending, resolvePending, observePendingLocalCleanups, inspectPendingCleanupKeys, prepareControl, inspectControl, inspectLocalControl, prepareLocalControl, classifyBranchCleanup, inspectBranchPeers, logExecutionFailure, verifyRecoverySshBinding, resolveRecoverySshBinding }) {
     if (Boolean(reservePending) !== Boolean(resolvePending)) throw Error("清理目标预约与结算必须同时配置。");
     this.storageRoot = storageRoot; this.transport = transport; this.activity = activity; this.lease = lease;
     this.ledgerLease = ledgerLease;
     this.ledgerBaselines = new WeakMap();
     this.reservePending = reservePending; this.resolvePending = resolvePending;
     this.observePendingLocalCleanups = observePendingLocalCleanups;
+    this.inspectPendingCleanupKeys = inspectPendingCleanupKeys;
     this.prepareControl = prepareControl;
     this.inspectControl = inspectControl;
     this.inspectLocalControl = inspectLocalControl;
@@ -2428,7 +2429,20 @@ class CleanupFileApi {
         if (!this.reservePending) return await this.lease(row.node, row.targets, run);
         if (!pending.length) return await run();
         if (row.batchExecuting) fail("DELETE_RECEIPT_UNCERTAIN");
-        await this.reservePending(key, row.node, pending.map(item => item.target)); reserved = true;
+        if (this.inspectPendingCleanupKeys) {
+          const groups = await this.inspectPendingCleanupKeys(row.node, pending.map(item => item.target));
+          if (!Array.isArray(groups) || groups.length !== 1 || !Array.isArray(groups[0])) fail("CLEANUP_EXECUTOR_UNKNOWN");
+          for (const prior of groups[0]) {
+            const match = typeof prior === "string" && /^([a-f0-9]{48}):batch$/.exec(prior);
+            if (!match || prior === key) fail("DELETE_RECEIPT_UNCERTAIN");
+            const status = await this.status({ token: match[1], consumerRoot: row.consumerRoot });
+            if (status.token !== match[1] || status.action !== "delete" || status.authorizationMode !== "confirmed_paths"
+                || status.statusQueryError || status.batchExecuting !== false || !fastExitKnown(status))
+              fail("DELETE_RECEIPT_UNCERTAIN", "原清理执行器仍在运行或退出未核实。");
+            await this.resolvePending(prior);
+          }
+        }
+        await this.reservePending(key, row.node, pending.map(item => item.target), { confirmedPaths: true }); reserved = true;
         const result = await run();
         if (row.controlSpec) return result;
         await this.resolvePending(key); reserved = false;

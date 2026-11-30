@@ -617,9 +617,11 @@ function startLocalApiServer(context) {
         throw error;
       }
     },
-    reservePending: (key, node, targets) => hostOperationLease.reservePendingCleanup(key, cleanupResourceInput(node, targets, true)),
+    reservePending: (key, node, targets, options) => hostOperationLease.reservePendingCleanup(key,
+      { ...cleanupResourceInput(node, targets, true), ...(options?.confirmedPaths === true ? { confirmedPaths: true } : {}) }),
     resolvePending: key => hostOperationLease.resolvePendingCleanup(key),
     observePendingLocalCleanups: entries => hostOperationLease.observePendingCleanups(entries.map(entry => cleanupResourceInput(entry.node, entry.targets, true))),
+    inspectPendingCleanupKeys: (node, targets) => hostOperationLease.observePendingCleanups([cleanupResourceInput(node, targets, true)], true),
   });
   const server = new LocalApiServer({
     name: "SimpleSFTP",
@@ -3001,10 +3003,17 @@ async function syncFromRemoteCore(options = {}) {
 
     const savedScope = options.requireSavedScope === true ? readTargetDownloadScope(localPath, options, sftp, true) : undefined;
     await confirmTransferPath({ localPath, sftp, operation: "远端同步到本地", detail: "远端项目文件覆盖到当前工作区", options });
+    if (options.expectedDownloadScope && (JSON.stringify(options.expectedDownloadScope) !== JSON.stringify(savedScope)
+      || JSON.stringify(savedScope) !== JSON.stringify(readTargetDownloadScope(localPath, options, sftp, true))))
+      throw new Error("已保存的下载范围发生变化，请重新审核。");
 
     const cfg = vscode.workspace.getConfiguration("simpleSftp");
     const markerName = cfg.get("handoffMarkerName") || DEFAULT_HANDOFF_MARKER;
-    const marker = await readRemoteHandoffMarker(sftp, markerName).catch(() => null);
+    const marker = await readRemoteHandoffMarker(sftp, markerName).catch(() => {
+      currentApiRequestContext()?.signal?.throwIfAborted();
+      currentApiRequestContext()?.assertCurrent?.();
+      return null;
+    });
     if (!options.apiMode && options.confirmMarker !== false && marker) {
       const action = await vscode.window.showInformationMessage(
         `上次交接上传：${marker.device || "未知设备"}，时间 ${formatTime(marker.markedAt)}。是否继续从远端同步到本地？`,
@@ -3060,7 +3069,7 @@ function resolveHandoffTarget(localPath, options) {
   const server = options.server || {};
   if (!firstNonEmpty(server.transferHost, server.resolvedHost, server.sftpHost, server.sshHost, server.host,
     server.sshConfigHost, server.sshConfigAlias, options.sftpHost, options.sshHost, options.host, options.sshConfigHost, options.sshConfigAlias)
-    || !firstNonEmpty(server.user, server.username, options.user, options.username) || !requestedRemotePath(options)) {
+    || !requestedRemotePath(options)) {
     throw new Error("交接的明确服务器目标不完整，未使用工作区默认目标。");
   }
   return resolveUploadSftp(localPath, { ...options, port: options.port || options.sshPort || server.sshPort || server.port || 22 });
@@ -3109,9 +3118,7 @@ async function markHandoffReadyCore(options = {}) {
     }
 
     assertCurrent();
-    if (uploadRequested) {
-      await uploadAllLocalToRemote({ localPath, sftp, pathConfirmed: true });
-    }
+    const uploadResult = uploadRequested ? await uploadAllLocalToRemote({ localPath, sftp, pathConfirmed: true, options }) : undefined;
 
     const marker = {
       version: 1,
@@ -3128,7 +3135,9 @@ async function markHandoffReadyCore(options = {}) {
     const cfg = vscode.workspace.getConfiguration("simpleSftp");
     const markerName = cfg.get("handoffMarkerName") || DEFAULT_HANDOFF_MARKER;
     assertCurrent();
-    await writeRemoteHandoffMarker(sftp, markerName, marker);
+    const markerObservation = await writeRemoteHandoffMarker(sftp, markerName, marker, options);
+    const taskObservation = uploadResult?.taskObservation === "unavailable" || markerObservation === "unavailable"
+      ? "unavailable" : markerObservation || uploadResult?.taskObservation;
     writeLocalSessionRecord(localPath, {
       action: "handoffReady",
       ...marker,
@@ -3141,6 +3150,7 @@ async function markHandoffReadyCore(options = {}) {
         remotePath: sftp.remotePath,
         markedAt: marker.markedAt,
         uploadRequested,
+        ...(taskObservation ? { taskObservation } : {}),
       };
     }
     vscode.window.showInformationMessage(`SimpleSFTP 已由 ${marker.device} 写入交接标记。`);
@@ -3336,6 +3346,29 @@ async function uploadManifestLocalFilesToRemote({ localPath, sftp, manifest, cha
 
 async function uploadFiles(options = {}) {
   const localPath = resolveLocalWorkspacePath(options.localBase || options.localPath, "上传指定文件");
+  if (!transferContext.getStore()?.operationId) {
+    const operationId = String(options.transferId || nextTransferId("upload-files"));
+    try {
+      const target = resolveUploadSftp(localPath, options);
+      const scope = uploadFilesTransferScope("upload.files", options);
+      await beginTransferOperation(operationId, "", true, transferRequestKey("upload.files", options), undefined, scope,
+        { method: "upload.files", localPath, host: target.host, port: target.port, remotePath: target.remotePath, username: target.username || "",
+          ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding } : {}) });
+      let controller;
+      try {
+        controller = createTransferController({ id: nextTransferId("files-upload-parent"), operation: "upload.files",
+          localPath, remotePath: target?.remotePath || "", host: target?.host || "", remoteMutation: true });
+        controller.operationId = operationId;
+        controller.uploadFilesScope = scope;
+        return await transferContext.run(controller, () => uploadFiles({ ...options, expectedTransferTarget: target }));
+      } finally { controller?.dispose(); await finishTransferOperation(operationId); }
+    } catch (error) {
+      if (options.apiMode) throw error;
+      const message = `上传指定文件失败：${formatError(error)}`;
+      vscode.window.showErrorMessage(message);
+      return { ok: false, error: message };
+    }
+  }
   const operationId = String(transferContext.getStore()?.operationId || options.transferId || nextTransferId("upload-files"));
   activeUploadOperations.set(operationId, { id: operationId, stage: "acquiring-lease", startedAt: new Date().toISOString() });
   try {
@@ -3383,8 +3416,11 @@ async function uploadFilesCore(options = {}) {
       relativePaths.push("runtime_manifest.json");
       uploadPlanFiles.push({ relativePath: "runtime_manifest.json", content, size: content.length });
     }
+    const frozenScope = transferContext.getStore()?.uploadFilesScope;
+    if (frozenScope && JSON.stringify(frozenScope) !== JSON.stringify(uploadFilesScopeForPaths(sftp, relativePaths)))
+      throw new Error("上传目标或文件范围已变化，未启动传输。");
     setUploadOperationStage(options.transferId, "transferring");
-    const stats = await runUploadWithProgress(options, `上传指定文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
+    const stats = await runUploadWithProgress({ ...options, localPath: localBase, sftp }, `上传指定文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
         localPath: localBase,
         sftp,
         uploadPlan: { files: uploadPlanFiles, fileCount: uploadPlanFiles.length, byteCount: uploadPlanFiles.reduce((total, file) => total + file.size, 0), excludedRuleHits: 0, excludedNestedGitRepos: 0, nestedGitRoots: [] },
@@ -3437,7 +3473,9 @@ function resolveUploadSftp(localPath, options) {
     sharedServer.host,
     existing.host
   );
-  const user = String(server.user || server.username || options.user || options.username || existing.username || "").trim();
+  const explicitUsers = [incomingServer.user, incomingServer.username, options.user, options.username].filter(value => value !== undefined && value !== null);
+  const user = String(explicitUsers.length || incomingServer.source === "simple-experiment"
+    ? firstNonEmpty(...explicitUsers) : firstNonEmpty(sharedServer.user, sharedServer.username, existing.username)).trim();
   const remotePath = requestedRemotePath(options) || String(sharedServer.remotePath || sharedServer.remoteBase || existing.remotePath || "").replace(/\/+$/, "");
   const port = normalizeSshPort(server.sshPort || server.port || options.sshPort || options.port || existing.port, 22);
   const ignore = mergeIgnorePatterns(DEFAULT_IGNORES, FIXED_IGNORES);
@@ -3761,6 +3799,9 @@ async function inspectRemoteManagedFiles(sftp, manifest, timeoutMs) {
     "print(json.dumps({'mismatches':bad}))",
   ].join("\n");
   const command = `python3 -c ${shellQuote(script)} ${shellQuote(String(sftp.remotePath).replace(/\/+$/, ""))}`;
+  if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
   return new Promise((resolve, reject) => {
     const child = spawn("ssh", getSshArgs(sftp, command), { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
@@ -4173,6 +4214,8 @@ async function configureDownloadScopeCore(options = {}) {
 
     const current = readTargetDownloadScope(localPath, options, sftp) || normalizeDownloadScope({ paths: [] });
     if (options.apiMode) {
+      if (options.expectedDownloadScope && JSON.stringify(options.expectedDownloadScope) !== JSON.stringify(current))
+        throw new Error("已保存的下载范围发生变化，请重新审核。");
       const saved = writeTargetDownloadScope(localPath, options, sftp, {
         paths: Array.isArray(options.paths) ? options.paths : current.paths,
         extensions: Array.isArray(options.extensions) ? options.extensions : current.extensions,
@@ -4453,7 +4496,7 @@ function fileResourceInput(operation, project, paths, server, access) {
 async function withFileResourceLease(operation, project, paths, server, work) {
   return withFileResourceLeases([fileResourceInput(operation, project, paths, server)], work);
 }
-async function withFileResourceLeases(inputs, work) {
+async function withFileResourceLeases(inputs, work, localOrigin) {
   const input = { ...inputs[0], resources: inputs.flatMap(item => item.resources) };
   const controller = transferContext.getStore();
   const operationId = String(controller?.operationId || "");
@@ -4462,18 +4505,19 @@ async function withFileResourceLeases(inputs, work) {
       throw new Error("文件操作身份尚未就绪，未启动传输。");
     const id = nextTransferId("file-operation");
     const controller = createTransferController({ id: nextTransferId("file-operation-parent"), operation: input.actionType,
-      localPath: input.hostProjectPath, remotePath: "", host: "",
+      localPath: localOrigin?.localPath || input.hostProjectPath, remotePath: localOrigin?.remotePath || "", host: localOrigin?.host || "",
       readObserver: ["读取同步范围", "读取代码范围", "读取项目清单", "读取同步文件"].includes(input.actionType)
         && input.resources.every(resource => resource.access === "read"),
       remoteMutation: input.resources.some(resource => resource.server !== "local" && resource.access !== "read") });
     controller.operationId = id;
-    try { return await transferContext.run(controller, () => withFileResourceLeases(inputs, work)); }
+    controller.resourceOrigin = localOrigin;
+    try { return await transferContext.run(controller, () => withFileResourceLeases(inputs, work, localOrigin)); }
     finally { controller.dispose(); }
   }
   let row = operationId ? transferOperationLedger.get(operationId) : undefined;
   const recovery = row?.recoveryContext?.params;
   const consumerRoot = row?.origin?.localPath || row?.origin?.consumerRoot || row?.origin?.projectBinding?.localRoot
-    || recovery?.projectBinding?.localRoot || recovery?.consumerRoot || recovery?.localPath;
+    || recovery?.projectBinding?.localRoot || recovery?.consumerRoot || recovery?.localPath || controller?.resourceOrigin?.localPath;
   if (consumerRoot) input.consumerRoot = consumerRoot;
   const originTargets = [...(Array.isArray(row?.origin?.targets) ? row.origin.targets : row?.origin ? [row.origin] : []),
     recovery?.server, recovery?.sftp, recovery?.source, recovery?.destination].filter(Boolean);
@@ -4501,7 +4545,9 @@ async function withFileResourceLeases(inputs, work) {
         ? { stage: ["file-operation", input.hostProjectPath, operationId], resources: remoteResources,
           readOnly: ["读取同步范围", "读取代码范围", "读取项目清单", "读取同步文件"].includes(input.actionType)
             && input.resources.every(resource => resource.access === "read") } : undefined;
-      await beginTransferOperation(operationId, "", input.resources.some(resource => resource.server !== "local" && resource.access !== "read"), requestKey, controller?.resourceRecoveryContext, resourceScope);
+      const origin = { method: input.actionType, localPath: controller?.localPath || "", host: controller?.host || "",
+        remotePath: controller?.remotePath || "", ...(controller?.resourceOrigin || {}) };
+      await beginTransferOperation(operationId, "", input.resources.some(resource => resource.server !== "local" && resource.access !== "read"), requestKey, controller?.resourceRecoveryContext, resourceScope, origin);
       row = transferOperationLedger.get(operationId); created = true;
     }
     const key = "transfer:" + operationId + ":" + crypto.randomUUID();
@@ -5312,12 +5358,14 @@ async function listTransferOperationState(options = {}) {
 async function reconcileTransferOperation(params = {}) {
   loadTransferOperationLedger();
   const operationId = String(params.operationId || "");
+  const request = JSON.stringify([params.operationInstanceId, params.consumerRoot, params.requestKey, params.retryMethod, params.retryParams]);
   const existing = transferRecoveries.get(operationId);
-  if (existing) return existing;
+  if (existing) return existing.request === request ? existing.work : { ok: true, operationId, status: "identityMismatch", settled: false, reason: "原传输核实请求身份不匹配" };
   if (transferRecoveries.size >= 8) throw new Error("TRANSFER_RECONCILIATION_BUSY");
   const work = reconcileTransferOperationCore(params);
-  transferRecoveries.set(operationId, work);
-  try { return await work; } finally { if (transferRecoveries.get(operationId) === work) transferRecoveries.delete(operationId); }
+  const running = { request, work };
+  transferRecoveries.set(operationId, running);
+  try { return await work; } finally { if (transferRecoveries.get(operationId) === running) transferRecoveries.delete(operationId); }
 }
 
 async function reconcileTransferOperationCore(params) {
@@ -5328,24 +5376,81 @@ async function reconcileTransferOperationCore(params) {
     instanceId: currentTransferApiInstanceId(), status, settled: status === "settled", reason, ...(blocker ? { blocker } : {}) });
   if (!row) return receipt("notFound", "缺少原始传输身份");
   if (!params.operationInstanceId || params.operationInstanceId !== row.operationInstanceId) return receipt("identityMismatch", "旧传输实例不匹配");
-  if (row.status === "settled" && row.persisted) return receipt("settled");
+  if (params.requestKey !== undefined && params.requestKey !== row.requestKey)
+    return receipt("identityMismatch", "原传输请求身份不匹配");
+  if (params.retryMethod !== undefined && row.recoveryContext?.method && params.retryMethod !== row.recoveryContext.method)
+    return receipt("identityMismatch", "原传输协议不匹配");
+  if (params.retryMethod !== undefined && !row.recoveryContext?.method && params.retryParams === undefined)
+    return receipt("identityMismatch", "无法核实提供的原传输协议");
+  if (params.retryParams !== undefined) {
+    try {
+      const method = String(params.retryMethod || row.recoveryContext?.method || ""), identity = retryIdentity(params.retryParams);
+      if (!method || ![clientRequestKey(method, identity), simpleExperimentRequestKey(method, identity), transferRequestKey(method, identity)].includes(row.requestKey))
+        return receipt("identityMismatch", "原传输目标不匹配");
+    } catch { return receipt("identityMismatch", "原传输目标不匹配"); }
+  }
+  if (params.consumerRoot !== undefined) {
+    const savedRoot = row.origin?.localPath || row.origin?.consumerRoot || row.recoveryContext?.params?.projectBinding?.localRoot
+      || row.recoveryContext?.params?.consumerRoot || row.recoveryContext?.params?.localPath;
+    const normalized = value => process.platform === "win32" ? path.win32.normalize(String(value || "")).toLowerCase() : path.resolve(String(value || ""));
+    if (!savedRoot || !params.consumerRoot) return receipt("outcomeUnknown", "原传输项目身份未知，未查询或结算。");
+    if (normalized(savedRoot) !== normalized(params.consumerRoot))
+      return receipt("identityMismatch", "原传输不属于当前项目，未查询或结算。");
+  }
+  if ((row.resourceLeaseKeys || []).some(key => !hostOperationLease.validPendingTransferKey(operationId, key)))
+    return receipt("identityMismatch", "传输资源登记身份不匹配，保留原范围");
   const hasLocalWork = () => transferOperationResourceCount(operationId) > 0 || activeUploadOperations.has(operationId)
     || [...activeTransfers.values()].some(transfer => transfer.operationId === operationId)
     || (row.operationInstanceId === currentTransferApiInstanceId() && !row.requestDone);
+  const releaseVerifiedKeys = async () => {
+    for (const key of [...(row.resourceLeaseKeys || [])]) {
+      if (transferRecoveryTestHooks?.resolvePendingTransfer) await transferRecoveryTestHooks.resolvePendingTransfer(key, operationId);
+      else await hostOperationLease.resolvePendingTransfer(key, operationId);
+      row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key);
+      row.persisted = false;
+      await persistTransferOperationLedger();
+      row.persisted = true;
+    }
+  };
+  if (row.status === "settled" && !row.persisted && row.recovery?.kind === "verified-writer-exit") {
+    try { await persistTransferOperationLedger(); row.persisted = true; }
+    catch (error) { return receipt("outcomeUnknown", "资源结算回执尚未保存：" + String(error?.message || error)); }
+  }
+  if (row.status === "settled" && row.persisted) {
+    if (hasLocalWork()) return receipt("outcomeUnknown", "旧传输本地请求/进程尚未退出");
+    if (row.resourceLeaseKeys?.length && (row.recovery?.kind !== "verified-writer-exit"
+      || !Array.isArray(row.recovery.proofs) || row.recovery.proofs.length !== 2
+      || row.recovery.proofs.some(proof => !Number.isSafeInteger(proof?.inspectedProcesses) || proof.inspectedProcesses < 0
+        || !Number.isSafeInteger(proof?.inspectedLocks) || proof.inspectedLocks < 0)))
+      return receipt("outcomeUnknown", "终态回执缺少完整的远端退出核实，保留原范围");
+    try { await releaseVerifiedKeys(); } catch (error) { return receipt("outcomeUnknown", "退出已核实，资源登记仍待结算：" + String(error?.message || error)); }
+    return receipt("settled");
+  }
   if (hasLocalWork()) return receipt("outcomeUnknown", "旧传输本地请求/进程尚未退出");
-  const method = String(params.retryMethod || "");
+  const method = String(params.retryMethod || row.recoveryContext?.method || "");
   if (method !== "sync.serverToServerFpsync" && !READ_ONLY_SETTLEMENT_METHODS.includes(method)) return receipt("outcomeUnknown", "该传输协议尚不支持自动核实退出");
   let identity, source, destination;
   try {
-    identity = retryIdentity(params.retryParams || {});
-    if (params.requestKey !== row.requestKey || ![clientRequestKey(method, identity), transferRequestKey(method, identity)].includes(row.requestKey))
+    identity = retryIdentity(params.retryParams || row.recoveryContext?.params || {});
+    if ((params.requestKey || row.requestKey) !== row.requestKey || ![clientRequestKey(method, identity), simpleExperimentRequestKey(method, identity), transferRequestKey(method, identity)].includes(row.requestKey))
       return receipt("identityMismatch", "重试目标与旧传输身份不匹配");
-    if (row.recoveryContext && JSON.stringify(row.recoveryContext) !== JSON.stringify({ method, params: identity }))
-      return receipt("identityMismatch", "持久化传输目标不匹配");
-    if (method === "sync.serverToServerFpsync") {
-      source = directSyncTarget(identity.source, "旧传输来源");
-      destination = directSyncTarget(identity.destination, "旧传输目标");
+    if (row.recoveryContext && JSON.stringify(row.recoveryContext) !== JSON.stringify({ method, params: identity })) {
+      // Older receipts did not retain the local consumer root. Their request
+      // key was already checked above; only accept the old shape when no
+      // project-bound endpoint or binding is involved.
+      const { consumerRoot: _consumerRoot, ...legacyIdentity } = identity;
+      const legacy = !identity.projectBinding && !identity.source?.projectBoundTarget && !identity.destination?.projectBoundTarget
+        && row.recoveryContext.params?.consumerRoot === undefined
+        && JSON.stringify(row.recoveryContext) === JSON.stringify({ method, params: legacyIdentity });
+      if (!legacy) return receipt("identityMismatch", "持久化传输目标不匹配");
     }
+    if (method === "sync.serverToServerFpsync") {
+      source = directSyncTarget(identity.source, "旧传输来源", true);
+      destination = directSyncTarget(identity.destination, "旧传输目标", true);
+    }
+    const retryTargets = method === "sync.serverToServerFpsync" ? [source, destination]
+      : identity.projectBinding ? [resolveProjectBoundUpload(identity.localPath, { ...identity, server: identity.server || identity.source })] : [];
+    await Promise.all(retryTargets.filter(target => target.sshBinding).map(target => assertBoundSshIdentity(target.sshBinding)));
   } catch { return receipt("identityMismatch", "无法证明旧传输的来源和目标"); }
   const commitExitProof = async (kind, proofs) => {
     if (hasLocalWork() || transferOperationLedger.get(operationId) !== row) throw new Error("TRANSFER_IDENTITY_CHANGED");
@@ -5355,15 +5460,17 @@ async function reconcileTransferOperationCore(params) {
       await persistTransferOperationLedger();
       row.persisted = true;
       row.outcomeUnknown = false;
-      return receipt("settled");
     } catch {
       row.status = "outcomeUnknown"; row.settledAt = ""; row.persisted = false; row.outcomeUnknown = true; row.recovery = undefined;
       await persistTransferOperationLedger().catch(() => undefined);
       throw new Error("EXIT_RECEIPT_PERSISTENCE_FAILED");
     }
+    try { await releaseVerifiedKeys(); } catch (error) { return receipt("outcomeUnknown", "退出已核实，资源登记仍待结算：" + String(error?.message || error)); }
+    return receipt("settled");
   };
   if (READ_ONLY_SETTLEMENT_METHODS.includes(method)) {
     if (row.remoteMutation !== false) return receipt("outcomeUnknown", "旧请求无法确认为只读下载，保留退出保护");
+    if (row.resourceLeaseKeys?.length) return receipt("outcomeUnknown", "本地退出不能证明远端读取已结束，保留目标范围");
     // This protocol only reads remote files. After the old local owner and all
     // transports have exited, there is no remote writer or local file handle to unlock.
     const signal = currentApiRequestContext()?.signal;
@@ -5384,7 +5491,8 @@ async function reconcileTransferOperationCore(params) {
     handle = transferRecoveryTestHooks?.acquire
       ? await transferRecoveryTestHooks.acquire(resources)
       : await hostOperationLease.acquire({ pluginId: "simple-local.simple-sftp", workspaceUri: "file://" + destination.remotePath,
-        hostProjectPath: destination.remotePath, actionType: "transfer-reconcile", actionLabel: "核实旧传输退出", resources });
+        hostProjectPath: destination.remotePath, actionType: "transfer-reconcile", actionLabel: "核实旧传输退出", resources,
+        settlementKeys: row.resourceLeaseKeys || [] });
     await handle.assertHeld();
     const localProof = transferRecoveryTestHooks?.localProof || localTransferExitProof;
     await localProof(row.operationInstanceId, row.operationInstanceId === currentTransferApiInstanceId());
@@ -5436,8 +5544,14 @@ function uploadProgressCancellable(options = {}) {
 
 function runUploadWithProgress(options, title, operation) {
   const execute = async (progress, token) => {
+    const parent = transferContext.getStore();
     const controller = createTransferController({ id: nextTransferId(title), operation: title, localPath: options.localPath || "", remotePath: options.sftp?.remotePath || "", host: options.sftp?.host || "", observeOnlyIdle: true });
-    controller.operationId = options._operationId || transferContext.getStore()?.operationId || controller.id;
+    controller.operationId = options._operationId || parent?.operationId || controller.id;
+    controller.taskObservationRequired = options._taskObservationRequired === true || parent?.taskObservationRequired === true;
+    controller.codeTakeoverKeys = parent?.codeTakeoverKeys;
+    controller.codeTakeoverOwners = parent?.codeTakeoverOwners;
+    controller.resourceOrigin = parent?.resourceOrigin || (options.sftp ? { localPath: options.localPath || "", host: options.sftp.host,
+      port: options.sftp.port, remotePath: options.sftp.remotePath, username: options.sftp.username || "" } : undefined);
     const stalled = controller.onProgress?.(snapshot => { if (snapshot.stalled) progress?.report?.({ message: "暂未观察到新增写入，仍在查询实际文件；可手动取消" }); });
     const cancellation = token?.onCancellationRequested?.(() => controller.cancel("用户取消"));
     try {
@@ -6158,6 +6272,15 @@ function createLocalApiMethods() {
       if (!id && !operationId) throw new Error("缺少 transferId 或 operationId。");
       const reason = String(params.reason || "用户通过 API 取消");
       let operation = operationId ? transferOperationLedger.get(operationId) : undefined;
+      if (params.consumerRoot !== undefined && operation) {
+        const savedRoot = operation.origin?.localPath || operation.origin?.consumerRoot || operation.recoveryContext?.params?.projectBinding?.localRoot
+          || operation.recoveryContext?.params?.consumerRoot || operation.recoveryContext?.params?.localPath;
+        const normalize = value => process.platform === "win32" ? path.win32.normalize(String(value || "")).toLowerCase() : path.resolve(String(value || ""));
+        if (!savedRoot || !params.consumerRoot)
+          return { ok: true, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
+        if (normalize(savedRoot) !== normalize(params.consumerRoot))
+          return { ok: true, operationId, cancelled: false, status: "identityMismatch", settled: false, instanceId: currentTransferApiInstanceId() };
+      }
       const selectedTransfer = id ? activeTransfers.get(id) : undefined;
       const selectedTransferOperationId = selectedTransfer?.operationId;
       const transferOperation = selectedTransfer?.operationId ? transferOperationLedger.get(selectedTransfer.operationId) : undefined;
@@ -6175,7 +6298,7 @@ function createLocalApiMethods() {
         if (id && (activeTransfers.get(id) !== selectedTransfer || selectedTransfer.operationId !== selectedTransferOperationId))
           return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
         operation = transferOperationLedger.get(operationId);
-        if (operation === settledOperation && operation.status === "settled" && operation.persisted)
+        if (operation === settledOperation && operation.status === "settled" && operation.persisted && !operation.resourceLeaseKeys?.length)
           return { ok: true, transferId: id, operationId, cancelled: true, status: "settled", settled: true, operationInstanceId: operation.operationInstanceId, instanceId: currentTransferApiInstanceId() };
         return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, operationInstanceId: operation?.operationInstanceId || "", instanceId: currentTransferApiInstanceId() };
       }
@@ -6280,6 +6403,11 @@ function createLocalApiMethods() {
       });
       return result;
     },
+    "downloadScope.read": async (params = {}) => {
+      const localPath = String(params.localPath || "").trim();
+      const sftp = apiTransferSftp(params);
+      return { ok: true, scope: readTargetDownloadScope(localPath, params, sftp, params.required === true) || normalizeDownloadScope({ paths: [] }) };
+    },
     "confirmations.reset": async (params = {}) => {
       requireApiConfirmation(params, {
         method: "confirmations.reset",
@@ -6337,22 +6465,29 @@ function createLocalApiMethods() {
       // It needs writer settlement/cancellation receipts, unlike pure metadata.
       const metadataRead = (READ_ONLY_SETTLEMENT_METHODS.includes(name) && (name !== "sync.downloadMappedPaths" || params.memoryOnly === true))
         || ["sync.projectTreeState", "sync.planLogPaths", "remote.listDirs"].includes(name) || cleanupRequest;
-      let origin = { method: name };
+      let origin = { method: name, ...(params.localPath || params.localBase || params.consumerRoot
+        ? { consumerRoot: String(params.consumerRoot || params.localPath || params.localBase) } : {}) };
       let expectedUploadTarget;
       if (name === "upload.workspace" && params.localPath) {
         const localPath = resolveLocalWorkspacePath(params.localPath, "上传工作区");
         const target = resolveUploadSftp(localPath, params);
         expectedUploadTarget = target;
         origin = { method: name, kind: params._codeSyncOrigin === "simpleexperiment" ? "simpleexperiment-code" : "workspace-upload", targetId: String(params.targetId || ""),
-          localPath, host: String(target.host || ""), port: target.port, remotePath: String(target.remotePath || ""),
-          ...(target.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding,
+          localPath, host: String(target.host || ""), port: target.port, remotePath: String(target.remotePath || ""), username: target.username || "",
+          ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding,
             taskObservationSocket: target.taskObservationSocket } : {}) };
       } else if (!metadataRead && ["sync.serverToServer", "sync.serverToServerBatch", "sync.serverToServerFpsync"].includes(name) && params.source && params.destination) {
-        origin = { method: name, targets: [directSyncTarget(params.source, "来源"), directSyncTarget(params.destination, "目标")]
-          .map(({ host, port, remotePath, projectBoundTarget, username, sshBinding, taskObservationSocket }) => ({ host, port, remotePath,
-            ...(projectBoundTarget ? { projectBoundTarget, username, sshBinding, taskObservationSocket } : {}) })),
+        origin = { method: name, targets: [directSyncTarget(params.source, "来源", true), directSyncTarget(params.destination, "目标", true)]
+          .map(({ host, port, remotePath, projectBoundTarget, username, sshBinding, taskObservationSocket }, index) => ({ host, port, remotePath, username: username || "",
+            ...(String((index ? params.destination : params.source).id || "") ? { id: String((index ? params.destination : params.source).id) } : {}),
+            ...(projectBoundTarget ? { projectBoundTarget, sshBinding, taskObservationSocket } : {}) })),
           ...(params.consumerRoot || params.projectBinding?.localRoot || params.localPath
             ? { consumerRoot: String(params.consumerRoot || params.projectBinding?.localRoot || params.localPath) } : {}) };
+      } else if (!cleanupRequest && (params.server || params.source)?.host && (params.server || params.source)?.remotePath) {
+        const target = params.server || params.source;
+        origin = { ...origin, targets: [{ host: target.host, port: target.port || target.sshPort || 22, remotePath: target.remotePath, username: target.username || target.user || "",
+          ...(target.id ? { id: String(target.id) } : {}),
+          ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding } : {}) }] };
       }
       if (params._taskObservationRequired === true) origin.taskObservationRequired = true;
       const codeTakeover = name === "upload.workspace" ? validatedCodeTakeover(params, origin) : { ids: [], keys: [], owners: [] };
@@ -6768,7 +6903,7 @@ async function readRemoteHandoffMarker(sftp, markerName) {
   throw new Error(`无法判定远端交接标记状态：${markerPath}`);
 }
 
-async function writeRemoteHandoffMarker(sftp, markerName, marker) {
+async function writeRemoteHandoffMarker(sftp, markerName, marker, options = {}) {
   const markerPath = getRemoteMarkerPath(sftp.remotePath, markerName);
   const json = `${JSON.stringify(marker, null, 2)}\n`;
   const steps = [];
@@ -6781,7 +6916,16 @@ async function writeRemoteHandoffMarker(sftp, markerName, marker) {
   const quotedMarker = shellQuote(markerPath);
   steps.push(`{ if [ -L ${quotedMarker} ]; then exit 66; fi; printf %s ${shellQuote(json)} > ${quotedMarker}; }`);
   const command = steps.join(" && ");
-  await withFileResourceLease("写入交接标记", sftp.remotePath, [markerPath], remoteResourceServer(sftp), () => runSsh(sftp, command, 15000));
+  return withFileResourceLeases([fileResourceInput("写入交接标记", sftp.remotePath, [markerPath], remoteResourceServer(sftp))], async () => {
+    if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+    currentApiRequestContext()?.signal?.throwIfAborted();
+    currentApiRequestContext()?.assertCurrent?.();
+    const relative = path.posix.relative(sftp.remotePath, markerPath);
+    const guard = currentRemoteTransferGuard(sftp, [relative], command, options._taskObservationRequired === true);
+    return runRemoteBatchSsh(sftp, guard.command, [], 15000,
+      { stdinData: guard.header, remoteMutation: true, stage: "写入交接标记" }).then(() =>
+        transferOperationLedger.get(String(transferContext.getStore()?.operationId || ""))?.taskObservation);
+  }, { localPath: options.localPath, host: sftp.host, port: sftp.port, remotePath: sftp.remotePath, username: sftp.username || "" });
 }
 
 
@@ -7567,7 +7711,7 @@ async function uploadAllLocalToRemoteCore({ localPath, sftp, writeState = true, 
   if (!uploadPlan.fileCount) {
     throw new Error("没有要上传的文件；所有文件都被忽略规则排除。");
   }
-  const stats = await runUploadWithProgress(options, `上传全部本地文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
+  const stats = await runUploadWithProgress({ ...options, localPath, sftp }, `上传全部本地文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
       localPath,
       sftp,
       uploadPlan,
@@ -8854,11 +8998,16 @@ async function downloadRemoteToLocalCore({ localPath, sftp, downloadScope }) {
 }
 
 function runRemoteTarExtract(options) {
-  return withFileResourceLease("批量下载", options.localPath, options.downloadScope?.paths || [], "local",
-    () => runRemoteTarExtractCore(options));
+  return withFileResourceLeases([fileResourceInput("批量下载", options.localPath, options.downloadScope?.paths || [], "local"),
+    fileResourceInput("批量下载", options.sftp.remotePath, options.downloadScope?.paths || [], remoteResourceServer(options.sftp), "read")],
+    () => runRemoteTarExtractCore(options), { localPath: options.localPath, host: options.sftp.host, port: options.sftp.port,
+      remotePath: options.sftp.remotePath, username: options.sftp.username || "" });
 }
-function runRemoteTarExtractCore({ localPath, sftp, downloadScope, timeoutMs, token, transferId, progress }) {
+async function runRemoteTarExtractCore({ localPath, sftp, downloadScope, timeoutMs, token, transferId, progress }) {
   const remoteCommand = createRemoteTarCommand(sftp, downloadScope);
+  if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+  currentApiRequestContext()?.signal?.throwIfAborted();
+  currentApiRequestContext()?.assertCurrent?.();
   return new Promise((resolve, reject) => {
     const controller = createTransferController({
       id: transferId || nextTransferId("远端到本地同步"),

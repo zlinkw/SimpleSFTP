@@ -25,7 +25,7 @@ function fixture(contents) {
     DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB: 1024, DEFAULT_HANDOFF_MARKER: 'marker',
     toPosixPath: value => value.replace(/\\/g, '/'), getPrimaryWorkspaceFolder: () => ({}), getWorkspaceRoot: () => '/project',
     resolveUploadSftp: () => sftp, readSftpConfig: () => sftp,
-    confirmTransferPath: async () => state.calls.push('confirm'),
+    confirmTransferPath: async () => { state.calls.push('confirm'); state.afterConfirm?.(); },
     readRemoteHandoffMarker: async () => { state.calls.push('marker'); return null; },
     downloadRemoteToLocal: async ({ downloadScope }) => { state.calls.push('download'); state.scope = downloadScope; },
     assertSafeScopedLocalPaths: () => state.calls.push('paths'), writeLocalSessionRecord: () => {}, writeUploadState: () => {},
@@ -52,6 +52,14 @@ test('strict saved scope preserves selected paths, filters, size and explicit pr
     assert.deepEqual(f.state.calls, ['confirm', 'marker', 'download']);
     assert.deepEqual(JSON.parse(JSON.stringify(f.state.scope)), { paths, extensions: ['.csv'], maxFileSizeMB: 64 });
   }
+});
+
+test('reviewed download scope changes stop before remote observation', async () => {
+  const scope={paths:['experiments/results'],extensions:['.csv'],maxFileSizeMB:64};
+  const f=fixture(JSON.stringify({a:scope}));
+  f.state.afterConfirm=()=>{f.state.contents=JSON.stringify({a:{...scope,paths:['other']}})};
+  await assert.rejects(f.syncFromRemoteCore({...params,expectedDownloadScope:scope}),/范围发生变化/);
+  assert.deepEqual(f.state.calls,['confirm']);
 });
 
 test('ordinary UI and API default or explicit path behavior is retained', async () => {

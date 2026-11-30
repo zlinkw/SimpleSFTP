@@ -130,3 +130,36 @@ test('active legacy global lease blocks upgrade and is preserved byte-for-byte',
   fs.writeFileSync(f.leasePath,text,'utf8');await assert.rejects(f.manager('new').acquire(f.input()),/重新加载.*窗口/);
   assert.equal(fs.readFileSync(f.leasePath,'utf8'),text);
 });
+
+test('read-only absence observation finds overlapping pending cleanup without treating transfers as cleanup',async()=>{
+  const f=fixture(), owner=f.manager('cleanup-owner'), observer=f.manager('observer');
+  assert.deepEqual(await observer.observePendingCleanups([f.input('D:/project/output')]),[false]);
+  assert.equal(fs.existsSync(observer.directory),false,'read-only observation must not create the registry');
+  await owner.reservePendingCleanup('operation:0',f.input('D:/project/output'));
+  await owner.reservePendingTransfer('transfer:1',f.input('D:/project/other'));
+  assert.deepEqual(await observer.observePendingCleanups([f.input('D:/project/output/file'),f.input('D:/project/other')]),[true,false]);
+  assert.deepEqual(await observer.observePendingCleanups([f.input('D:/project/output/file')],true),[['operation:0']]);
+  const pendingFile=path.join(observer.directory,require('node:crypto').createHash('sha256').update('cleanup:operation:0').digest('hex')+'.json');
+  const pending=JSON.parse(fs.readFileSync(pendingFile,'utf8'));
+  fs.writeFileSync(pendingFile,JSON.stringify({...pending,leases:[]}),{encoding:'utf8'});
+  assert.deepEqual(await observer.observePendingCleanups([f.input('D:/project/output/file')]),[true],
+    'a newer ownership declaration cannot be hidden by an older main slot');
+  fs.writeFileSync(pendingFile+'.ownership','{',{encoding:'utf8'});
+  await assert.rejects(observer.observePendingCleanups([f.input('D:/project/output')]),error=>error.code==='RESOURCE_LEASE_OWNER_UNKNOWN');
+  fs.writeFileSync(pendingFile+'.ownership',JSON.stringify(pending),{encoding:'utf8'});
+  fs.writeFileSync(pendingFile,JSON.stringify(pending),{encoding:'utf8'});
+  await owner.resolvePendingCleanup('operation:0');
+  assert.deepEqual(await observer.observePendingCleanups([f.input('D:/project/output')]),[false]);
+  fs.writeFileSync(path.join(observer.directory,'a'.repeat(64)+'.json'),'{',{encoding:'utf8'});
+  await assert.rejects(observer.observePendingCleanups([f.input('D:/project/output')]),error=>error.code==='RESOURCE_LEASE_OWNER_UNKNOWN');
+});
+
+test('confirmed path deletion ignores transfer reservations but keeps cleanup execution fencing',async()=>{
+  const f=fixture(), owner=f.manager('transfer-owner'), deletion=f.manager('confirmed-delete');
+  const key='transfer:op:12345678-1234-4123-8123-123456789abc';
+  await owner.reservePendingTransfer(key,f.input('D:/project/output'));
+  await deletion.reservePendingCleanup('delete:batch',{...f.input('D:/project/output'),confirmedPaths:true});
+  await assert.rejects(deletion.reservePendingCleanup('second:batch',{...f.input('D:/project/output'),confirmedPaths:true}),HostOperationLeaseConflictError);
+  await deletion.resolvePendingCleanup('delete:batch');
+  await owner.resolvePendingTransfer(key,'op');
+});

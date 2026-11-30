@@ -24,11 +24,11 @@ function fixture() {
     getWorkspaceRoot: () => state.workspace,
     readSftpConfig: () => state.config,
     firstNonEmpty: (...values) => values.find(Boolean) || '',
-    sharedServerForOptions: () => ({}), normalizeSshPort: value => Number(value) || 22,
+    sharedServerForOptions: () => ({}), registeredTaskRoot: () => '', registeredTaskRoots: () => [], normalizeSshPort: value => Number(value) || 22,
     mergeIgnorePatterns: () => [], DEFAULT_IGNORES: [], FIXED_IGNORES: [], resolvedConnectTimeoutSeconds: () => 30,
     confirmTransferPath: async ({ sftp }) => { state.calls.push(['confirm', sftp.host]); await state.onConfirm?.(); },
     uploadAllLocalToRemote: async ({ sftp }) => { state.calls.push(['upload', sftp.host]); await state.onUpload?.(); },
-    writeRemoteHandoffMarker: async (sftp, _name, marker) => state.calls.push(['marker', sftp.host, marker.uploadRequested]),
+    writeRemoteHandoffMarker: async (sftp, _name, marker) => { state.calls.push(['marker', sftp.host, marker.uploadRequested]); },
     writeLocalSessionRecord: () => {}, getDeviceName: () => 'fixture',
     vscode: { workspace: { getConfiguration: () => ({ get: () => 'marker' }) }, window: {
       showInformationMessage: async () => state.choice, showErrorMessage: () => {},
@@ -50,10 +50,21 @@ test('handoff keeps explicit target through confirmation, upload and marker', as
   await assert.rejects(f.markHandoffReadyCore({ localPath: '/project', sftpHost: 'worker-a', apiMode: true }), /目标不完整/);
 });
 
+test('an explicitly empty SSH user does not inherit the workspace account',()=>{
+  const f=fixture();
+  const target=f.resolveHandoffTarget('/project',{server:{host:'worker-a',username:'',remotePath:'/a'}});
+  assert.equal(target.host,'worker-a');assert.equal(target.username,'');
+  assert.equal(f.resolveHandoffTarget('/project',{server:{source:'simple-experiment',host:'worker-a',remotePath:'/a'}}).username,'');
+});
+
 test('handoff preserves API marker-only and the three UI choices', async () => {
   const api = fixture();
   assert.equal((await api.markHandoffReadyCore({ localPath: '/project', apiMode: true })).uploadRequested, false);
   assert.deepEqual(api.state.calls, [['confirm', 'worker-b'], ['marker', 'worker-b', false]]);
+  const observed = fixture();
+  observed.context.uploadAllLocalToRemote = async () => ({ taskObservation: 'unavailable' });
+  observed.context.writeRemoteHandoffMarker = async () => 'checked';
+  assert.equal((await observed.markHandoffReadyCore({ localPath: '/project', server: observed.a, apiMode: true, upload: true })).taskObservation, 'unavailable');
   for (const [choice, expected] of [['上传全部并标记', ['confirm', 'upload', 'marker']], ['仅标记', ['confirm', 'marker']], ['取消', ['confirm']]]) {
     const f = fixture(); f.state.choice = choice;
     await f.markHandoffReadyCore({ localPath: '/project' });

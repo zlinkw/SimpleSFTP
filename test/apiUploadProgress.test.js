@@ -29,7 +29,7 @@ function createRunner() {
   };
   vm.createContext(sandbox);
   vm.runInContext(`${source.slice(start, end)}\nthis.run = runUploadWithProgress;`, sandbox);
-  return { run: sandbox.run, get progressCalls() { return progressCalls; } };
+  return { run: sandbox.run, context: sandbox.transferContext, get progressCalls() { return progressCalls; } };
 }
 
 test("API upload resolves without waiting for VS Code notification lifecycle", async () => {
@@ -122,4 +122,17 @@ test("SSH spawn errors settle uploads even if killing the child throws", async (
   assert.equal(disposed, false);
   child.emit("close", null, "SIGTERM");
   assert.equal(disposed, true);
+});
+
+test("nested upload retains the original operation's scoped takeover and observation requirements", async () => {
+  const runner = createRunner();
+  const parent = { operationId: "old-scope", taskObservationRequired: true,
+    codeTakeoverKeys: ["lease"], codeTakeoverOwners: [{ operationId: "old", instanceId: "instance" }] };
+  await runner.context.run(parent, () => runner.run({ apiMode: true }, "upload", async () => {
+    const child = runner.context.getStore();
+    assert.equal(child.operationId, parent.operationId);
+    assert.equal(child.taskObservationRequired, true);
+    assert.equal(child.codeTakeoverKeys, parent.codeTakeoverKeys);
+    assert.equal(child.codeTakeoverOwners, parent.codeTakeoverOwners);
+  }));
 });

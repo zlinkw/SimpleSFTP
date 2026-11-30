@@ -338,11 +338,11 @@ class ResourceOperationLeaseManager {
         }));
         return rows.filter((row) => row !== undefined);
     }
-    async observePendingCleanups(inputs) {
+    async observePendingCleanups(inputs, includeKeys = false) {
         const targets = await Promise.all(inputs.map(input => Promise.all(input.resources.map(canonicalResourceTarget))));
         let names;
         try { names = await fs.readdir(this.directory); }
-        catch (error) { if (error.code === "ENOENT") return inputs.map(() => false); throw error; }
+        catch (error) { if (error.code === "ENOENT") return inputs.map(() => includeKeys ? [] : false); throw error; }
         const slots = names.filter(name => /^[a-f0-9]{64}[.]json(?:[.]ownership)?$/.test(name))
             .map(name => name.replace(/[.]ownership$/, ""));
         const rows = await Promise.all([...new Set(slots)].map(async name => {
@@ -361,8 +361,11 @@ class ResourceOperationLeaseManager {
                 + "；备用登记：" + String(fallback.message || fallback)), { code: "RESOURCE_LEASE_OWNER_UNKNOWN" });
         }));
         const snapshots = rows.flat();
-        return targets.map(target => snapshots.some(row => row.leases.some(lease => lease.pendingCleanup === true
-            && resourceTargetsConflict(target, lease.resources, false))));
+        return targets.map(target => {
+            const keys = [...new Set(snapshots.flatMap(row => row.leases.filter(lease => lease.pendingCleanup === true
+                && resourceTargetsConflict(target, lease.resources, false)).map(lease => lease.leaseId)))];
+            return includeKeys ? keys : keys.length > 0;
+        });
     }
     async legacyGuard(existingOperation = false) {
         try {
@@ -495,6 +498,7 @@ class ResourceOperationLeaseManager {
                 throw Object.assign(new Error("清理请求仍在执行或结果未知，不能重复执行。"), { code: "RESOURCE_CONFLICT" });
             const parents = contexts.getStore() || [];
             for (const row of rows) for (const lease of row.leases) {
+                if (kind === "cleanup" && input.confirmedPaths === true && lease.pendingCleanup !== true) continue;
                 if (kind === "transfer" && parents.some(parent => parent.leaseId === lease.leaseId && parent.resourceFile === lease.resourceFile)) continue;
                 if (kind === "transfer" && allowsTransferConflict(input, lease)) continue;
                 if ((lease.pendingCleanup === true || lease.pendingTransfer === true || (lease.strictLedger === true || Date.parse(lease.expiresAt) > this.now()) && this.ownerAlive(lease, lease.strictLedger === true)) && resourceTargetsConflict(targets, lease.resources, lease.pendingTransfer === true && sameLeaseProject(input, lease))) {

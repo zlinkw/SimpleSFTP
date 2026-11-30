@@ -21,7 +21,8 @@ function downloadFixture(options = {}) {
   const retryParams = { localPath: "C:/projects/example", server: { id: "source", host: "source-host", username: "tester", port: 2222, remotePath: "/projects/example" } };
   const requestKey = clientRequestKey(downloadMethod, retryParams), order = [];
   const values = new Map([[ledgerKey, [{ operationId: "old-download", operationInstanceId: originalInstanceId, status: "outcomeUnknown",
-    startedAt: new Date().toISOString(), remoteMutation: options.remoteMutation === true, requestKey }]]]);
+    startedAt: new Date().toISOString(), remoteMutation: options.remoteMutation === true, requestKey,
+    ...(options.origin ? { origin: options.origin } : {}) }]]]);
   const globalState = { get: (name, fallback) => values.get(name) || fallback,
     async update(name, value) { if (options.failPersistence) throw Error("disk locked"); values.set(name, structuredClone(value)); } };
   __test.setTransferSettlementTestContext({ globalState, instanceId: "456:new", recoveryHooks: {
@@ -106,12 +107,15 @@ test("legacy inventory reconciles while a different Worker inventory continues i
 function fixture(options = {}) {
   const values = new Map([[ledgerKey, options.noLegacy ? [] : [{ operationId: "legacy-op", operationInstanceId: "123:old", status: "outcomeUnknown",
     startedAt: new Date().toISOString(), reason: "process closed without authoritative remote exit status (SIGTERM)",
-    remoteMutation: true, requestKey: key }]]]);
+    remoteMutation: true, requestKey: key, ...(options.resourceLeaseKeys ? { resourceLeaseKeys: options.resourceLeaseKeys } : {}),
+    ...(options.settled ? {status:'settled',persisted:true,requestDone:true,recoveryContext:{method,params:retryIdentity(params)},
+      recovery:{kind:'verified-writer-exit',proofs:[{inspectedProcesses:0,inspectedLocks:0},{inspectedProcesses:0,inspectedLocks:0}]}} : {}) }]]]);
   const order = [];
   const globalState = { get: (name, fallback) => values.get(name) || fallback,
     async update(name, value) { if (options.failPersistence) throw Error("disk locked"); await options.onWrite?.(); values.set(name, structuredClone(value)); } };
   __test.setTransferSettlementTestContext({ globalState, instanceId: "456:new", recoveryHooks: {
     async localProof() { order.push("local"); if (options.localBusy) throw Error("LOCAL_TRANSFER_OR_OWNER_STILL_ACTIVE"); },
+    async resolvePendingTransfer(key, operationId) { order.push('settle:'+key); if(options.releaseFailure) throw Error('release failed'); assert.equal(operationId,'legacy-op'); },
     async acquire(resources) {
       order.push("lease"); assert.equal(resources.length, 2); assert.equal(resources[0].target, params.source.remotePath);
       return { async assertHeld() { if (options.leaseLost) throw Error("LEASE_LOST"); }, async release() { order.push("release"); } };
@@ -358,4 +362,31 @@ test("read-only remote census and stage-lock recovery safety gates", () => {
   const result = spawnSync("python", ["-B", "-X", "utf8", "test/transfer_settlement_probe_test.py"],
     { cwd: require("node:path").join(__dirname, ".."), encoding: "utf8", timeout: 10000, windowsHide: true });
   assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
+});
+
+test("reconciliation refuses a different consuming project before any observation", async () => {
+  const f = downloadFixture({ origin: { localPath: "C:/projects/example" } });
+  const result = await f.reconcile({ consumerRoot: "C:/projects/other" });
+  assert.equal(result.status, "identityMismatch");
+  assert.deepEqual(f.order, []);
+  assert.equal(f.values.get(ledgerKey)[0].status, "outcomeUnknown");
+});
+
+test("verified transfer exit releases only its original resource registrations", async () => {
+  const key='transfer:legacy-op:12345678-1234-4123-8123-123456789abc';
+  const settled=fixture({resourceLeaseKeys:[key],settled:true});
+  for(const mismatch of [{requestKey:'wrong'}, {retryMethod:'sync.other'},
+    {retryParams:{...params,destination:{...params.destination,host:'different'}}}]) {
+    assert.equal((await settled.reconcile(mismatch)).status,'identityMismatch');
+    assert.deepEqual(settled.order,[]);assert.deepEqual(settled.values.get(ledgerKey)[0].resourceLeaseKeys,[key]);
+  }
+  assert.equal((await settled.reconcile()).settled,true);assert.deepEqual(settled.order,['settle:'+key]);
+  const f=fixture({resourceLeaseKeys:[key]});
+  const result=await f.reconcile();
+  assert.equal(result.settled,true);assert.ok(f.order.includes('settle:'+key));
+  const row=f.values.get(ledgerKey).find(item=>item.operationId==='legacy-op');
+  assert.deepEqual(row.resourceLeaseKeys,[]);assert.equal(row.recovery.kind,'verified-writer-exit');
+  const failed=fixture({resourceLeaseKeys:[key],releaseFailure:true});
+  assert.equal((await failed.reconcile()).status,'outcomeUnknown');
+  assert.deepEqual(failed.values.get(ledgerKey)[0].resourceLeaseKeys,[key]);
 });
