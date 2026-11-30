@@ -4,7 +4,7 @@ const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
 
 function validateAgentRequest(params) {
-  if (!['inspect','ensure','stop','restart','migrate'].includes(params.action)) throw new Error('AGENT_ACTION_INVALID');
+  if (!['inspect','inspectWindow','ensure','stop','restart','migrate'].includes(params.action)) throw new Error('AGENT_ACTION_INVALID');
   for (const key of ['projectDir','installDir', ...['stateDir','workerStateDir'].filter(key => params[key] !== undefined && params[key] !== '')]) {
     const value = params[key];
     if (typeof value !== 'string' || !value.startsWith('/') || value === '/' || /[\r\n\0*?]/.test(value) || value.split('/').includes('..')) throw new Error('AGENT_PATH_INVALID: '+key);
@@ -13,13 +13,17 @@ function validateAgentRequest(params) {
   if (!Number.isInteger(params.port) || params.port < 1 || params.port > 65535) throw new Error('AGENT_BIND_INVALID');
   if (params.tmuxSession && !/^[a-z0-9][a-z0-9._-]{0,127}-agent$/.test(params.tmuxSession) || params.tmuxWindow && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(params.tmuxWindow)) throw new Error('AGENT_TMUX_TARGET_INVALID');
   if (params.action === 'migrate' && !/^[a-f0-9]{64}$/.test(params.migrationDigest||'')) throw new Error('AGENT_MIGRATION_CONFIRM_REQUIRED');
+  if (params.expectedWindow && (!['stop','restart'].includes(params.action) || !/^@[0-9]+$/.test(params.expectedWindow.windowId || '') ||
+      !/^[0-9]+$/.test(params.expectedWindow.server || '') || !/^[a-z0-9][a-z0-9._-]{0,127}-agent$/.test(params.expectedWindow.session || '') ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(params.expectedWindow.windowName || ''))) throw new Error('AGENT_TMUX_TARGET_INVALID');
+  if (params.expectWindowAbsent !== undefined && (params.expectWindowAbsent !== true || !['ensure','restart'].includes(params.action) || params.expectedWindow)) throw new Error('AGENT_TMUX_TARGET_INVALID');
   if (['ensure','restart'].includes(params.action) && (!params.expectedVersion || !['cluster_agent.py','cluster_scheduler.py'].every(name=>/^[a-f0-9]{64}$/.test(params.files?.[name]||'')))) throw new Error('AGENT_RUNTIME_PROOF_REQUIRED');
 }
 
 function agentPayload(params) {
   validateAgentRequest(params);
   // Fixed allowlist: no caller-supplied program, command, cwd, signal or environment.
-  return Object.fromEntries(['action','projectDir','installDir','stateDir','workerStateDir','mode','workerId','host','port','condaEnv','expectedVersion','files','sessionPrefix','tmuxSession','tmuxWindow','agentToken','migrationDigest'].map(key=>[key,params[key]]));
+  return Object.fromEntries(['action','projectDir','installDir','stateDir','workerStateDir','mode','workerId','host','port','condaEnv','expectedVersion','files','sessionPrefix','tmuxSession','tmuxWindow','agentToken','migrationDigest','expectedWindow','expectWindowAbsent'].map(key=>[key,params[key]]));
 }
 
 function agentRemoteCommand() {

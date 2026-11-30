@@ -1,6 +1,11 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {agentPayload,agentRemoteCommand}=require('../agent-lifecycle');
+const path=require('node:path'),{spawnSync}=require('node:child_process');
+test('lifecycle rejects unverified windows and authenticates non-loopback launches before closing',()=>{
+ const proc=spawnSync('python',['-B','-X','utf8',path.join(__dirname,'agentLifecycleBoundary.fixture.py'),path.join(__dirname,'../agent-lifecycle.py')],{encoding:'utf8',windowsHide:true,timeout:10000});
+ assert.equal(proc.status,0,proc.stderr||proc.stdout||String(proc.error));assert.equal(JSON.parse(proc.stdout).ok,true);
+});
 test('restricted lifecycle transport allows no caller commands/env and preserves custom ports',()=>{
  const p=agentPayload({action:'inspect',projectDir:'/srv/project',installDir:'/srv/agent',mode:'worker_telemetry',workerId:'worker',host:'127.0.0.2',port:23065,command:'kill all',env:{SECRET:'do not send'}});
  assert.equal(p.port,23065);assert.ok(!('command'in p));assert.ok(!('env'in p));
@@ -37,6 +42,10 @@ test('restricted lifecycle transport allows no caller commands/env and preserves
  assert.throws(()=>agentPayload({...p,tmuxWindow:'*'}),/AGENT_TMUX_TARGET_INVALID/);
  const roots=agentPayload({...p,stateDir:'/srv/project/control',workerStateDir:'/srv/machine'});
  assert.equal(roots.stateDir,'/srv/project/control');assert.equal(roots.workerStateDir,'/srv/machine');
+ const selected={server:'31',session:'configured-worker-agent',windowId:'@12',windowName:'agent'};
+ assert.deepEqual(agentPayload({...p,action:'stop',expectedWindow:selected}).expectedWindow,selected);
+ assert.throws(()=>agentPayload({...p,action:'stop',expectedWindow:{...selected,windowId:'*'}}),/AGENT_TMUX_TARGET_INVALID/);
+ assert.equal(agentPayload({...p,action:'inspectWindow'}).action,'inspectWindow');
  assert.throws(()=>agentPayload({...p,stateDir:'relative'}),/AGENT_PATH_INVALID/);
  assert.throws(()=>agentPayload({...p,workerStateDir:'/srv/../machine'}),/AGENT_PATH_INVALID/);
 });

@@ -82,12 +82,15 @@ def lifecycle_contract(params):
     worker = str(params.get("workerId") or "")
     if mode != "worker_telemetry" or not worker:
         raise AgentLifecycleError("AGENT_IDENTITY_REQUIRED")
-    host = str(params.get("host") or "")
-    if host not in ("localhost", "127.0.0.1", "::1"):
+    host = str(params.get("host") or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not re.fullmatch(r"[A-Za-z0-9._:%-]{1,253}", host):
+        raise AgentLifecycleError("AGENT_BIND_INVALID", host)
+    if ":" in host:
         import ipaddress
         try:
-            if not ipaddress.ip_address(host).is_loopback:
-                raise ValueError()
+            ipaddress.ip_address(host)
         except ValueError:
             raise AgentLifecycleError("AGENT_BIND_INVALID", host)
     port = int(params["port"])
@@ -99,16 +102,28 @@ def lifecycle_contract(params):
             "tokenConfigured": bool(params.get("agentToken"))}
 
 
-def lifecycle_check_owner(contract):
+def lifecycle_check_owner(contract, stopping=False):
     owner = lifecycle_json(os.path.join(contract["stateDir"], "agent.owner.json"))
     if owner:
-        fields = [key for key in contract if key != "condaEnv" and owner.get(key) != contract[key]]
+        mutable = ("condaEnv", "host", "port", "tokenConfigured")
+        fields = [key for key in contract if key not in mutable and owner.get(key) != contract[key]]
         if fields:
             raise AgentLifecycleError("AGENT_STATE_OWNER_CONFLICT", ",".join(fields))
     elif os.path.isdir(contract["stateDir"]) and set(os.listdir(contract["stateDir"])) - {"agent.owner.lock"}:
         # Legacy state has no machine proof. Explicit migration is required; never adopt it.
         raise AgentLifecycleError("AGENT_LEGACY_STATE_UNVERIFIED", contract["stateDir"])
     return owner
+
+
+def lifecycle_require_bind_auth(contract, params):
+    import ipaddress
+    host = contract["host"]
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    if not loopback and not params.get("agentToken"):
+        raise AgentLifecycleError("AGENT_TOKEN_REQUIRED", "非本机监听需要配置 Agent token")
 
 
 def lifecycle_process(pid):
@@ -197,21 +212,52 @@ def lifecycle_tmux_window(params, legacy=False):
     return {}
 
 
+def lifecycle_window_evidence(params, contract):
+    try:
+        owner = lifecycle_check_owner(contract, stopping=True)
+    except AgentLifecycleError as error:
+        if error.code != "AGENT_LEGACY_STATE_UNVERIFIED":
+            raise
+        owner = {}
+    record = lifecycle_json(os.path.join(contract["stateDir"], "agent.process.json"))
+    binding = record.get("tmuxWindow")
+    window = lifecycle_tmux_exact(binding) if binding else lifecycle_tmux_window(params)
+    bound = bool(owner and record.get("tmuxVerified") is True and binding and window and all(binding.get(key) == window.get(key) for key in ("server", "session", "windowId")))
+    return {"window": window, "bound": bound,
+            "reason": "" if bound else "旧状态没有经核实的窗口绑定"}
+
+
+def lifecycle_tmux_exact(expected):
+    if not isinstance(expected, dict) or not re.fullmatch(r"@[0-9]+", str(expected.get("windowId") or "")):
+        raise AgentLifecycleError("AGENT_TMUX_TARGET_INVALID")
+    raw = lifecycle_tmux_run(["list-windows", "-t", "=" + str(expected["session"]), "-F", "#{pid}\t#{session_name}\t#{window_id}\t#{window_name}"], allow_absent=True)
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            raise AgentLifecycleError("AGENT_TMUX_TARGET_INVALID")
+        row = dict(zip(("server", "session", "windowId", "windowName"), parts))
+        if row["windowId"] == expected["windowId"]:
+            if row["server"] != expected.get("server") or row["session"] != expected.get("session"):
+                raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+            return row
+    return {}
+
+
 def lifecycle_close_tmux(params, expected):
     if not expected:
         return {}
-    current = lifecycle_tmux_window(params, legacy=expected["windowName"] != lifecycle_tmux_config(params)["window"])
-    if current != expected:
+    current = lifecycle_tmux_exact(expected)
+    if not current:
         raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
     # Close only the frozen window id, never the session/server or any PID.
     lifecycle_tmux_run(["kill-window", "-t", current["windowId"]])
     deadline = time.monotonic() + 5
-    contract = lifecycle_contract(params)
     while time.monotonic() < deadline:
-        if not lifecycle_health(contract, params.get("agentToken") or ""):
+        ids = lifecycle_tmux_run(["list-windows", "-t", "=" + current["session"], "-F", "#{window_id}"], allow_absent=True).splitlines()
+        if current["windowId"] not in ids:
             return current
         time.sleep(.1)
-    raise AgentLifecycleError("AGENT_TMUX_STOP_UNCONFIRMED", "assigned window closed, Agent still responds")
+    raise AgentLifecycleError("AGENT_TMUX_STOP_UNCONFIRMED", "assigned window still exists")
 
 
 def lifecycle_legacy_proof(contract, params):
@@ -322,11 +368,11 @@ def lifecycle_migrate(params):
 
 
 def lifecycle_health(contract, token=""):
-    host = contract["host"]
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(contract["host"], contract["host"])
     address = "[" + host + "]" if ":" in host else host
     url = "http://" + address + ":" + str(contract["port"]) + "/api/health"
     try:
-        # Ignore login shell proxy variables for the configured loopback endpoint.
+        # Ignore login shell proxy variables for the configured Agent endpoint.
         request = urllib.request.Request(url, headers={"X-Simple-Agent-Token": token} if token else {})
         response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=1)
         data = response.read(65537)
@@ -347,6 +393,11 @@ def lifecycle_verify_running(contract, health, process):
     if differences:
         raise AgentLifecycleError("AGENT_PROCESS_UNVERIFIED", ",".join(differences))
     return instance
+
+
+def lifecycle_verify_launch_binding(record, nonce, launched):
+    if record.get("nonce") != nonce or record.get("tmuxWindow") != launched:
+        raise AgentLifecycleError("AGENT_TMUX_BINDING_UNVERIFIED")
 
 
 def lifecycle_python(contract):
@@ -400,8 +451,15 @@ def lifecycle_service_guard(args, version):
         raise
     identity = dict(contract, pid=os.getpid(), nonce=os.environ.get("SIMPLE_EXPERIMENT_AGENT_NONCE") or uuid.uuid4().hex,
                     version=version, python=os.path.realpath(sys.executable), runtimeFiles=lifecycle_files(contract, {}))
-    lifecycle_save(os.path.join(contract["stateDir"], "agent.process.json"),
-                   {"pid": identity["pid"], "nonce": identity["nonce"], "process": lifecycle_process(identity["pid"])})
+    record = {"pid": identity["pid"], "nonce": identity["nonce"], "process": lifecycle_process(identity["pid"])}
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        raw = lifecycle_tmux_run(["display-message", "-p", "-t", pane, "#{pid}\t#{session_name}\t#{window_id}\t#{window_name}"])
+        parts = raw.split("\t")
+        if len(parts) != 4 or not re.fullmatch(r"@[0-9]+", parts[2]):
+            raise AgentLifecycleError("AGENT_TMUX_TARGET_INVALID")
+        record["tmuxWindow"] = dict(zip(("server", "session", "windowId", "windowName"), parts))
+    lifecycle_save(os.path.join(contract["stateDir"], "agent.process.json"), record)
     return lock, identity
 
 
@@ -442,6 +500,9 @@ def lifecycle_inspect(params):
     health = lifecycle_health(contract, params.get("agentToken") or "")
     window = lifecycle_tmux_window(params)
     if health:
+        other_project = (health.get("agentIdentity") or {}).get("projectDir")
+        if other_project and other_project != contract["projectDir"]:
+            raise AgentLifecycleError("AGENT_ENDPOINT_IN_USE", "该 Agent 端口已被其他项目使用，请配置独立监听端口及 SSH 转发")
         if not window:
             raise AgentLifecycleError("AGENT_TMUX_WINDOW_MISSING", lifecycle_tmux_config(params)["session"])
         lifecycle_verify_running(contract, health, {})
@@ -454,7 +515,12 @@ def lifecycle_inspect(params):
 
 def lifecycle_control(params):
     import fcntl
+    if "agentToken" not in params and os.environ.get("SIMPLE_EXPERIMENT_AGENT_TOKEN"):
+        params = dict(params, agentToken=os.environ["SIMPLE_EXPERIMENT_AGENT_TOKEN"])
     action = params.get("action", "inspect")
+    if action == "inspectWindow":
+        contract = lifecycle_contract(params)
+        return {"ok": True, "contract": contract, **lifecycle_window_evidence(params, contract)}
     if action == "inspect":
         return lifecycle_inspect(params)
     if action == "migrate":
@@ -462,7 +528,10 @@ def lifecycle_control(params):
     if action not in ("ensure", "stop", "restart"):
         raise AgentLifecycleError("AGENT_ACTION_INVALID")
     contract = lifecycle_contract(params)
-    lifecycle_check_owner(contract)
+    if action in ("ensure", "restart"):
+        lifecycle_require_bind_auth(contract, params)
+    if action not in ("stop", "restart"):
+        lifecycle_check_owner(contract)
     os.makedirs(contract["installDir"], exist_ok=True)
     lock_path = os.path.join(contract["installDir"], "agent-control.lock")
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -471,9 +540,41 @@ def lifecycle_control(params):
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise AgentLifecycleError("AGENT_LIFECYCLE_BUSY")
-        before = lifecycle_inspect(params)
+        if params.get("expectWindowAbsent"):
+            evidence = lifecycle_window_evidence(params, contract)
+            if evidence["window"] or lifecycle_tmux_window(params):
+                raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED", "原观察为空，后来出现窗口；请重新确认")
+        if action in ("stop", "restart"):
+            expected = params.get("expectedWindow")
+            if expected:
+                original = lifecycle_tmux_exact(expected)
+                if not original:
+                    if action == "stop":
+                        return {"ok": True, "status": "absent", "closedTmuxWindow": {}, "contract": contract}
+                    raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED", "确认的原窗口已不存在")
+                if original != expected:
+                    raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED", "确认的窗口名称或身份已变化")
+            evidence = lifecycle_window_evidence(params, contract)
+            window = evidence["window"]
+            if expected and window != expected:
+                raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED", "窗口绑定已变化，请重新确认")
+            if window and not evidence["bound"] and expected != window:
+                raise AgentLifecycleError("AGENT_WINDOW_SELECTION_REQUIRED", evidence["reason"])
+            if action == "restart":
+                if not window and lifecycle_tmux_window(params):
+                    raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED", "原窗口不存在，配置位置已有其他窗口")
+                lifecycle_check_owner(contract)
+                proofs = lifecycle_files(contract, params)
+                if not params.get("expectedVersion") or any(not proofs.get(name) or proofs[name] != (params.get("files") or {}).get(name) for name in proofs):
+                    raise AgentLifecycleError("AGENT_RUNTIME_PROOF_REQUIRED")
+            closed = lifecycle_close_tmux(params, window)
+            if action == "stop":
+                return {"ok": True, "status": "stopped" if closed else "absent", "closedTmuxWindow": closed, "contract": contract}
+            before = {"status": "absent", "identity": None}
+        else:
+            before = lifecycle_inspect(params)
         record_path = os.path.join(contract["stateDir"], "agent.process.json")
-        closed = {}
+        closed = closed if action == "restart" else {}
         version = str(params.get("expectedVersion") or "")
         if action != "stop":
             proofs = lifecycle_files(contract, params)
@@ -481,6 +582,8 @@ def lifecycle_control(params):
                 raise AgentLifecycleError("AGENT_RUNTIME_PROOF_REQUIRED")
         if before["status"] in ("running", "unhealthy"):
             identity = before["identity"]
+            if action == "ensure" and before["status"] == "unhealthy":
+                raise AgentLifecycleError("AGENT_RESTART_REQUIRED", "现有窗口未核实，需明确选择重启。")
             if action == "ensure" and before["status"] == "running" and before["runningVersion"] == version:
                 lifecycle_files(contract, params)
                 if identity.get("runtimeFiles") != params.get("files"):
@@ -489,8 +592,6 @@ def lifecycle_control(params):
             if action == "ensure" and before["status"] == "running":
                 raise AgentLifecycleError("AGENT_RUNNING_VERSION_MISMATCH", str(before["runningVersion"]))
             closed = lifecycle_close_tmux(params, before["tmuxWindow"])
-        if action == "stop":
-            return {"ok": True, "status": "stopped", "closedTmuxWindow": closed, "contract": contract}
         files = lifecycle_files(contract, params)
         if not version or any(not files.get(name) or files[name] != (params.get("files") or {}).get(name) for name in files):
             raise AgentLifecycleError("AGENT_RUNTIME_PROOF_REQUIRED")
@@ -524,8 +625,12 @@ def lifecycle_control(params):
         target = lifecycle_tmux_config(params)
         existing = lifecycle_tmux_run(["list-windows", "-t", "=" + target["session"], "-F", "#{window_id}"], allow_absent=True)
         args = ["new-window", "-d", "-t", "=" + target["session"]] if existing else ["new-session", "-d", "-s", target["session"]]
-        lifecycle_tmux_run([*args, "-n", target["window"], "-c", contract["projectDir"], command])
+        created = lifecycle_tmux_run([*args, "-P", "-F", "#{window_id}", "-n", target["window"], "-c", contract["projectDir"], command])
+        if not re.fullmatch(r"@[0-9]+", created):
+            raise AgentLifecycleError("AGENT_TMUX_TARGET_INVALID")
         launched = lifecycle_tmux_window(params)
+        if not launched or launched["windowId"] != created:
+            raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if lifecycle_tmux_window(params) != launched or not launched:
@@ -534,10 +639,16 @@ def lifecycle_control(params):
             if health:
                 process = {"nonce": nonce, "tmuxWindow": launched}
                 lifecycle_verify_running(contract, health, process)
+                record = lifecycle_json(os.path.join(contract["stateDir"], "agent.process.json"))
+                lifecycle_verify_launch_binding(record, nonce, launched)
                 if health.get("runtimeVersion") != version or health.get("agentIdentity", {}).get("version") != version:
                     raise AgentLifecycleError("AGENT_RUNNING_VERSION_MISMATCH", health.get("runtimeVersion"))
                 if health.get("agentIdentity", {}).get("runtimeFiles") != params.get("files"):
                     raise AgentLifecycleError("AGENT_RUNNING_HASH_MISMATCH")
+                record = lifecycle_json(os.path.join(contract["stateDir"], "agent.process.json"))
+                lifecycle_verify_launch_binding(record, nonce, launched)
+                record["tmuxVerified"] = True
+                lifecycle_save(os.path.join(contract["stateDir"], "agent.process.json"), record)
                 return dict(lifecycle_inspect(params), reused=False, closedTmuxWindow=closed)
             time.sleep(0.1)
         # Leave the single identified launch intact for explicit inspect/recovery; no retry.

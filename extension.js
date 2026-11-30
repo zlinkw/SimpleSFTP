@@ -2251,7 +2251,7 @@ const API_METHOD_CAPABILITIES = {
       "upload.workspace": { scopedCodeTakeover: 2, taskTransferAdmission: 1, projectBoundTarget: 1, resolvedSshBinding: 1 },
       "upload.files": { taskTransferAdmission: 1 },
       "sync.serverToServer": { taskTransferAdmissionCopyOnly: 1 },
-      "agents.lifecycle": { actions: ["inspect", "ensure", "stop", "restart", "migrate"], independentService: 1, rootMapping: 1, controlStrategy: "assigned_tmux_window", noPidSignals: true, runtimeHashProof: true, inspectZeroWrites: true, schedulerRuntimeEvidence: 1, localTunnelRequired: false, activeTasksBlockRestart: false, restartPreservesTasks: true, researchEnvironmentManagement: "external", agentResearchEnvironmentValidation: false, legacyMigration: { explicitFrozenDigest: true, noActiveJobs: false, preservesState: true } },
+      "agents.lifecycle": { actions: ["inspect", "inspectWindow", "ensure", "stop", "restart", "migrate"], independentService: 1, rootMapping: 1, windowBinding: 1, controlStrategy: "assigned_tmux_window", noPidSignals: true, runtimeHashProof: true, inspectZeroWrites: true, schedulerRuntimeEvidence: 1, localTunnelRequired: false, activeTasksBlockRestart: false, restartPreservesTasks: true, researchEnvironmentManagement: "external", agentResearchEnvironmentValidation: false, legacyMigration: { explicitFrozenDigest: true, noActiveJobs: false, preservesState: true } },
       "files.cleanup.inspect": { readOnly: true, zeroWrites: true },
       "files.cleanup.observeBatch": { readOnly: true, zeroWrites: true, maxTargets: 5000, batchCleanupObservation: 1, readConcurrency: [1, 2] },
       "files.cleanup.check": { readOnly: true, zeroWrites: true, receiptOnly: true, automaticExecution: false },
@@ -5517,9 +5517,27 @@ async function agentLifecycle(options = {}) {
   const payload = protocol.agentPayload(options);
   const sftp = apiTransferSftp(options);
   if (!sftp.host) throw new Error("AGENT_TRANSPORT_REQUIRED");
-  if (payload.action !== "inspect" && (options.confirm !== true || options.pathConfirmed !== true))
+  if (!["inspect", "inspectWindow"].includes(payload.action) && (options.confirm !== true || options.pathConfirmed !== true))
     throw confirmationRequired({ method: "agents.lifecycle", target: { host: sftp.host, port: sftp.port, user: sftp.username },
       payload: { ...payload, agentToken: undefined }, requires: ["confirm", "pathConfirmed"] });
+  if (payload.expectedWindow) {
+    const window = payload.expectedWindow;
+    const binding = sftp.sshBinding;
+    await options.assertCurrent?.();
+    const current = await protocol.runAgentRemote(getSshArgs(sftp, protocol.agentRemoteCommand()), { ...payload, action: "inspectWindow", expectedWindow: undefined });
+    await options.assertCurrent?.();
+    if (current?.ok !== true) throw new Error(`AGENT_WINDOW_INSPECTION_FAILED: ${current?.error || "无法核实窗口"}`);
+    const same = current.window && ["server", "session", "windowId", "windowName"].every(key => current.window[key] === window[key]);
+    const proof = same && current.bound ? "当前记录已核实该窗口。" : "窗口归属未自动核实或已变化，请核对精确窗口。";
+    const detail = `服务器：${binding?.user || sftp.username || "SSH 默认用户"}@${binding?.hostname || sftp.host}:${binding?.port || sftp.port}\n项目：${payload.projectDir}\nAgent：${payload.installDir}\n状态：${payload.stateDir || "自动项目状态目录"}\n窗口：${window.session}:${window.windowName} ${window.windowId}（tmux server ${window.server}）\n${proof}`;
+    if (await vscode.window.showWarningMessage("确认选择 Agent 窗口？", { modal: true, detail }, "仅关闭此窗口") !== "仅关闭此窗口")
+      throw new Error("AGENT_WINDOW_SELECTION_CANCELLED: 未操作远端窗口");
+    await options.assertCurrent?.();
+  }
+  if (!["inspect", "inspectWindow"].includes(payload.action)) {
+    await options.beforeAgentMutation?.();
+    await options.assertCurrent?.();
+  }
   return protocol.runAgentRemote(getSshArgs(sftp, protocol.agentRemoteCommand()), payload);
 }
 
@@ -6468,15 +6486,9 @@ function apiTransferSftp(params = {}) {
     active.host,
     active.sshConfigHost
   );
-  const username = String(
-    incoming.user ||
-    incoming.username ||
-    shared.user ||
-    shared.username ||
-    merged.user ||
-    merged.username ||
-    ""
-  ).trim();
+  const username = String(Object.hasOwn(incoming, "user") ? incoming.user ?? ""
+    : Object.hasOwn(incoming, "username") ? incoming.username ?? ""
+    : shared.user || shared.username || merged.user || merged.username || "").trim();
   const port = normalizeSshPort(
     incoming.sshPort || incoming.port || shared.sshPort || shared.port || merged.sshPort || merged.port,
     22
@@ -6496,6 +6508,7 @@ function apiTransferSftp(params = {}) {
     port,
     username,
     remotePath,
+    ...(incoming.sshBinding ? { sshBinding: incoming.sshBinding } : {}),
     connectTimeoutSeconds: resolvedConnectTimeoutSeconds(merged.connectTimeoutSeconds),
   };
 }
