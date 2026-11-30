@@ -245,6 +245,15 @@ test("project-bound Worker transfers preserve an OpenSSH alias and its resolved 
   assert.throws(() => __test.directSyncTarget({ ...target, host: "-option" }, "目标"), /无效/);
 });
 
+test("server-to-server commands preserve an empty SSH user", () => {
+  const source = __test.directSyncTarget({ host: "source", user: "research", port: 22, remotePath: "/projects/branch" }, "来源");
+  const target = __test.directSyncTarget({ host: "worker-alias", user: "", port: 22, remotePath: "/projects/branch" }, "目标", true);
+  const direct = __test.directSyncCommand(source, target, "work_dirs/p/file", false);
+  const batch = __test.directTarBatchCommand(source, target);
+  assert.match(direct, /worker-alias:/); assert.doesNotMatch(direct, /@worker-alias/);
+  assert.match(batch, /worker-alias/); assert.doesNotMatch(batch, /@worker-alias/);
+});
+
 test("project-bound Worker transfer resolves both endpoints on the local host", async () => {
   const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
   const start = source.indexOf("async function transferPartitionedTarCore("), end = source.indexOf("function fpsyncProgressTitle(", start);

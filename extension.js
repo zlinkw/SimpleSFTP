@@ -1306,7 +1306,7 @@ async function deleteProjectPath(options = {}, onAccepted) {
 function directSyncCommand(source, destination, relativePath, directory, deleteOnly = false) {
   const sourcePath = path.posix.join(source.remotePath, relativePath);
   const destinationPath = path.posix.join(destination.remotePath, relativePath);
-  const destinationHost = `${destination.username}@${destination.host}`;
+  const destinationHost = getSshTarget(destination);
   const sshOptions = `ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -p ${destination.port}`;
   const destinationGuard = `root=$(realpath -e -- ${shellQuote(destination.remotePath)}) && target=$(realpath -m -- ${shellQuote(destinationPath)}) && case "$target" in "$root"/*) ;; *) exit 72;; esac`;
   if (deleteOnly) return `${sshOptions} ${shellQuote(destinationHost)} ${shellQuote(guardedRemoteDeleteCommand(destination, relativePath))}`;
@@ -2534,7 +2534,7 @@ function stagedReceiverInvocation(payload) {
 
 function directTarBatchCommand(source, destination, options = {}) {
   const compression = transferCompression(options);
-  const destinationHost = `${destination.username}@${destination.host}`;
+  const destinationHost = getSshTarget(destination);
   const destinationScript = stagedTarUnpackingCommand(destination, compression, options, options.expectedFiles, options.groupPaths);
   const destinationCommand = `bash -o pipefail -c ${shellQuote(destinationScript)}`;
   const sshOptions = `ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p ${destination.port}`;
