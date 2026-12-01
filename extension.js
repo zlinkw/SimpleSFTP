@@ -4436,7 +4436,7 @@ async function pickRemoteDirectory({ remoteBase, sftp, title = "选择远端项�
 }
 
 function listRemoteFiles(sftp, remotePath) {
-  const command = `find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type f -printf '%f\\t%s\\n' 2>/dev/null | sort`;
+  const command = `output=$(find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type f -printf '%f\\t%s\\n') || exit $?; printf '%s\\n' "$output" | sort`;
   return new Promise((resolve, reject) => {
     const child = execFile("ssh", getSshArgs(sftp, command), { timeout: 0, windowsHide: true }, (error, stdout, stderr) => {
       if (error) {
@@ -4469,7 +4469,7 @@ function listRemoteDirs(sftp, remotePath) {
 }
 
 function createListRemoteDirsSshArgs(sftp, remotePath) {
-  const command = `find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' 2>/dev/null | sort`;
+  const command = `output=$(find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n') || exit $?; printf '%s\\n' "$output" | sort`;
   return getSshArgs(sftp, command);
 }
 
@@ -7845,12 +7845,7 @@ function walkLocalFiles(rootPath, relativeDir, ignorePatterns, visitFile, planSt
     }
     return;
   }
-  let entries = [];
-  try {
-    entries = fs.readdirSync(currentDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
 
   for (const entry of entries) {
     const relativePath = toPosixPath(relativeDir ? path.join(relativeDir, entry.name) : entry.name);

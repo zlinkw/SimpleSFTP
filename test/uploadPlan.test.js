@@ -111,6 +111,7 @@ test("managed upload transfers only files failing remote content verification", 
       "new.py": { size: 6, sha256: "new" },
     };
     const sandbox = createPlanSandbox(localPath);
+    sandbox.Buffer = Buffer;
     sandbox.sanitizeRelativeUploadPath = (value) => value;
     vm.createContext(sandbox);
     vm.runInContext([

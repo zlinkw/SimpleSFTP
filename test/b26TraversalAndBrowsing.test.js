@@ -1,0 +1,48 @@
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), { EventEmitter } = require('node:events');
+const source = fs.readFileSync(path.join(__dirname, '../extension.js'), 'utf8');
+function slice(start, end) { const a=source.indexOf(start), b=source.indexOf(end,a); assert.ok(a>=0 && b>a,start); return source.slice(a,b); }
+
+test('workspace and changed uploads surface traversal failures without publishing a baseline', async () => {
+  const denied = Object.assign(new Error('nested directory denied'), { code:'EACCES' });
+  const dir = name => ({ name, isSymbolicLink:()=>false, isDirectory:()=>true, isFile:()=>false });
+  const file = name => ({ name, isSymbolicLink:()=>false, isDirectory:()=>false, isFile:()=>true });
+  let fail=true, writes=0, transfers=0;
+  const fakeFs={existsSync:p=>p.endsWith('.git') && p.includes('nested'),
+    readdirSync:p=>p.endsWith('denied') && fail ? (()=>{throw denied})() : p.endsWith('denied') ? [] : [file('keep'),dir('nested'),dir('denied'),dir('ignored')],
+    statSync:()=>({size:3,mtimeMs:20})};
+  const box={fs:fakeFs,path,Date,toPosixPath:s=>s.replace(/\\/g,'/'),isIgnoredLocalPath:p=>p==='ignored',
+    getUploadBaselineMs:()=>0,confirmTransferPath:async()=>{},writeUploadState:()=>writes++,writeLocalSessionRecord:()=>{},getDeviceName:()=>'',
+    transferTimeoutMs:()=>0,uploadProgressCancellable:()=>false,runLocalTarUpload:async()=>{transfers++;return {ok:true}},
+    runUploadWithProgress:async(_options,_title,fn)=>fn({},{}),vscode:{ProgressLocation:{Window:1},window:{withProgress:async(_o,fn)=>fn({},{}),setStatusBarMessage:()=>{}}}};
+  vm.createContext(box);
+  vm.runInContext(slice('async function uploadChangedLocalFilesCore(', 'function createManifestUploadPlan('),box);
+  const args={localPath:'fixture',sftp:{host:'worker',remotePath:'/p',ignore:[]}};
+  await assert.rejects(box.uploadAllLocalToRemoteCore({...args,pathConfirmed:true}),error=>error===denied);
+  await assert.rejects(box.uploadChangedLocalFilesCore(args),error=>error===denied);
+  assert.equal(writes,0);assert.equal(transfers,0);
+  fail=false;
+  const plan=box.createWorkspaceUploadPlan(args.localPath,args.sftp);
+  assert.deepEqual(Array.from(plan.files,x=>x.relativePath),['keep']);assert.equal(plan.excludedNestedGitRepos,1);
+  await box.uploadAllLocalToRemoteCore({...args,pathConfirmed:true});
+  await box.uploadChangedLocalFilesCore(args);
+  assert.equal(transfers,2);assert.equal(writes,2);
+});
+
+test('remote file and directory browsing returns empty and sorted entries or the original find error', async () => {
+  const calls=[];let result={error:null,stdout:'',stderr:''};
+  const box={shellQuote:p=>"'"+p+"'",getSshArgs:(s,c)=>[s.alias,'-i',s.privateKeyPath,c],
+    execFile:(_binary,args,_options,callback)=>{calls.push(args);const child=new EventEmitter();child.stdout=new EventEmitter();queueMicrotask(()=>callback(result.error,result.stdout,result.stderr));return child;},
+    watchTransferProcess:()=>({receive:()=>{}})};
+  vm.createContext(box);vm.runInContext(slice('function listRemoteFiles(', 'async function writeWorkspace('),box);
+  const target={alias:'alias',privateKeyPath:'local-key'};
+  assert.deepEqual(Array.from(await box.listRemoteFiles(target,'/p')),[]);
+  assert.deepEqual(Array.from(await box.listRemoteDirs(target,'/p')),[]);
+  result={error:null,stdout:'a\t1\nz\t2\n',stderr:''};
+  assert.deepEqual(Array.from(await box.listRemoteFiles(target,'/p'),x=>x.name),['a','z']);
+  result={error:null,stdout:'a\nz\n',stderr:''};assert.deepEqual(Array.from(await box.listRemoteDirs(target,'/p')),['a','z']);
+  result={error:Error('exit 1'),stdout:'',stderr:'find: permission denied'};
+  await assert.rejects(box.listRemoteFiles(target,'/p'),/find: permission denied/);
+  await assert.rejects(box.listRemoteDirs(target,'/p'),/find: permission denied/);
+  for(const args of calls){assert.deepEqual(Array.from(args).slice(0,3),['alias','-i','local-key']);assert.doesNotMatch(args.at(-1),/2>\/dev\/null/);assert.match(args.at(-1),/\|\| exit \$\?;.*\| sort/);}
+});
