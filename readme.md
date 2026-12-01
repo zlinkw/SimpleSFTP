@@ -194,6 +194,8 @@ simpleex doctor
 
 `sync.downloadMappedPaths` 一次接收多条源到目标映射。请求需要明确的 `server`、本机安全根 `localPath`，以及 `entries`：每项含远端项目相对路径 `remotePath` 和本机项目相对路径 `localRelativePath`。同一来源可跨 Plan 合并 tar 流，接收校验成功后按映射发布。`compression: "auto"` 在 gzip/none 中按样本选择，`"gzip"` 强制 gzip；省略或 `"none"` 保持无压缩兼容。它不扫描整个项目，也不对每个文件单独发起 SSH。`confirm: true` 和 `pathConfirmed: true` 都是必需的；预览里包含每条映射。`overwrite: true` 才覆盖已有普通文件。`maxFileBytes` 默认 128 MiB。`metricsOnly: true` 只接受 csv/json/md/txt/log，并拒绝权重和检查点。绝对路径、`..`、符号链接、越出项目根、重复目标、把目录当文件，都会在传输前拒绝。失败或取消不报整批成功，不删除已有目标。`sync.downloadPaths` 仍然要求远端相对路径与本机相对路径相同。
 
+`sync.projectTreeState` 的 `empty` 只表示直接目录为空。可选 `recursiveEmpty: true` 另外核验完整子树；文件、符号链接或排除的目录使该证据为假，遍历错误仍会返回错误。
+
 指定文件上传时，`remotePath` 是实际目标目录。若同时传入 `server.remotePath`，两者必须一致；不一致时插件会拒绝上传。`target.show`、API 确认预览和实际传输使用同一目标解析逻辑。用服务器名称指定目标时，该名称必须匹配已保存的服务器配置；未知名称不会回退到当前活动服务器。上传前请核对预览中的主机、端口与远端目录。
 
 `memoryOnly: true` 仅返回逐项 SHA256 核验后的 Base64 内容，不创建原始文件、接收槽、结果表或暂存目录；单文件和批次均限 4 MiB，必须提供每项的大小和 SHA256。0.2.60 新增能力 `methodOptions["sync.downloadMappedPaths"].memoryWrapperResults`：配合 `metricsOnly: true, wrapperResults: true`，支持包装器声明的 TSV、JSONL、YAML 和轻量二进制结果在审核页临时展示。该选项只扩展内存接收，权重、检查点、代码、状态和受保护目录继续拒绝，不放宽磁盘下载范围；不支持该能力时客户端应明确报告并保留版本，禁止回退到落盘缓存。

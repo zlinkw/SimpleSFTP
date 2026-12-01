@@ -1912,18 +1912,29 @@ function projectTreeStateScript() {
     "except FileNotFoundError: print(json.dumps({'exists':False})); sys.exit(0)",
     "if not stat.S_ISDIR(info.st_mode): raise ValueError('TREE_TARGET_NOT_DIRECTORY')",
     "with os.scandir(target) as entries: empty=next(entries,None) is None",
-    "print(json.dumps({'exists':True,'empty':empty}))",
+    "result={'exists':True,'empty':empty}",
+    "if len(sys.argv)>3 and sys.argv[3]=='1':",
+    " directories=[]; recursive_empty=True",
+    " def fail_walk(error): raise error",
+    " for current,dirs,files in os.walk(target,followlinks=False,onerror=fail_walk):",
+    "  if files or any(os.path.islink(os.path.join(current,name)) for name in dirs): recursive_empty=False; break",
+    "  directories.extend(os.path.relpath(os.path.join(current,name),root).replace(os.sep,'/') for name in dirs)",
+    " result.update({'recursiveEmpty':recursive_empty,'directories':directories})",
+    "print(json.dumps(result))",
   ].join("\n");
 }
 async function projectTreeState(options = {}) {
   const source = directSyncTarget(options.source, "来源");
   const relativePath = String(options.relativePath || ".") === "." ? "." : directSyncRelativePath(options.relativePath);
   const workerOutput = options.inventoryPurpose === "worker-sync" && /^(?:work_dirs|work_dir)(?:\/|$)/i.test(relativePath);
-  if (relativePath !== "." && !projectTreePathAllowed(relativePath, workerOutput)) throw new Error("目录属于机器状态。");
-  const output = await (projectTreeTransport || runSsh)(source, `python3 -c ${shellQuote(projectTreeStateScript())} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)}`, transferTimeoutMs(source, options));
+  if (relativePath !== "." && !projectTreePathAllowed(relativePath, workerOutput || options.recursiveEmpty === true)) throw new Error("目录属于机器状态。");
+  const output = await (projectTreeTransport || runSsh)(source, `python3 -c ${shellQuote(projectTreeStateScript())} ${shellQuote(source.remotePath)} ${shellQuote(relativePath)}${options.recursiveEmpty === true ? " 1" : ""}`, transferTimeoutMs(source, options));
   const result = JSON.parse(output);
   if (typeof result.exists !== "boolean" || result.exists && typeof result.empty !== "boolean") throw new Error("目录状态无效。");
-  return { ok: true, relativePath, ...result };
+  if (options.recursiveEmpty === true && result.exists && (typeof result.recursiveEmpty !== "boolean" || !Array.isArray(result.directories))) throw new Error("递归目录状态无效。");
+  const { directories, ...state } = result;
+  if (state.recursiveEmpty && directories.some(relative => !projectTreePathAllowed(relative, true))) state.recursiveEmpty = false;
+  return { ok: true, relativePath, ...state };
 }
 
 function remoteBatchStage(command) {

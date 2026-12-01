@@ -17,10 +17,10 @@ test('recursive metadata queue bypasses bulk inventory and leaves immediate brow
  try{const summary=await methods['sync.projectInventory']({source,scopePaths:['data'],metadataOnly:true});assert.equal(summary.comparisonBasis,'metadata');assert.equal(summary.queryTiming.lane,'metadata-inventory');assert.deepEqual((await methods['sync.projectTree']({source})).entries,[]);}
  finally{release();await bulk;__test.setRemoteBatchTransport(null);__test.setProjectTreeTransport(null);}
 });
-function probe(script,relative,setup=()=>{},prefix=''){
+function probe(script,relative,setup=()=>{},prefix='',extra=[]){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'sftp-tree-')),file=path.join(root,'probe.py');setup(root);
  fs.writeFileSync(file,"import json,sys\ntry:\n"+(prefix+script).split('\n').map(line=>' '+line).join('\n')+"\nexcept Exception as exc:\n print(json.dumps({'error':str(exc)}))\n",'utf8');
- const result=spawnSync(process.platform==='win32'?'python':'python3',['-B','-X','utf8',file,root,relative],{encoding:'utf8',timeout:10000,windowsHide:true});assert.equal(result.status,0,result.stderr||result.stdout);return {...result,value:JSON.parse(result.stdout)};
+ const result=spawnSync(process.platform==='win32'?'python':'python3',['-B','-X','utf8',file,root,relative,...extra],{encoding:'utf8',timeout:10000,windowsHide:true});assert.equal(result.status,0,result.stderr||result.stdout);return {...result,value:JSON.parse(result.stdout)};
 }
 test('real metadata scripts distinguish empty, absent, nonempty and wrong-type paths without scanning file content',()=>{
  const script=__test.projectTreeStateScript();
@@ -30,6 +30,30 @@ test('real metadata scripts distinguish empty, absent, nonempty and wrong-type p
  assert.match(probe(script,'file',root=>fs.writeFileSync(path.join(root,'file'),'x','utf8')).value.error,/NOT_DIRECTORY/);
  assert.match(probe(script,'../outside').value.error,/unsafe/);
  assert.match(probe(script,'empty',root=>fs.mkdirSync(path.join(root,'empty')),"import os\ndef denied(*args,**kwargs): raise PermissionError('permission denied')\nos.scandir=denied\n").value.error,/permission denied/);
+});
+test('recursive empty tree proof preserves immediate emptiness and rejects files and unreadable subtrees',()=>{
+ const script=__test.projectTreeStateScript(), setup=root=>fs.mkdirSync(path.join(root,'work_dirs','a','nested'),{recursive:true});
+ const empty=probe(script,'work_dirs/a',setup,'',['1']).value;
+ assert.equal(empty.empty,false);assert.equal(empty.recursiveEmpty,true);assert.deepEqual(empty.directories,['work_dirs/a/nested']);
+ const full=probe(script,'work_dirs/a',root=>{setup(root);fs.writeFileSync(path.join(root,'work_dirs','a','nested','result.txt'),'x');},'',['1']).value;
+ assert.equal(full.empty,false);assert.equal(full.recursiveEmpty,false);
+ const linked="import os\noriginal_link=os.path.islink\ndef is_link(p): return str(p).endswith('junction') or original_link(p)\nos.path.islink=is_link\n";
+ const linkResult=probe(script,'work_dirs/a',root=>{setup(root);fs.mkdirSync(path.join(root,'work_dirs','a','junction'));},linked,['1']).value;
+ assert.equal(linkResult.recursiveEmpty,false);
+ const denied="import os\noriginal=os.scandir\ndef scan(p):\n if str(p).endswith('nested'): raise PermissionError('denied nested')\n return original(p)\nos.scandir=scan\n";
+ assert.match(probe(script,'work_dirs/a',setup,denied,['1']).value.error,/denied nested/);
+});
+test('tree state only returns recursive evidence for complete allowed subtrees',async()=>{
+ const source={host:'tree-fixture.invalid',username:'u',remotePath:'/fixture'};let state={exists:true,empty:false,recursiveEmpty:true,directories:['work_dirs/a/nested']};
+ __test.setTransferSettlementTestContext({instanceId:'tree-proof',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setProjectTreeTransport(async()=>JSON.stringify(state));
+ try{
+  const call=()=>__test.createLocalApiMethods()['sync.projectTreeState']({source,relativePath:'work_dirs/a',recursiveEmpty:true});
+  assert.equal((await call()).recursiveEmpty,true);
+  state={...state,directories:['work_dirs/a/.cache/nested']};const cache=await __test.createLocalApiMethods()['sync.projectTreeState']({source,relativePath:'work_dirs/a/.cache',recursiveEmpty:true});assert.equal(cache.recursiveEmpty,true);
+  state={...state,directories:['work_dirs/a/.git']};assert.equal((await call()).recursiveEmpty,false);
+  state={exists:true,empty:false};await assert.rejects(call(),/递归目录状态无效/);
+ }finally{__test.setProjectTreeTransport(null);}
 });
 test('real tree enumeration reports genuine entry progress and exposes an existing empty directory without old file rows',()=>{
  const script=__test.projectTreeScript();
