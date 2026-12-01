@@ -274,6 +274,28 @@ test("project-bound Worker transfer resolves both endpoints on the local host", 
   assert.deepEqual(Array.from(calls[0].paths), ["work_dirs/p/result"]);
 });
 
+test("direct batch sends the guard header separately from the NUL file list", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
+  const start = source.indexOf("async function transferPartitionedTarCore("), end = source.indexOf("function fpsyncProgressTitle(", start);
+  const calls = [], header = Buffer.from("guard-header\n"), guard = { header, command: "checked-destination-command" };
+  const sandbox = { require, Promise, Math, Number, Buffer, FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
+    partitionTransferPaths: __test.partitionTransferPaths, directTarBatchCommand: __test.directTarBatchCommand,
+    transferCompression: __test.transferCompression, shellQuote: value => "'" + value + "'", stagedTarUnpackingCommand: () => "receive",
+    currentRemoteTransferGuard: () => guard,
+    runRemoteBatchSsh: async (_source, command, paths, _timeout, options) => { calls.push({ command, paths, input: options.stdinData }); },
+    relayTarFilesCore: async () => assert.fail("direct transfer must not use relay"), relayTarFiles: async () => assert.fail("admission failure must not use relay"), remoteTransferOutcomeUnknown: () => false,
+    formatError: error => String(error.message || error) };
+  vm.createContext(sandbox); vm.runInContext(source.slice(start, end) + "\nthis.run = transferPartitionedTarCore;", sandbox);
+  const from = { host: 'a', username: 'u', port: 22, remotePath: '/project' }, to = { host: 'b', username: 'u', port: 22, remotePath: '/project' };
+  await sandbox.run(from, to, ['out/one', 'out/two'], 0, undefined, { compression: 'none' });
+  assert.equal(calls.length, 1); assert.match(calls[0].command, /head -c 13/);
+  assert.match(calls[0].command, /checked-destination-command/);
+  assert.deepEqual(calls[0].input.subarray(0, header.length), header);
+  assert.equal(calls[0].input.subarray(header.length).toString(), 'out/one\0out/two\0');
+  sandbox.runRemoteBatchSsh = async () => { throw Error('TRANSFER_ADMISSION_DENIED'); };
+  await assert.rejects(sandbox.run(from, to, ['out/one'], 0, undefined, { compression: 'none' }), /TRANSFER_ADMISSION_DENIED/);
+});
+
 test("API requires both confirmations before starting a direct transfer", async () => {
   const method = __test.createLocalApiMethods()["sync.serverToServer"];
   await assert.rejects(method({

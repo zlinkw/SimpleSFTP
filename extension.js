@@ -1936,6 +1936,8 @@ async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}
       await assertBoundSshIdentity(source.recoverySshBinding);
     currentApiRequestContext()?.signal?.throwIfAborted();
     currentApiRequestContext()?.assertCurrent?.();
+    if (options.checkTransferCancellation && (transferContext.getStore()?.status === "cancelled" || remoteTransferOutcomeUnknown()))
+      throw new Error("传输已取消或旧传输未确认退出，未启动分块状态修改。");
   } catch (error) {
     if (options.cleanupLaunch) {
       if (!error || typeof error !== "object") error = new Error(String(error));
@@ -2537,10 +2539,11 @@ function stagedReceiverInvocation(payload) {
 function directTarBatchCommand(source, destination, options = {}) {
   const compression = transferCompression(options);
   const destinationHost = getSshTarget(destination);
-  const destinationScript = stagedTarUnpackingCommand(destination, compression, options, options.expectedFiles, options.groupPaths);
-  const destinationCommand = `bash -o pipefail -c ${shellQuote(destinationScript)}`;
+  const destinationCommand = options.guard?.command || `bash -o pipefail -c ${shellQuote(stagedTarUnpackingCommand(destination, compression, options, options.expectedFiles, options.groupPaths))}`;
   const sshOptions = `ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p ${destination.port}`;
-  const sourceCommand = `root=$(realpath -e -- ${shellQuote(source.remotePath)}) && test "$root" = ${shellQuote(source.remotePath)} && cd -- "$root" && ${tarPackingCommand(compression, options.wireTelemetry === true)} | ${sshOptions} ${shellQuote(destinationHost)} ${shellQuote(destinationCommand)}`;
+  const pack = tarPackingCommand(compression, options.wireTelemetry === true);
+  const guardedPack = options.guard ? `{ head -c ${options.guard.header.length}; ${pack}; }` : pack;
+  const sourceCommand = `root=$(realpath -e -- ${shellQuote(source.remotePath)}) && test "$root" = ${shellQuote(source.remotePath)} && cd -- "$root" && ${guardedPack} | ${sshOptions} ${shellQuote(destinationHost)} ${shellQuote(destinationCommand)}`;
   return `bash -o pipefail -c ${shellQuote(sourceCommand)}`;
 }
 
@@ -2597,6 +2600,8 @@ function remoteTransferOutcomeUnknown() {
 
 async function transferChunkedServerFile(source, destination, name, timeoutMs, options) {
   try {
+    if (options.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled" || remoteTransferOutcomeUnknown())
+      throw new Error("传输已取消或旧传输未确认退出，未检查或修改大文件分块状态。");
     const entry = options.expectedFiles?.[name];
     if (!entry || !Number.isSafeInteger(entry.size) || entry.size > 64 * 1024 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(entry.sha256 || "")) throw new Error("大文件分块需要完整 SHA256/size，单文件上限 64GiB。");
     const entries = [{ path: name, sha256: entry.sha256, size: entry.size }];
@@ -2610,11 +2615,12 @@ async function transferChunkedServerFile(source, destination, name, timeoutMs, o
     // A disconnected status request therefore requires the same settlement protection as writes.
     const statusGuard = currentRemoteTransferGuard(destination, [name], chunkTransferCommand(destination, { ...request, mode: "chunkStatus" }));
     const reply = await runRemoteBatchSsh(destination, statusGuard.command, [], timeoutMs,
-      { stdinData: statusGuard.header, remoteMutation: true, stage: "核验分块检查点" });
+      { stdinData: statusGuard.header, remoteMutation: true, checkTransferCancellation: true, stage: "核验分块检查点" });
     const status = JSON.parse(reply);
     const chunkBytes = 8 * 1024 * 1024;
     if (!Number.isSafeInteger(status.offset) || status.offset < 0 || status.offset >= entry.size || status.offset % chunkBytes || status.chunkBytes !== chunkBytes) throw new Error("大文件恢复检查点无效。");
-    if (options.token?.isCancellationRequested || remoteTransferOutcomeUnknown()) throw new Error("旧传输未确认退出，未重发大文件分块。");
+    if (options.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled" || remoteTransferOutcomeUnknown())
+      throw new Error("传输已取消或旧传输未确认退出，未重发大文件分块。");
     const offset = status.offset;
     const read = chunkTransferCommand(source, { ...request, mode: "readChunks", offset }) + compressionStreamCommand(options.compression, options.wireTelemetry === true);
     const decode = options.compression === "zstd" ? "zstd -dc | " : options.compression === "none" ? "" : "gzip -dc | ";
