@@ -32,6 +32,7 @@ SimpleSFTP 与 [SimpleExperiment](https://github.com/zlinkw/SimpleExperiment) �
 - 独立的远端下载范围；上传与下载范围分别配置。 范围文件损坏或无法读取时会报错，不会改为全量下载或覆盖其他目标。
 - 上传时若本地目录无法遍历，会保留错误并停止更新上传基线；远端目录浏览失败会显示实际错误，空目录仍正常显示为空。
 - 服务器配置的 `privateKeyPath` 是本机 OpenSSH 私钥文件路径；Worker 间传输需要该密钥时由本机转发，不复制私钥。
+- `servers.save` 可保存停用配置；停用的配置不能设为活动服务器，停用当前服务器时活动项切换到其他已启用配置或留空。
 - 上传前强制确认本机路径、服务器账号和远端目标路径。
 - 本机 JSON-RPC API；自动化调用统一使用 `simpleex sftp ...`（`simple-sftp-api` 独立 CLI 已撤销）。
 

@@ -6119,6 +6119,8 @@ function createLocalApiMethods() {
         incomingId || !existing ? incoming : { ...incoming, id: existing.id },
         existing || {}
       );
+      if (params.setActive === true && server.enabled === false)
+        throw new Error("不能将已停用服务器设为活动服务器：" + server.id);
       requireApiConfirmation(params, {
         method: "servers.save",
         operation: existing ? "更新 SimpleSFTP 服务器配置" : "新增 SimpleSFTP 服务器配置",
@@ -6129,9 +6131,11 @@ function createLocalApiMethods() {
       const servers = existing
         ? data.servers.map((item) => item.id === server.id ? server : item)
         : [...data.servers, server];
-      const activeServerId = params.setActive === true || (data.activeServerId === server.id) || (!data.activeServerId && !existing)
-        ? server.id
-        : data.activeServerId;
+      const activeServerId = server.enabled === false && data.activeServerId === server.id
+        ? (servers.find((item) => item.enabled !== false)?.id || "")
+        : params.setActive === true || (!data.activeServerId && !existing && server.enabled !== false)
+          ? server.id
+          : data.activeServerId;
       writeSharedServers({ ...data, servers, activeServerId });
       updateServerStatusButton();
       publishLocalApiEvent("servers.save", { id: server.id, activeServerId });
