@@ -16,6 +16,11 @@ const code = [
   ['async function createOrOpenProject(', 'async function showCurrentTarget('],
   ['async function updateWorkspaceTarget(', 'async function maybePromptForHandoff('],
   ['async function uploadWorkspace(', 'async function uploadWorkspaceCore('],
+  ['async function uploadFiles(', 'function setUploadOperationStage('],
+  ['async function uploadFilesCore(', 'function resolveUploadSftp('],
+  ['function sanitizeRelativeUploadPath(', 'function targetScopeKey('],
+  ['function uploadFileTargets(', 'function workspaceUploadTransferScope('],
+  ['function toPosixPath(', 'function toTarPath('],
   ['function requestedRemotePath(', 'function createCodeSyncState('],
   ['async function listTransferOperationState(', 'async function reconcileTransferOperation('],
   ['function createLocalApiMethods(', 'function requireApiConfirmation('],
@@ -31,9 +36,10 @@ function fixture() {
   ];
   const state = { files: new Map([['servers.json',JSON.stringify({version:1,activeServerId:'a',servers:profiles,extra:'keep'})]]), writes:[], origins:[], confirmed:[], created:[] };
   const fakeFs = {readFileSync(name){ if(state.failure) throw state.failure; if(!state.files.has(name)) throw Object.assign(Error('missing'),{code:'ENOENT'}); return state.files.get(name); },
-    mkdirSync(){}, writeFileSync(name,value){state.writes.push(name);state.files.set(name,value)}, renameSync(from,to){state.files.set(to,state.files.get(from))} };
+    mkdirSync(){}, writeFileSync(name,value){state.writes.push(name);state.files.set(name,value)}, renameSync(from,to){state.files.set(to,state.files.get(from))},
+    existsSync:()=>true,lstatSync:()=>({isFile:()=>true}),statSync:()=>({size:7}) };
   let store;
-  const box = {fs:fakeFs,path,process, SHARED_SERVER_FILE:'servers.json',SHARED_SERVER_DIR:'shared', DEFAULT_IGNORES:[], FIXED_IGNORES:[],
+  const box = {fs:fakeFs,path,process,Buffer, SHARED_SERVER_FILE:'servers.json',SHARED_SERVER_DIR:'shared', DEFAULT_IGNORES:[], FIXED_IGNORES:[],
     normalizeSshPort:(v,f)=>Number(v)||f, mergeIgnorePatterns:(...groups)=>groups.flat(), resolvedConnectTimeoutSeconds:()=>15,
     readSftpConfig:()=>({host:'project-c',username:'carol',port:2203,remotePath:'/c'}), getWorkspaceRoot:()=>'/project',
     vscode:{workspace:{getConfiguration:()=>({get:key=>({localBase:'C:/projects',remoteBase:'/default',sshHost:'fallback'}[key])})},window:{showQuickPick:async items=>items.find(x=>x.id==='w1'),showInformationMessage:async()=>{}}},
@@ -45,9 +51,12 @@ function fixture() {
     transferContext:{getStore:()=>store,run:async(controller,fn)=>{store=controller;try{return await fn()}finally{store=undefined}}},
     nextTransferId:()=> 'op-1',beginTransferOperation:async(id,_i,_m,_k,_r,_s,origin)=>{state.origins.push(origin);box.transferOperationLedger.set(id,{operationId:id,operationInstanceId:'instance-1',status:'running',origin})},finishTransferOperation:async()=>{},
     loadTransferOperationLedger:()=>{},transferLedgerWrite:Promise.resolve(),activeUploadOperations:new Map(),currentTransferApiInstanceId:()=> 'api-instance',transferOperationResourceCount:()=>0,listActiveTransfers:()=>[],currentTransferBusySnapshot:()=>({}),
-    workspaceUploadTransferScope:()=>undefined,uploadFilesTransferScope:()=>undefined,fpsyncTransferScope:()=>undefined, transferRequestKey:()=>'',
+    workspaceUploadTransferScope:()=>undefined,fpsyncTransferScope:()=>undefined, transferRequestKey:()=>'',
+    resolveUploadFilePath:value=>path.resolve(value),remoteResourceServer:()=> 'worker',crypto:require('node:crypto'),setUploadOperationStage:()=>{},
     validatedCodeTakeover:()=>({ids:[],keys:[],owners:[]}), createTransferController:()=>({dispose(){}}),
-    uploadWorkspaceCore:async()=>({ok:true}),currentApiRequestContext:()=>undefined,READ_ONLY_SETTLEMENT_METHODS:[], API_METHOD_CAPABILITIES:{},
+    uploadWorkspaceCore:async()=>({ok:true}),runUploadWithProgress:async(_options,_label,work)=>work(undefined,undefined),
+    runLocalTarUpload:async options=>{state.fileUploads=(state.fileUploads||0)+1;state.uploadPlan=options.uploadPlan;return {}},
+    filesSummary:()=>'',transferTimeoutMs:()=>1000,currentApiRequestContext:()=>undefined,READ_ONLY_SETTLEMENT_METHODS:[], API_METHOD_CAPABILITIES:{},
     cancelledTransferOperations:new Map(), transferOperationLedger:new Map(), transferCapacity:{}, apiRouteController:{run:(_c,fn)=>fn()},
     withTransferCapacity:async(_params,fn)=>fn(),
   };
@@ -107,4 +116,22 @@ test('workspace upload records the existing server ID in API and direct operatio
  assert.equal(state.origins.at(-1).id,'w2');assert.equal(state.origins.at(-1).targetId,'w2');
  await box.uploadWorkspace({localPath:'/project',targetId:'legacy-label',apiMode:true});assert.equal(state.origins.at(-1).id,undefined);assert.equal(state.origins.at(-1).targetId,'legacy-label');
  await box.uploadWorkspace({localPath:'/project',apiMode:true});assert.equal(state.origins.at(-1).id,undefined);
+});
+
+test('file uploads reject duplicate destinations before starting and retain direct Worker identity',async()=>{
+ const {box,state,methods}=fixture(), root=path.resolve('/project');
+ const server={id:'w2',host:'worker',username:'bob',remotePath:'/b'};
+ const a=path.join(root,'a','model.pt'),b=path.join(root,'b','model.pt');
+ const request={localPath:root,server,files:[a,b]};
+ await assert.rejects(methods['upload.files'](request),error=>/上传目标冲突/.test(error.message)&&error.message.includes('model.pt')&&error.message.includes(a)&&error.message.includes(b));
+ assert.equal(state.origins.length,0);assert.equal(state.fileUploads||0,0);
+ await assert.rejects(box.uploadFiles({...request,apiMode:true,files:[{localPath:a,remoteName:'out/model.pt'},{localPath:b,relativePath:'out/model.pt'}]}),/上传目标冲突/);
+ await assert.rejects(box.uploadFiles({...request,apiMode:true,files:[{localPath:a,remoteName:'runtime_manifest.json'}],manifest:{version:1}}),/上传目标冲突/);
+ assert.equal(state.origins.length,0);assert.equal(state.fileUploads||0,0);
+ const good={...request,apiMode:true,files:[{localPath:a,remoteName:'out/model.pt'},{localPath:b,remoteName:'out/Model.pt'}]};
+ await box.uploadFiles(good); assert.equal(state.fileUploads,1);assert.equal(state.origins.at(-1).id,'w2');
+ assert.deepEqual(plain(state.uploadPlan.files.map(row=>row.relativePath)),['out/model.pt','out/Model.pt']);
+ const listed=await methods['transfers.list']();assert.equal(listed.operations[0].origin.id,'w2');
+ await box.uploadFiles({...good,server:{host:'worker',username:'bob',remotePath:'/b'}});assert.equal(state.origins.at(-1).id,undefined);
+ await methods['upload.files'](good);assert.equal(state.fileUploads,3);assert.equal(state.origins.at(-1).targets[0].id,'w2');
 });

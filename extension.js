@@ -3407,6 +3407,7 @@ async function uploadFiles(options = {}) {
       const scope = uploadFilesTransferScope("upload.files", options);
       await beginTransferOperation(operationId, "", true, transferRequestKey("upload.files", options), undefined, scope,
         { method: "upload.files", localPath, host: target.host, port: target.port, remotePath: target.remotePath, username: target.username || "",
+          ...(options.server?.id ? { id: String(options.server.id) } : {}),
           ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding } : {}) });
       let controller;
       try {
@@ -3449,20 +3450,18 @@ async function uploadFilesCore(options = {}) {
     if (!sftp || !sftp.remotePath || !sftp.host) throw new Error("没有可用的 SFTP 上传目标。");
     const files = Array.isArray(options.files) ? options.files : [];
     if (!files.length && !options.manifest) throw new Error("没有要上传的文件。");
+    const targets = uploadFileTargets(options);
     setUploadOperationStage(options.transferId, "confirming-path");
     await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail: filesSummary(options.files), options });
     setUploadOperationStage(options.transferId, "preparing-files");
     const relativePaths = [];
     const uploadPlanFiles = [];
-    for (const item of files) {
-      const rawLocalPath = typeof item === "string" ? item : String(item && (item.localPath || item.path) || "");
-      const localPath = resolveUploadFilePath(rawLocalPath);
+    for (const { localPath, relativePath } of targets.filter(item => !item.manifest)) {
       if (!localPath || !fs.existsSync(localPath) || !fs.lstatSync(localPath).isFile()) {
         throw new Error(`本地文件不存在：${localPath || "-"}`);
       }
-      const remoteName = sanitizeRelativeUploadPath(typeof item === "string" ? path.basename(localPath) : (item.remoteName || item.relativePath || path.basename(localPath)));
-      relativePaths.push(toPosixPath(remoteName));
-      uploadPlanFiles.push({ relativePath: toPosixPath(remoteName), fullPath: localPath, size: fs.statSync(localPath).size });
+      relativePaths.push(relativePath);
+      uploadPlanFiles.push({ relativePath, fullPath: localPath, size: fs.statSync(localPath).size });
     }
     if (options.manifest) {
       const content = Buffer.from(`${JSON.stringify(options.manifest, null, 2)}\n`, "utf8");
@@ -5027,16 +5026,29 @@ function fpsyncTransferScope(method, params) {
 
 // Explicit uploads have no shared staging slot: bind admission to the exact
 // destination files, while retaining the legacy broad guard for old receipts.
+function uploadFileTargets(params) {
+  const targets = (Array.isArray(params.files) ? params.files : []).map(item => {
+    const raw = typeof item === "string" ? item : String(item && (item.localPath || item.path) || "");
+    const localPath = resolveUploadFilePath(raw);
+    const relativePath = toPosixPath(sanitizeRelativeUploadPath(typeof item === "string" ? path.basename(localPath) : (item.remoteName || item.relativePath || path.basename(localPath))));
+    return { localPath, relativePath };
+  });
+  if (params.manifest) targets.push({ manifest: true, relativePath: "runtime_manifest.json" });
+  const seen = new Map();
+  for (const target of targets) {
+    const source = target.manifest ? "生成的 runtime_manifest.json" : target.localPath;
+    if (seen.has(target.relativePath))
+      throw new Error(`上传目标冲突：${target.relativePath}（来源：${seen.get(target.relativePath)}；${source}）`);
+    seen.set(target.relativePath, source);
+  }
+  return targets;
+}
+
 function uploadFilesTransferScope(method, params) {
   if (method !== "upload.files") return undefined;
   const localBase = resolveLocalWorkspacePath(params.localBase || params.localPath, "上传指定文件");
   const sftp = resolveUploadSftp(localBase, params);
-  const paths = (Array.isArray(params.files) ? params.files : []).map(item => {
-    const raw = typeof item === "string" ? item : String(item && (item.localPath || item.path) || "");
-    const localFile = resolveUploadFilePath(raw);
-    return sanitizeRelativeUploadPath(typeof item === "string" ? path.basename(localFile) : (item.remoteName || item.relativePath || path.basename(localFile)));
-  });
-  if (params.manifest) paths.push("runtime_manifest.json");
+  const paths = uploadFileTargets(params).map(item => item.relativePath);
   return uploadFilesScopeForPaths(sftp, paths);
 }
 function uploadFilesScopeForPaths(sftp, paths) {
