@@ -1140,9 +1140,9 @@ async function maybePromptForHandoff() {
   }
 }
 
-async function syncFromRemote(options = {}) {
+async function syncFromRemote(options = {}, resolvedSftp) {
   const localPath = resolveLocalWorkspacePath(options.localPath, "远端同步到本地");
-  return withHostOperationLease("sync-from-remote", "远端同步到本地", localPath, () => syncFromRemoteCore({ ...options, localPath }));
+  return withHostOperationLease("sync-from-remote", "远端同步到本地", localPath, () => syncFromRemoteCore({ ...options, localPath }, resolvedSftp));
 }
 
 function boundSshIdentity(binding, host, username, port) {
@@ -2987,7 +2987,14 @@ async function syncServerToServerFpsyncCore(options = {}, progress) {
   } finally { notification?.dispose?.(); }
 }
 
-async function syncFromRemoteCore(options = {}) {
+function resolveDownloadSftp(localPath, options) {
+  const sftp = options.server || options.remotePath || options.host || options.projectBinding !== undefined
+    ? resolveUploadSftp(localPath, options) : readSftpConfig(localPath);
+  return sftp && options.server?.sshBinding && !sftp.sshBinding
+    ? { ...sftp, sshBinding: options.server.sshBinding } : sftp;
+}
+
+async function syncFromRemoteCore(options = {}, resolvedSftp) {
   try {
     const workspaceFolder = getPrimaryWorkspaceFolder();
     if (!workspaceFolder && !options.localPath) {
@@ -2998,8 +3005,8 @@ async function syncFromRemoteCore(options = {}) {
     }
 
     const localPath = String(options.localPath || getWorkspaceRoot()).trim();
-    const hasTargetOptions = Boolean(options.server || options.remotePath || options.host);
-    const sftp = hasTargetOptions ? resolveUploadSftp(localPath, options) : readSftpConfig(localPath);
+    const hasTargetOptions = Boolean(options.server || options.remotePath || options.host || options.projectBinding !== undefined);
+    const sftp = resolvedSftp || resolveDownloadSftp(localPath, options);
     if (!sftp) {
       const message = hasTargetOptions ? "未提供可用的远端来源。" : "当前工作区未找到 .vscode/sftp.json。";
       if (options.apiMode) throw new Error(message);
@@ -4566,8 +4573,8 @@ async function withFileResourceLeases(inputs, work, localOrigin) {
       return result.value;
     } catch (error) {
       // Closing the local client does not prove a remote reader or writer has exited.
-      const provenStopped = row && !input.resources.some(resource => resource.server !== "local") &&
-        !row.outcomeUnknown && transferOperationResourceCount(operationId) === 0;
+      const provenStopped = row && !row.outcomeUnknown && transferOperationResourceCount(operationId) === 0 &&
+        (error?.apiData?.notStarted === true || !input.resources.some(resource => resource.server !== "local"));
       if (admitted && provenStopped) await hostOperationLease.resolvePendingTransfer(key, operationId);
       if ((!admitted || provenStopped) && row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(); }
       if (admitted && row && !provenStopped) markTransferOperationUnknown(operationId,
@@ -6171,7 +6178,8 @@ function createLocalApiMethods() {
     "sync.fromRemote": async (params = {}) => {
       const localPath = String(params.localPath || "").trim();
       if (!localPath) throw new Error("缺少本地工作区 localPath。");
-      const sftp = apiTransferSftp({ ...params, localPath });
+      const sftp = resolveDownloadSftp(localPath, params);
+      if (!sftp) throw new Error("当前工作区未找到 .vscode/sftp.json。");
       requireApiConfirmation(params, {
         method: "sync.fromRemote",
         operation: "远端同步到本地",
@@ -6179,7 +6187,7 @@ function createLocalApiMethods() {
         localPath,
         pathRequired: true,
       });
-      const result = await syncFromRemote({ ...params, apiMode: true, localPath });
+      const result = await syncFromRemote({ ...params, apiMode: true, localPath }, sftp);
       publishLocalApiEvent("sync.fromRemote", {
         localPath,
         remotePath: result && result.remotePath,
@@ -6191,7 +6199,7 @@ function createLocalApiMethods() {
       if (!localPath) throw new Error("缺少本地项目目录 localPath。");
       if (!params.server || typeof params.server !== "object") throw new Error("必须明确指定来源 Worker。");
       const scope = explicitDownloadScope(params);
-      const sftp = apiTransferSftp({ ...params, localPath });
+      const sftp = resolveDownloadSftp(localPath, params);
       requireApiConfirmation(params, {
         method: "sync.downloadPaths",
         operation: `仅下载 ${scope.paths.length} 条指定路径到本机`,
@@ -6199,7 +6207,7 @@ function createLocalApiMethods() {
         localPath,
         pathRequired: true,
       });
-      const result = await syncFromRemote({ ...params, apiMode: true, localPath, paths: scope.paths });
+      const result = await syncFromRemote({ ...params, apiMode: true, localPath, paths: scope.paths }, sftp);
       publishLocalApiEvent("sync.downloadPaths", { localPath, remotePath: result.remotePath, paths: scope.paths });
       return result;
     },
@@ -9049,6 +9057,13 @@ async function runRemoteTarExtractCore({ localPath, sftp, downloadScope, timeout
       remotePath: String(sftp && sftp.remotePath || ""),
       host: String(sftp && sftp.host || ""),
     });
+    if (controller.status === "cancelled") {
+      controller.dispose();
+      const error = new Error("传输已取消");
+      error.apiData = { notStarted: true };
+      reject(error);
+      return;
+    }
     const sshProc = spawn("ssh", getSshArgs(sftp, remoteCommand), {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],

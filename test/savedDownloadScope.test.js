@@ -9,7 +9,7 @@ const slice = (from, to) => {
   if (start < 0 || end < 0) throw Error('source missing: ' + from);
   return source.slice(start, end);
 };
-const code = slice('async function syncFromRemoteCore(', 'async function markHandoffReady(')
+const code = slice('function resolveDownloadSftp(', 'async function markHandoffReady(')
   + slice('function targetScopeKey(', 'const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES')
   + slice('function readTargetDownloadScope(', 'function writeTargetDownloadScope(');
 
@@ -25,9 +25,9 @@ function fixture(contents) {
     DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB: 1024, DEFAULT_HANDOFF_MARKER: 'marker',
     toPosixPath: value => value.replace(/\\/g, '/'), getPrimaryWorkspaceFolder: () => ({}), getWorkspaceRoot: () => '/project',
     resolveUploadSftp: () => sftp, readSftpConfig: () => sftp,
-    confirmTransferPath: async () => { state.calls.push('confirm'); state.afterConfirm?.(); },
+    confirmTransferPath: async ({sftp}) => { state.calls.push('confirm'); state.confirmed = sftp; state.afterConfirm?.(); },
     readRemoteHandoffMarker: async () => { state.calls.push('marker'); return null; },
-    downloadRemoteToLocal: async ({ downloadScope }) => { state.calls.push('download'); state.scope = downloadScope; },
+    downloadRemoteToLocal: async ({ downloadScope, sftp }) => { state.calls.push('download'); state.scope = downloadScope; state.downloadTarget = sftp; },
     assertSafeScopedLocalPaths: () => state.calls.push('paths'), writeLocalSessionRecord: () => {}, writeUploadState: () => {},
     getDeviceName: () => 'fake', formatError: error => error.message,
     vscode: { workspace: { getConfiguration: () => ({ get: () => 'marker' }) }, window: { showInformationMessage: async () => {}, showErrorMessage: () => {} } },
@@ -70,4 +70,56 @@ test('ordinary UI and API default or explicit path behavior is retained', async 
   const f = fixture(undefined); await f.syncFromRemoteCore({ localPath: '/project', apiMode: true, paths: ['results/a.csv'] });
   assert.deepEqual(f.state.calls, ['confirm', 'marker', 'paths', 'download']);
   assert.deepEqual(JSON.parse(JSON.stringify(f.state.scope)), { paths: ['results/a.csv'], extensions: ['*'], maxFileSizeMB: null, noSizeLimit: true });
+});
+
+test('download API preview and execution share the resolved project or explicit source', async () => {
+  const localPath = path.resolve('fixture-project');
+  const active = { id: 'a', host: 'shared-a', user: 'alice', port: 2200, remotePath: '/a' };
+  const config = { host: 'project-b', username: 'bob', port: 22, remotePath: '/b' };
+  const sshBinding = { alias: 'worker-c', hostname: 'worker-c.example', user: 'carol', port: 2201,
+    requestedUser: 'carol', requestedPort: 2201, authentication: [] };
+  const explicit = { host: 'worker-c', user: 'carol', port: 2201, remotePath: '/c', sshBinding };
+  let confirmed, executed, innerConfirmed;
+  const box = {
+    path, process, fs: { existsSync: () => false }, TARGET_DOWNLOAD_SCOPE_STATE: 'scope.json',
+    DEFAULT_DOWNLOAD_EXTENSIONS: ['*'], DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB: 1024, DEFAULT_HANDOFF_MARKER: 'marker',
+    DEFAULT_IGNORES: [], FIXED_IGNORES: [], toPosixPath: value => value.replace(/\\/g, '/'),
+    readSftpConfig: () => config, readSharedServers: () => ({ servers: [active] }), getActiveSharedServer: () => active,
+    registeredTaskRoot: () => '', registeredTaskRoots: () => [], normalizeSshPort: (value, fallback) => Number(value) || fallback,
+    mergeIgnorePatterns: (...groups) => groups.flat(), resolvedConnectTimeoutSeconds: () => 15,
+    getPrimaryWorkspaceFolder: () => ({}), getWorkspaceRoot: () => localPath,
+    resolveLocalWorkspacePath: value => value, withHostOperationLease: async (_type, _label, _root, work) => work(),
+    explicitDownloadScope: params => ({ paths: params.paths }),
+    requireApiConfirmation: (_params, detail) => { confirmed = detail.sftp; },
+    confirmTransferPath: async ({sftp}) => { innerConfirmed = sftp; },
+    readRemoteHandoffMarker: async () => null, downloadRemoteToLocal: async ({sftp}) => { executed = sftp; },
+    assertSafeScopedLocalPaths: () => {}, writeLocalSessionRecord: () => {}, writeUploadState: () => {}, getDeviceName: () => 'fake',
+    vscode: { workspace: { getConfiguration: () => ({ get: () => 'marker' }) }, window: { showInformationMessage: async () => {} } },
+    publishLocalApiEvent: () => {},
+  };
+  const handlers = vm.runInNewContext(
+    slice('async function syncFromRemote(options', '\nfunction boundSshIdentity(')
+    + slice('function boundSshIdentity(', '\nlet sshConfigInspectionTransport')
+    + slice('function resolveUploadSftp(', 'function createCodeSyncState(') + code
+    + '\n({' + slice('    "sync.fromRemote":', '    "sync.downloadMappedPaths":') + '})', box);
+  for (const [method, params, host, user, remotePath] of [
+    ['sync.fromRemote', {}, 'project-b', 'bob', '/b'],
+    ['sync.fromRemote', { server: explicit }, 'worker-c', 'carol', '/c'],
+    ['sync.fromRemote', { server: explicit, projectBinding: { localRoot: localPath, remoteRoot: '/c' } }, 'worker-c', 'carol', '/c'],
+    ['sync.downloadPaths', { server: { host: 'partial-c' }, paths: ['out'] }, 'partial-c', 'bob', '/b'],
+  ]) {
+    await handlers[method]({ localPath, ...params });
+    assert.equal(executed, innerConfirmed);
+    assert.equal(confirmed.host, host); assert.equal(executed.host, host);
+    assert.equal(confirmed.username, user); assert.equal(executed.username, user);
+    assert.equal(confirmed.remotePath, remotePath); assert.equal(executed.remotePath, remotePath);
+    if (params.server?.sshBinding) assert.equal(executed.sshBinding.hostname, sshBinding.hostname);
+  }
+});
+
+test('download core uses the already confirmed source without resolving it again', async () => {
+  const f = fixture(undefined), target = { host: 'worker-b', username: 'bob', remotePath: '/b' };
+  await f.syncFromRemoteCore({ localPath: '/project', apiMode: true }, target);
+  assert.equal(f.state.confirmed, target);
+  assert.equal(f.state.downloadTarget, target);
 });
