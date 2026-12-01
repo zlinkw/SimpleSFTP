@@ -678,19 +678,26 @@ function emptySharedServers() {
 }
 
 function readSharedServers(includeDisabled = false) {
+  let contents;
   try {
-    if (!fs.existsSync(SHARED_SERVER_FILE)) return emptySharedServers();
-    const parsed = JSON.parse(fs.readFileSync(SHARED_SERVER_FILE, "utf8"));
-    return {
+    contents = fs.readFileSync(SHARED_SERVER_FILE, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return emptySharedServers();
+    throw error;
+  }
+  const parsed = JSON.parse(contents);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.servers)
+      || parsed.servers.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+    throw new Error("共享服务器配置格式无效。");
+  }
+  return {
+      ...parsed,
       version: 1,
       updatedAt: parsed.updatedAt || new Date().toISOString(),
       updatedBy: parsed.updatedBy || "simple-sftp",
       activeServerId: parsed.activeServerId || "",
-      servers: Array.isArray(parsed.servers) ? parsed.servers.filter((item) => item && (includeDisabled || item.enabled !== false)) : [],
-    };
-  } catch {
-    return emptySharedServers();
-  }
+      servers: parsed.servers.filter((item) => includeDisabled || item.enabled !== false),
+  };
 }
 
 function writeSharedServers(data) {
@@ -736,8 +743,8 @@ function startSharedServerWatcher() {
 }
 
 async function selectServer() {
-  const data = readSharedServers();
-  const items = data.servers.map((item) => ({
+  const data = readSharedServers(true);
+  const items = data.servers.filter((item) => item.enabled !== false).map((item) => ({
     label: item.label || item.id,
     description: `${item.user || ""}@${item.host}${item.remotePath ? ":" + item.remotePath : ""}`,
     id: item.id,
@@ -769,7 +776,7 @@ async function importSharedSshConfig() {
 
 function importSharedSshConfigCore() {
   const imported = readProfilesFromSshConfig();
-  const data = readSharedServers();
+  const data = readSharedServers(true);
   const byId = new Map(data.servers.map((item) => [item.id, item]));
   for (const item of imported) byId.set(item.id, { ...byId.get(item.id), ...item, enabled: true });
   const next = { ...data, servers: [...byId.values()] };
@@ -866,10 +873,10 @@ class ActionTreeItem extends vscode.TreeItem {
   }
 }
 
-async function createOrOpenProject(options = {}) {
+async function createOrOpenProject(options = {}, resolvedTarget) {
   try {
     const cfg = vscode.workspace.getConfiguration("simpleSftp");
-    const target = resolveCreateProjectTarget(getActiveSharedServer(), cfg, options);
+    const target = resolvedTarget || resolveCreateProjectTargetForOptions(cfg, options);
     const writeAgentsFile = cfg.get("writeAgentsFile");
 
     const remotePath = options.apiMode
@@ -931,6 +938,25 @@ async function createOrOpenProject(options = {}) {
     if (options.apiMode) throw error;
     vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
+}
+
+function resolveCreateProjectTargetForOptions(cfg, options = {}) {
+  const active = getActiveSharedServer() || {};
+  const incoming = options.server && typeof options.server === "object" ? options.server : {};
+  const shared = sharedServerForOptions(options, incoming);
+  const item = { ...active, ...shared, ...incoming };
+  for (const key of ["host", "sftpHost", "sshHost", "sshConfigHost", "sshConfigAlias", "user", "username", "port", "sshPort", "remoteBase", "localBase", "execHost"]) {
+    if (options[key] !== undefined) item[key] = options[key];
+  }
+  const explicit = options.server || options.targetId || options.id || options.host || options.sftpHost
+    || options.sshHost || options.sshConfigHost || options.sshConfigAlias || options.projectBinding;
+  if (!explicit) return resolveCreateProjectTarget(item, cfg, options);
+  const connection = apiTransferSftp(options);
+  Object.assign(item, { host: connection.host, sftpHost: connection.host, sshHost: connection.host,
+    user: connection.username, username: connection.username, port: connection.port, sshPort: connection.port });
+  const target = resolveCreateProjectTarget(item, cfg, options);
+  target.sftp = { ...target.sftp, ...connection, remotePath: target.remoteBase };
+  return target;
 }
 
 function resolveCreateProjectTarget(server, cfg, options = {}) {
@@ -1036,16 +1062,16 @@ function formatSftpTargetSummary(localPath, sftp) {
   return `SimpleSFTP 目标：${user}${sftp.host}:${port} ${sftp.remotePath} -> ${localPath}`;
 }
 
-async function updateWorkspaceTarget(options = {}) {
+async function updateWorkspaceTarget(options = {}, resolvedTarget) {
   const localPath = String(options.localPath || getWorkspaceRoot()).trim();
   if (!localPath)
     throw new Error("target.update 缺少本地工作区 localPath。");
   return withHostOperationLease("update-target", "更新 SFTP 工作区目标", localPath, () =>
-    updateWorkspaceTargetCore({ ...options, localPath })
+    updateWorkspaceTargetCore({ ...options, localPath }, resolvedTarget)
   );
 }
 
-async function updateWorkspaceTargetCore(options = {}) {
+function resolveWorkspaceTarget(options = {}) {
   const localPath = String(options.localPath || "").trim();
   if (!localPath)
     throw new Error("target.update 缺少本地工作区 localPath。");
@@ -1077,6 +1103,13 @@ async function updateWorkspaceTargetCore(options = {}) {
     openSsh: true,
     ignore,
   };
+  return sftp;
+}
+
+async function updateWorkspaceTargetCore(options = {}, resolvedTarget) {
+  const localPath = String(options.localPath || "").trim();
+  const sftp = resolvedTarget || resolveWorkspaceTarget(options);
+  const { host, username, port, remotePath, ignore } = sftp;
   const configPath = path.join(localPath, ".vscode", "sftp.json");
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, `${JSON.stringify(sftp, null, 2)}\n`, "utf8");
@@ -3179,8 +3212,9 @@ async function uploadWorkspace(options = {}) {
     const operationId = nextTransferId("upload-workspace");
     try {
       const target = resolveUploadSftp(localPath, options);
-      const origin = { method: "upload.workspace", kind: "workspace-upload", targetId: String(options.targetId || ""),
-        localPath, host: String(target?.host || ""), port: target?.port, remotePath: String(target?.remotePath || ""),
+      const origin = { method: "upload.workspace", kind: "workspace-upload", targetId: String(options.targetId || options.server?.id || ""),
+        ...(options.server?.id ? { id: String(options.server.id) } : {}),
+        localPath, host: String(target?.host || ""), port: target?.port, remotePath: String(target?.remotePath || ""), username: target?.username || "",
         ...(target?.projectBoundTarget ? { projectBoundTarget: true, username: target.username, sshBinding: target.sshBinding } : {}) };
       const scope = workspaceUploadTransferScope(options, origin, operationId);
       await beginTransferOperation(operationId, "", true, transferRequestKey("upload.workspace", options), undefined, scope, origin);
@@ -3592,11 +3626,16 @@ function sharedServerForOptions(options, server) {
   const candidates = sharedServerCandidateKeys(options, server);
   if (!candidates.length) return {};
   const data = readSharedServers();
-  const found = data.servers.find((item) => {
-    if (!item) return false;
+  const explicitIds = [options?.targetId, options?.id, server?.targetId, server?.id,
+    typeof options?.server === "string" ? options.server : ""].map((value) => String(value || "").trim()).filter(Boolean);
+  const idCandidates = explicitIds.flatMap((id) => [id, id.replace(/-(agent-runtime|runtime|code-sync|workspace|files)$/i, "")]);
+  const exact = data.servers.find((item) => explicitIds.some((id) => item.id === id));
+  const compatibleId = data.servers.find((item) => idCandidates.some((id) => String(item.id || "").toLowerCase() === id.toLowerCase()));
+  const hasExplicitId = Boolean(options?.targetId || options?.id || server?.targetId || server?.id);
+  const found = exact || compatibleId || (!hasExplicitId && data.servers.find((item) => {
     const keys = sharedServerCandidateKeys(item, item);
     return keys.some((key) => candidates.some((candidate) => candidate.toLowerCase() === key.toLowerCase()));
-  });
+  }));
   if (!found && typeof options?.server === "string" && options.server.trim()) {
     throw new Error(`未找到指定的 SFTP 服务器：${options.server.trim()}`);
   }
@@ -6019,7 +6058,7 @@ function createLocalApiMethods() {
       return { ok: true, key, reset: true };
     },
     "servers.list": async () => {
-      const data = readSharedServers();
+      const data = readSharedServers(true);
       return {
         ok: true,
         activeServerId: data.activeServerId,
@@ -6030,7 +6069,7 @@ function createLocalApiMethods() {
       const incoming = params.server && typeof params.server === "object" && !Array.isArray(params.server)
         ? params.server
         : params;
-      const data = readSharedServers();
+      const data = readSharedServers(true);
       const incomingId = String(incoming.id || "").trim();
       const existing = data.servers.find((item) =>
         incomingId ? item.id === incomingId : Boolean(incoming.label && item.label === incoming.label)
@@ -6059,7 +6098,7 @@ function createLocalApiMethods() {
     },
     "servers.delete": async (params = {}) => {
       const id = String(params.id || params.serverId || "").trim();
-      const data = readSharedServers();
+      const data = readSharedServers(true);
       const server = data.servers.find((item) => item.id === id);
       if (!server)
         throw new Error("未找到指定服务器：" + (id || "-"));
@@ -6071,7 +6110,7 @@ function createLocalApiMethods() {
         pathRequired: false,
       });
       const servers = data.servers.filter((item) => item.id !== id);
-      const activeServerId = data.activeServerId === id ? (servers[0]?.id || "") : data.activeServerId;
+      const activeServerId = data.activeServerId === id ? (servers.find((item) => item.enabled !== false)?.id || "") : data.activeServerId;
       writeSharedServers({ ...data, servers, activeServerId });
       updateServerStatusButton();
       publishLocalApiEvent("servers.delete", { id, activeServerId });
@@ -6079,8 +6118,8 @@ function createLocalApiMethods() {
     },
     "servers.setActive": async (params = {}) => {
       const id = String(params.id || params.serverId || "").trim();
-      const data = readSharedServers();
-      const server = data.servers.find((item) => item && item.id === id);
+      const data = readSharedServers(true);
+      const server = data.servers.find((item) => item.id === id && item.enabled !== false);
       if (!server) throw new Error("未找到指定服务器：" + (id || "-"));
       requireApiConfirmation(params, {
         method: "servers.setActive",
@@ -6130,17 +6169,7 @@ function createLocalApiMethods() {
       const localPath = String(params.localPath || getWorkspaceRoot() || "").trim();
       if (!localPath)
         throw new Error("target.update 缺少本地工作区 localPath。");
-      const patch = params.patch && typeof params.patch === "object" && !Array.isArray(params.patch)
-        ? params.patch
-        : {};
-      const sftp = apiTransferSftp({ ...params, localPath });
-      const preview = {
-        ...sftp,
-        host: String(patch.host || sftp.host || "").trim(),
-        port: normalizeSshPort(patch.port ?? patch.sshPort ?? sftp.port, 22),
-        username: String(patch.username ?? patch.user ?? sftp.username ?? "").trim(),
-        remotePath: String(patch.remotePath || sftp.remotePath || "").trim().replace(/\/+$/, ""),
-      };
+      const preview = resolveWorkspaceTarget({ ...params, localPath });
       requireApiConfirmation(params, {
         method: "target.update",
         operation: "更新 SFTP 工作区目标",
@@ -6148,7 +6177,7 @@ function createLocalApiMethods() {
         localPath,
         pathRequired: true,
       });
-      const result = await updateWorkspaceTarget({ ...params, apiMode: true, localPath });
+      const result = await updateWorkspaceTarget({ ...params, apiMode: true, localPath }, preview);
       publishLocalApiEvent("target.update", {
         localPath,
         remotePath: result.remotePath,
@@ -6159,16 +6188,18 @@ function createLocalApiMethods() {
     "project.create": async (params = {}) => {
       const remotePath = String(params.remotePath || "").trim();
       if (!remotePath) throw new Error("缺少远端项目目录 remotePath。");
-      const sftp = apiTransferSftp(params);
-      sftp.remotePath = remotePath;
+      const cfg = vscode.workspace.getConfiguration("simpleSftp");
+      const target = resolveCreateProjectTargetForOptions(cfg, params);
+      const sftp = { ...target.sftp, remotePath: remotePath.replace(/\/+$/, "") };
+      const localPath = String(params.localPath || path.join(target.localBase, path.posix.basename(sftp.remotePath))).trim();
       requireApiConfirmation(params, {
         method: "project.create",
         operation: "创建 SFTP 工作区",
         sftp,
-        localPath: String(params.localPath || ""),
+        localPath,
         pathRequired: true,
       });
-      const result = await createOrOpenProject({ ...params, apiMode: true });
+      const result = await createOrOpenProject({ ...params, apiMode: true, localPath }, target);
       publishLocalApiEvent("project.create", {
         localPath: result && result.localPath,
         remotePath: result && result.remotePath,
@@ -6512,7 +6543,8 @@ function createLocalApiMethods() {
         const localPath = resolveLocalWorkspacePath(params.localPath, "上传工作区");
         const target = resolveUploadSftp(localPath, params);
         expectedUploadTarget = target;
-        origin = { method: name, kind: params._codeSyncOrigin === "simpleexperiment" ? "simpleexperiment-code" : "workspace-upload", targetId: String(params.targetId || ""),
+        origin = { method: name, kind: params._codeSyncOrigin === "simpleexperiment" ? "simpleexperiment-code" : "workspace-upload", targetId: String(params.targetId || params.server?.id || ""),
+          ...(params.server?.id ? { id: String(params.server.id) } : {}),
           localPath, host: String(target.host || ""), port: target.port, remotePath: String(target.remotePath || ""), username: target.username || "",
           ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding,
             taskObservationSocket: target.taskObservationSocket } : {}) };
@@ -6773,7 +6805,7 @@ function sanitizeServerProfile(input, existing = {}) {
     ...input,
     id,
     label: String(input.label || existing.label || id).trim() || id,
-    enabled: input.enabled !== false,
+    enabled: input.enabled === undefined ? existing.enabled !== false : input.enabled !== false,
     source: String(input.source || existing.source || "api").trim() || "api",
     sshPort,
     port: sshPort,
