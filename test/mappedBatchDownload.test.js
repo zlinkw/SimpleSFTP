@@ -732,3 +732,20 @@ test("a truncated gzip footer fails without replacing the current metrics file",
   await assert.rejects(__test.createLocalApiMethods()["sync.downloadMappedPaths"](params), /unexpected end|打包流|解包/);
   assert.equal(fs.readFileSync(path.join(root, "out/a.csv"), "utf8"), "last-good");
 });
+
+test('case distinct remote files survive memory mapping while Windows destinations remain protected', async () => {
+  __test.setTransferSettlementTestContext({instanceId:'case-memory',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mapped-case-'));
+  const bodies=[Buffer.from('upper'),Buffer.from('lower')];
+  const entries=['A.csv','a.csv'].map((name,index)=>({remotePath:'results/'+name,localRelativePath:'out/'+name,
+    bytes:bodies[index].length,sha256:require('crypto').createHash('sha256').update(bodies[index]).digest('hex')}));
+  const disk=()=>__test.normalizeMappedDownloadEntries({entries,metricsOnly:true,compression:'none'});
+  if(process.platform==='win32')assert.throws(disk,/本机路径重复/);else assert.equal(disk().entries.length,2);
+  assert.equal(__test.normalizeMappedDownloadEntries({entries:entries.map(entry=>({...entry,localRelativePath:'unused/same.csv'})),memoryOnly:true,metricsOnly:true}).entries.length,2);
+  __test.setMappedDownloadTransport(()=>tarStream(bodies.map((body,index)=>({name:'mapped/'+index,body}))));
+  try {
+    const result=await __test.createLocalApiMethods()['sync.downloadMappedPaths'](baseParams(root,entries,{memoryOnly:true,metricsOnly:true,compression:'none'}));
+    assert.deepEqual(result.entries.map(entry=>entry.remotePath),['results/A.csv','results/a.csv']);
+    assert.deepEqual(result.entries.map(entry=>Buffer.from(entry.dataBase64,'base64')),bodies);assert.deepEqual(fs.readdirSync(root),[]);
+  } finally {__test.setMappedDownloadTransport(null)}
+});

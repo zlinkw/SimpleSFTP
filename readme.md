@@ -29,7 +29,8 @@ SimpleSFTP 与 [SimpleExperiment](https://github.com/zlinkw/SimpleExperiment) �
 - 可选的保存后增量上传。
 - 共享服务器配置，可从 `~/.ssh/config` 导入。 `servers.list` 包含停用配置；选择列表只显示启用项。保存、切换和导入保留其他配置，配置文件损坏或读取失败时显示错误。
 - 创建项目和更新目标时，确认展示的目标与写入的配置一致；服务器 ID 优先于显示名。上传操作保留已有服务器 ID 供原传输的取消和对账使用。
-- 独立的远端下载范围；上传与下载范围分别配置。
+- 独立的远端下载范围；上传与下载范围分别配置。 范围文件损坏或无法读取时会报错，不会改为全量下载或覆盖其他目标。
+- 服务器配置的 `privateKeyPath` 是本机 OpenSSH 私钥文件路径；Worker 间传输需要该密钥时由本机转发，不复制私钥。
 - 上传前强制确认本机路径、服务器账号和远端目标路径。
 - 本机 JSON-RPC API；自动化调用统一使用 `simpleex sftp ...`（`simple-sftp-api` 独立 CLI 已撤销）。
 

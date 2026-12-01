@@ -11,7 +11,7 @@ const READ_ONLY_SETTLEMENT_METHODS = ["sync.downloadMappedPaths", "sync.projectI
 function identityOf(value) {
   if (!value || typeof value !== "object") return undefined;
   const result = {};
-  for (const key of ["id", "name", "host", "hostname", "remotePath", "path", "port", "user", "username"])
+  for (const key of ["id", "name", "host", "hostname", "remotePath", "path", "port", "user", "username", "privateKeyPath"])
     if (value[key] !== undefined && value[key] !== null) {
       if (!["string", "number"].includes(typeof value[key]) || String(value[key]).length > 4096) throw new Error("INVALID_TRANSFER_IDENTITY");
       result[key] = value[key];

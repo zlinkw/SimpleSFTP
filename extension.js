@@ -984,6 +984,7 @@ function resolveCreateProjectTarget(server, cfg, options = {}) {
       port,
       username,
       remotePath: remoteBase,
+      ...(item.privateKeyPath ? { privateKeyPath: String(item.privateKeyPath) } : {}),
     },
   };
 }
@@ -1264,7 +1265,8 @@ function directSyncTarget(value, label, allowDefaultUsername = false) {
       throw new Error(`${label} 项目服务器绑定不完整或不一致。`);
     if (!item.sshBinding && !allowDefaultUsername) throw new Error(`${label} 缺少经确认的 SSH 有效目标。`);
     const sshBinding = item.sshBinding ? boundSshIdentity(item.sshBinding, host, username, port) : undefined;
-    return { host, username, remotePath, port, taskObservationRoot: remotePath, taskObservationSocket: item.taskObservationSocket, projectBoundTarget: true, ...(sshBinding ? { sshBinding } : {}) };
+    return { host, username, remotePath, port, taskObservationRoot: remotePath, taskObservationSocket: item.taskObservationSocket, projectBoundTarget: true,
+      ...(item.privateKeyPath ? { privateKeyPath: String(item.privateKeyPath) } : {}), ...(sshBinding ? { sshBinding } : {}) };
   }
   const shared = sharedServerForOptions(item, item);
   const sharedHost = firstNonEmpty(shared.transferHost, shared.resolvedHost, shared.sftpHost, shared.sshHost, shared.host);
@@ -1276,7 +1278,12 @@ function directSyncTarget(value, label, allowDefaultUsername = false) {
   const inheritedRoot = typeof item.taskObservationRoot === "string" && item.taskObservationRoot.startsWith("/")
     && item.taskObservationRoot !== "/" && path.posix.normalize(item.taskObservationRoot) === item.taskObservationRoot ? item.taskObservationRoot : "";
   const taskObservationRoot = boundRoot || inheritedRoot;
-  return { host, username, remotePath, port, taskObservationSocket: item.taskObservationSocket, ...(taskObservationRoot ? { taskObservationRoot } : {}) };
+  const sameSharedConnection = String(sharedHost).toLowerCase() === host.toLowerCase()
+    && normalizeSshPort(shared.sshPort || shared.port, 22) === port
+    && String(shared.user || shared.username || "").trim() === username;
+  const privateKeyPath = String(item.privateKeyPath ?? (sameSharedConnection ? shared.privateKeyPath : "") ?? "").trim();
+  return { host, username, remotePath, port, taskObservationSocket: item.taskObservationSocket,
+    ...(privateKeyPath ? { privateKeyPath } : {}), ...(taskObservationRoot ? { taskObservationRoot } : {}) };
 }
 
 function directSyncRelativePath(value) {
@@ -1589,7 +1596,7 @@ async function projectFileStats(options = {}) {
   const paths = [...new Map(options.paths.map((item) => {
     const relative = directSyncRelativePath(item);
     if (!projectTreePathAllowed(relative)) throw new Error(`文件属性路径属于插件或机器状态：${relative}`);
-    return [relative.toLowerCase(), relative];
+    return [relative, relative];
   })).values()];
   const script = [
     "import json,os,stat,sys",
@@ -2663,7 +2670,7 @@ async function transferChunkedServerFile(source, destination, name, timeoutMs, o
     // The local OpenSSH alias may resolve differently on the source Worker.
     // Keep explicitly bound projects on the same local endpoint resolution
     // used for their inventory and verification.
-    if (source.projectBoundTarget === true || destination.projectBoundTarget === true) {
+    if (source.projectBoundTarget === true || destination.projectBoundTarget === true || source.privateKeyPath || destination.privateKeyPath) {
       await relayTarFilesCore(source, destination, [name], timeoutMs, { ...options, sourceCommand, destinationCommand });
       return;
     }
@@ -2731,7 +2738,7 @@ async function transferPartitionedTarCore(source, destination, paths, timeoutMs,
           continue;
         }
         const directOptions = { ...options, stagingLane, transferId, groupPaths: group };
-        if (source.projectBoundTarget === true || destination.projectBoundTarget === true) {
+        if (source.projectBoundTarget === true || destination.projectBoundTarget === true || source.privateKeyPath || destination.privateKeyPath) {
           await relayTarFilesCore(source, destination, group, timeoutMs, directOptions);
           if (failed) return;
           completed += 1;
@@ -3541,6 +3548,8 @@ function resolveUploadSftp(localPath, options) {
     port,
     username: user,
     remotePath,
+    privateKeyPath: String(incomingServer.privateKeyPath ?? options.privateKeyPath ?? sharedServer.privateKeyPath
+      ?? (options.server || options.targetId || options.id ? "" : existing.privateKeyPath) ?? "").trim(),
     taskObservationRoot,
     taskObservationSocket: incomingServer.taskObservationSocket,
     uploadOnSave: false,
@@ -3586,6 +3595,7 @@ function resolveProjectBoundUpload(localPath, options) {
   if (!server.sshBinding) throw new Error("PROJECT_SSH_BINDING_INVALID：缺少经确认的 SSH 有效目标。");
   const target = { name: String(options.targetId || server.id || host), host, port,
     username, remotePath,
+    ...(server.privateKeyPath ? { privateKeyPath: String(server.privateKeyPath) } : {}),
     ...(server.sshBinding ? { sshBinding: boundSshIdentity(server.sshBinding, host, username, port) } : {}),
     taskObservationRoot: remotePath, taskObservationSocket: server.taskObservationSocket,
     protocol: "sftp", openSsh: true, projectBoundTarget: true,
@@ -4094,12 +4104,12 @@ function normalizeMappedDownloadEntries(options = {}) {
     const remotePath = normalizeMappedRelativePath(item.remotePath, "远端路径");
     const localRelativePath = normalizeMappedRelativePath(item.localRelativePath, "本机相对路径");
     rejectMappedDownloadKind(remotePath, options);
-    const remoteKey = remotePath.toLowerCase();
-    const localKey = localRelativePath.toLowerCase();
+    const remoteKey = remotePath;
+    const localKey = memoryOnly || process.platform !== "win32" ? localRelativePath : localRelativePath.toLowerCase();
     if (seenRemote.has(remoteKey)) throw new Error(`映射下载远端路径重复：${remotePath}`);
-    if (seenLocal.has(localKey)) throw new Error(`映射下载本机路径重复：${localRelativePath}`);
+    if (!memoryOnly && seenLocal.has(localKey)) throw new Error(`映射下载本机路径重复：${localRelativePath}`);
     seenRemote.set(remoteKey, remotePath);
-    seenLocal.set(localKey, localRelativePath);
+    if (!memoryOnly) seenLocal.set(localKey, localRelativePath);
     const declared = item.bytes == null || item.bytes === "" ? null : Number(item.bytes);
     if (declared != null && (!Number.isFinite(declared) || declared < 0 || declared > maxFileBytes)) {
       throw new Error(`映射下载条目超过单文件上限 ${maxFileBytes} 字节：${remotePath}`);
@@ -4197,35 +4207,42 @@ function assertSafeScopedLocalPaths(localPath, paths) {
   }
 }
 
-function readTargetDownloadScope(localPath, options, sftp, required = false) {
+function loadTargetDownloadScopes(localPath) {
   const file = targetDownloadScopeStatePath(localPath);
-  if (!required && !fs.existsSync(file)) return null;
+  let contents;
+  try { contents = fs.readFileSync(file, "utf8"); }
+  catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+  const state = JSON.parse(contents);
+  if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("下载范围文件格式无效。");
+  for (const item of Object.values(state)) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || !Array.isArray(item.paths)
+        || item.paths.some(value => typeof value !== "string" || !value.trim())
+        || item.extensions !== undefined && (!Array.isArray(item.extensions) || item.extensions.some(value => typeof value !== "string"))
+        || item.noSizeLimit !== undefined && typeof item.noSizeLimit !== "boolean")
+      throw new Error("下载范围条目格式无效。");
+    normalizeDownloadScope(item);
+  }
+  return state;
+}
+
+function readTargetDownloadScope(localPath, options, sftp, required = false) {
   try {
-    const state = JSON.parse(fs.readFileSync(file, "utf8"));
-    const item = state && typeof state === "object" ? state[targetScopeKey(options || {}, sftp || {})] : null;
-    if (!item || !Array.isArray(item.paths) || !item.paths.length
-      || required && item.paths.some(value => typeof value !== "string" || !value.trim())) {
+    const state = loadTargetDownloadScopes(localPath);
+    const item = state[targetScopeKey(options || {}, sftp || {})];
+    if (!item || !item.paths.length) {
       if (required) throw new Error("所选 Worker 没有有效的已保存下载范围。");
       return null;
     }
-    const scope = normalizeDownloadScope(item);
-    if (required && !scope.paths.length) throw new Error("所选 Worker 的下载范围为空。");
-    return scope;
+    return normalizeDownloadScope(item);
   } catch (error) {
     if (required) throw new Error("无法读取所选 Worker 的已保存下载范围：" + String(error.message || error), { cause: error });
-    return null;
+    throw error;
   }
 }
 
 function writeTargetDownloadScope(localPath, options, sftp, scope) {
   const file = targetDownloadScopeStatePath(localPath);
-  let state = {};
-  try {
-    state = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
-  } catch {
-    state = {};
-  }
+  const state = loadTargetDownloadScopes(localPath);
   const normalized = normalizeDownloadScope(scope);
   const key = targetScopeKey(options || {}, sftp || {});
   state[key] = {
@@ -4476,6 +4493,7 @@ async function writeWorkspace({
     port: normalizeSshPort(remoteSftp.port, 22),
     username: remoteSftp.username || userName || "",
     remotePath,
+    ...(remoteSftp.privateKeyPath ? { privateKeyPath: String(remoteSftp.privateKeyPath) } : {}),
     uploadOnSave: false,
     downloadOnOpen: false,
     useTempFile: false,
@@ -6715,6 +6733,8 @@ function apiTransferSftp(params = {}) {
     port,
     username,
     remotePath,
+    privateKeyPath: String(incoming.privateKeyPath ?? params.privateKeyPath ?? shared.privateKeyPath
+      ?? (params.server || params.targetId || params.id ? "" : active.privateKeyPath) ?? "").trim(),
     ...(incoming.sshBinding ? { sshBinding: incoming.sshBinding } : {}),
     connectTimeoutSeconds: resolvedConnectTimeoutSeconds(merged.connectTimeoutSeconds),
   };
@@ -6730,6 +6750,7 @@ function publicServerRecord(item) {
     port: normalizeSshPort(item.sshPort || item.port, 22),
     remotePath: String(item.remotePath || item.remoteBase || "").replace(/\/+$/, ""),
     sshConfigHost: item.sshConfigHost || item.sshConfigAlias || "",
+    privateKeyPath: String(item.privateKeyPath || ""),
     source: item.source || "",
     enabled: item.enabled !== false,
   };
@@ -9453,6 +9474,7 @@ function getSshTarget(sftp) {
 function getSshArgs(sftp, command) {
   const args = [];
   const binding = sftp?.sshBinding;
+  if (sftp?.privateKeyPath) args.push("-i", String(sftp.privateKeyPath));
   const port = normalizeSshPort(binding ? binding.requestedPort : sftp && sftp.port, 22);
   if (port !== 22) {
     args.push("-p", String(port));

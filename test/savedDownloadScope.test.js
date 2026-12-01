@@ -11,7 +11,7 @@ const slice = (from, to) => {
 };
 const code = slice('function resolveDownloadSftp(', 'async function markHandoffReady(')
   + slice('function targetScopeKey(', 'const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES')
-  + slice('function readTargetDownloadScope(', 'function writeTargetDownloadScope(');
+  + slice('function loadTargetDownloadScopes(', 'function writeTargetDownloadScope(');
 
 function fixture(contents) {
   const state = { contents, calls: [], scope: undefined };
@@ -81,7 +81,7 @@ test('download API preview and execution share the resolved project or explicit 
   const explicit = { host: 'worker-c', user: 'carol', port: 2201, remotePath: '/c', sshBinding };
   let confirmed, executed, innerConfirmed;
   const box = {
-    path, process, fs: { existsSync: () => false }, TARGET_DOWNLOAD_SCOPE_STATE: 'scope.json',
+    path, process, fs: { readFileSync: () => { throw Object.assign(Error('missing'), { code: 'ENOENT' }); } }, TARGET_DOWNLOAD_SCOPE_STATE: 'scope.json',
     DEFAULT_DOWNLOAD_EXTENSIONS: ['*'], DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB: 1024, DEFAULT_HANDOFF_MARKER: 'marker',
     DEFAULT_IGNORES: [], FIXED_IGNORES: [], toPosixPath: value => value.replace(/\\/g, '/'),
     readSftpConfig: () => config, readSharedServers: () => ({ servers: [active] }), getActiveSharedServer: () => active,
@@ -122,4 +122,26 @@ test('download core uses the already confirmed source without resolving it again
   await f.syncFromRemoteCore({ localPath: '/project', apiMode: true }, target);
   assert.equal(f.state.confirmed, target);
   assert.equal(f.state.downloadTarget, target);
+});
+
+
+test('optional scope rejects corrupt state while missing and empty scopes retain defaults', async () => {
+  for (const input of [undefined, '{}', JSON.stringify({ a: { paths: [] } })]) {
+    const f=fixture(input); await f.syncFromRemoteCore({localPath:'/project',apiMode:true});
+    assert.equal(f.state.scope,null); assert.equal(f.state.calls.at(-1),'download');
+  }
+  for (const input of ['{', '[]', JSON.stringify({a:{paths:'bad'}}), JSON.stringify({a:{paths:[' ']}}), Object.assign(Error('denied'),{code:'EACCES'})]) {
+    const f=fixture(input); await assert.rejects(f.syncFromRemoteCore({localPath:'/project',apiMode:true}));
+    assert.equal(f.state.calls.includes('download'),false);
+  }
+});
+
+test('saving download scope preserves other targets and refuses invalid existing state', () => {
+  const state={ contents:JSON.stringify({other:{paths:['results'],extensions:['*'],maxFileSizeMB:64}}),writes:0 };
+  const fakeFs={readFileSync:()=>{if(state.contents instanceof Error)throw state.contents;return state.contents},mkdirSync:()=>{},writeFileSync:(_f,content)=>{state.writes++;state.contents=content}};
+  const box={fs:fakeFs,path,TARGET_DOWNLOAD_SCOPE_STATE:'scope.json',DEFAULT_DOWNLOAD_EXTENSIONS:['*'],DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB:1024,toPosixPath:v=>v.replace(/\\/g,'/')};
+  const fn=vm.runInNewContext(slice('function targetScopeKey(', 'const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES')+slice('function loadTargetDownloadScopes(', 'function relativeRemoteScopePath(')+'\nwriteTargetDownloadScope',box);
+  const sftp={host:'host',remotePath:'/p'};fn('/project',{targetId:'a'},sftp,{paths:['out']});
+  assert.deepEqual(JSON.parse(state.contents).other.paths,['results']);const count=state.writes;
+  for(const contents of ['{',JSON.stringify({other:{paths:'bad'}}),Object.assign(Error('denied'),{code:'EACCES'})]){state.contents=contents;assert.throws(()=>fn('/project',{targetId:'a'},sftp,{paths:['out']}));assert.equal(state.writes,count)}
 });

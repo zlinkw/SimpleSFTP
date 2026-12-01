@@ -45,7 +45,7 @@ test('confirmed bound single-file stream uses the declared byte count', () => {
   const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
   const first = source.indexOf('function normalizeMappedDownloadEntries('), last = source.indexOf('\n}', first) + 2;
   assert.ok(first >= 0 && last > first);
-  const sandbox = { MAPPED_DOWNLOAD_MAX_ENTRIES: 256, mappedDownloadMaxFileBytes: () => 128,
+  const sandbox = { process, MAPPED_DOWNLOAD_MAX_ENTRIES: 256, mappedDownloadMaxFileBytes: () => 128,
     mappedDownloadMaxBatchBytes: () => 128, normalizeMappedRelativePath: value => value,
     rejectMappedDownloadKind: () => {}, requestedTransferCompression: () => 'auto', transferCompression: () => 'none' };
   const normalize = vm.runInNewContext(source.slice(first, last) + '\nnormalizeMappedDownloadEntries', sandbox);
@@ -91,4 +91,83 @@ test('branch inventory uses the frozen SSH alias and authentication', async () =
   assert.equal(observed.projectBoundTarget, true);
   assert.equal(installs, 0);
   assert.equal(readOptions.remoteMutation, false);
+});
+
+test('local private key reaches both SSH endpoints without entering remote commands', async () => {
+  const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
+  const a=source.indexOf('function getSshTarget('),b=source.indexOf('function upsertAgentsFile(',a);
+  const getArgs=vm.runInNewContext(source.slice(a,b)+'\ngetSshArgs',{defaultConnectTimeoutSeconds:5});
+  const binding={alias:'alias',requestedUser:'',requestedPort:22};
+  const args=getArgs({host:'alias',username:'alice',privateKeyPath:'C:/keys/local key',sshBinding:binding},'echo ok');
+  assert.deepEqual(Array.from(args).slice(0,2),['-i','C:/keys/local key']);
+  assert.equal(args.at(-2),'alias');assert.equal(args.at(-1),'echo ok');
+  assert.equal(getArgs({host:'alias',username:'alice'},'true').includes('-i'),false);
+  const start=source.indexOf('async function transferPartitionedTarCore('),end=source.indexOf('function fpsyncProgressTitle(',start);
+  const calls=[];
+  const sandbox={require,Promise,Math,Number,Buffer,FPSYNC_PARALLEL_STREAMS:2,FPSYNC_MAX_BATCH_BYTES:512*1024*1024,
+    partitionTransferPaths:paths=>[paths],relayTarFilesCore:async(from,to,paths)=>calls.push({from,to,paths}),
+    currentRemoteTransferGuard:()=>{throw Error('direct remote command must not be built')}};
+  vm.createContext(sandbox);vm.runInContext(source.slice(start,end)+'\nthis.run=transferPartitionedTarCore;',sandbox);
+  for(const side of ['source','destination']){
+    const from={host:'a',remotePath:'/p'},to={host:'b',remotePath:'/p'};
+    (side==='source'?from:to).privateKeyPath='C:/keys/local key';
+    await sandbox.run(from,to,['out/a'],0,undefined,{});
+  }
+  assert.equal(calls.length,2);assert.equal(calls[0].from.privateKeyPath,'C:/keys/local key');assert.equal(calls[1].to.privateKeyPath,'C:/keys/local key');
+  const c=source.indexOf('async function transferChunkedServerFile('),d=source.indexOf('async function transferPartitionedTar(',c),chunkCalls=[];
+  const chunkBox={Number,JSON,Buffer,transferContext:{getStore:()=>undefined},remoteTransferOutcomeUnknown:()=>false,
+    stagedLogicalKey:()=> 'id',directSyncRelativePath:v=>v,transferScope64:v=>v,chunkTransferCommand:(_target,request)=>request.mode,
+    currentRemoteTransferGuard:()=>({command:'status',header:Buffer.alloc(0)}),runRemoteBatchSsh:async()=>JSON.stringify({offset:0,chunkBytes:8*1024*1024}),
+    compressionStreamCommand:()=>'',shellQuote:v=>v,relayTarFilesCore:async(from,to,_paths,_timeout,options)=>chunkCalls.push({from,to,options})};
+  vm.createContext(chunkBox);vm.runInContext(source.slice(c,d)+'\nthis.run=transferChunkedServerFile;',chunkBox);
+  for(const side of ['source','destination']){
+    const from={host:'a',remotePath:'/p'},to={host:'b',remotePath:'/p'};(side==='source'?from:to).privateKeyPath='C:/keys/local key';
+    await chunkBox.run(from,to,'out/a',0,{expectedFiles:{'out/a':{size:1,sha256:'a'.repeat(64)}},compression:'none'});
+  }
+  assert.equal(chunkCalls.length,2);assert.ok(chunkCalls.every(call=>!call.options.sourceCommand.includes('C:/keys/')));
+});
+
+test('private key survives original transfer recovery parameters', () => {
+  const { retryIdentity,clientRequestKey,simpleExperimentRequestKey }=require('../transfer-settlement');
+  const original={source:{id:'w1',host:'worker',privateKeyPath:'C:/keys/a'},destination:{id:'w2',host:'other',privateKeyPath:'C:/keys/b'}};
+  const recovered=retryIdentity(original);
+  assert.equal(recovered.source.privateKeyPath,original.source.privateKeyPath);assert.equal(recovered.destination.privateKeyPath,original.destination.privateKeyPath);
+  for(const key of [clientRequestKey,simpleExperimentRequestKey]){
+    assert.equal(key('sync.serverToServerFpsync',original),key('sync.serverToServerFpsync',recovered));
+    assert.notEqual(key('sync.serverToServerFpsync',original),key('sync.serverToServerFpsync',{...original,source:{...original.source,privateKeyPath:'C:/keys/other'}}));
+  }
+  const withoutKey=retryIdentity({source:{id:'w1',host:'worker'}});
+  assert.deepEqual(withoutKey,{localPath:'',remotePath:'',targetId:'',host:'',server:undefined,sftp:undefined,source:{id:'w1',host:'worker'},destination:undefined,target:undefined});
+});
+
+test('configured local key is retained by profile, target resolution and SSH argv', async () => {
+ const source=fs.readFileSync(require.resolve('../extension.js'),'utf8');
+ const get=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
+ const profile={id:'w',host:'worker',user:'alice',port:22,remotePath:'/p',privateKeyPath:'C:/keys/local key'};
+ const files=new Map();const fakeFs={mkdirSync:()=>{},writeFileSync:(name,value)=>files.set(name,value),existsSync:name=>files.has(name),readFileSync:name=>files.get(name)};
+ const box={fs:fakeFs,path:require('node:path'),process,DEFAULT_IGNORES:[],FIXED_IGNORES:[],defaultConnectTimeoutSeconds:5,
+  readSharedServers:()=>({servers:[profile]}),getActiveSharedServer:()=>profile,
+  registeredTaskRoot:()=>'',registeredTaskRoots:()=>[],mergeIgnorePatterns:()=>[],resolvedConnectTimeoutSeconds:()=>5};
+ const code=get('function resolveUploadSftp(', 'function createCodeSyncState(')+get('function apiTransferSftp(', 'function simpleSftpConfigSchema(')+get('function getSshTarget(', 'function upsertAgentsFile(')+get('async function writeWorkspace(', 'function getPrimaryWorkspaceFolder(')+get('function readSftpConfig(', 'function patternMatchesPath(');
+ vm.createContext(box);vm.runInContext(code,box);
+ assert.equal(box.publicServerRecord(profile).privateKeyPath,profile.privateKeyPath);
+ for(const target of [box.resolveUploadSftp('/local',{server:{id:'w'}}),box.apiTransferSftp({server:{id:'w'}})]){
+  assert.equal(target.privateKeyPath,profile.privateKeyPath);assert.deepEqual(Array.from(box.getSshArgs(target,'observe')).slice(0,2),['-i',profile.privateKeyPath]);
+ }
+ await box.writeWorkspace({localPath:'/local',projectName:'p',remotePath:'/p',sftp:profile,writeAgentsFile:false});
+ const saved=JSON.parse(files.get(require('node:path').join('/local','.vscode','sftp.json')));assert.equal(saved.privateKeyPath,profile.privateKeyPath);
+ const workspaceTarget=box.resolveUploadSftp('/local',{});assert.equal(box.readSftpConfig('/local').privateKeyPath,profile.privateKeyPath);
+ assert.deepEqual(Array.from(box.getSshArgs(workspaceTarget,'observe')).slice(0,2),['-i',profile.privateKeyPath]);
+ await box.writeWorkspace({localPath:'/plain',projectName:'p',remotePath:'/p',sftp:{host:'worker'},writeAgentsFile:false});
+ assert.equal(Object.hasOwn(JSON.parse(files.get(require('node:path').join('/plain','.vscode','sftp.json'))),'privateKeyPath'),false);
+});
+
+test('remote file statistics retain case distinct paths', async () => {
+ const source=fs.readFileSync(require.resolve('../extension.js'),'utf8');
+ const start=source.indexOf('async function projectFileStats('),end=source.indexOf('function projectInventoryScript(',start);let command;
+ const box={directSyncTarget:x=>x,directSyncRelativePath:x=>x,projectTreePathAllowed:()=>true,shellQuote:x=>String(x),transferTimeoutMs:()=>0,
+  runSsh:async(_target,cmd)=>{command=cmd;return JSON.stringify({files:{'A.txt':{size:1},'a.txt':{size:2}},missing:[]})}};
+ const run=vm.runInNewContext(source.slice(start,end)+'\nprojectFileStats',box);
+ const result=await run({source:{host:'worker',remotePath:'/p'},paths:['A.txt','a.txt','A.txt']});
+ assert.ok(command.includes('["A.txt","a.txt"]'));assert.deepEqual(Object.keys(result.files),['A.txt','a.txt']);
 });
