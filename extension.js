@@ -6278,15 +6278,6 @@ function createLocalApiMethods() {
       if (!id && !operationId) throw new Error("缺少 transferId 或 operationId。");
       const reason = String(params.reason || "用户通过 API 取消");
       let operation = operationId ? transferOperationLedger.get(operationId) : undefined;
-      if (params.consumerRoot !== undefined && operation) {
-        const savedRoot = operation.origin?.localPath || operation.origin?.consumerRoot || operation.recoveryContext?.params?.projectBinding?.localRoot
-          || operation.recoveryContext?.params?.consumerRoot || operation.recoveryContext?.params?.localPath;
-        const normalize = value => process.platform === "win32" ? path.win32.normalize(String(value || "")).toLowerCase() : path.resolve(String(value || ""));
-        if (!savedRoot || !params.consumerRoot)
-          return { ok: true, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
-        if (normalize(savedRoot) !== normalize(params.consumerRoot))
-          return { ok: true, operationId, cancelled: false, status: "identityMismatch", settled: false, instanceId: currentTransferApiInstanceId() };
-      }
       const selectedTransfer = id ? activeTransfers.get(id) : undefined;
       const selectedTransferOperationId = selectedTransfer?.operationId;
       const transferOperation = selectedTransfer?.operationId ? transferOperationLedger.get(selectedTransfer.operationId) : undefined;
@@ -6298,12 +6289,43 @@ function createLocalApiMethods() {
         return { ok: true, transferId: id, operationId, cancelled: false, status: transferOperation ? "identityMismatch" : "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
       if (operation && params.operationInstanceId && params.operationInstanceId !== operation.operationInstanceId)
         return { ok: true, transferId: id, operationId, cancelled: false, status: "identityMismatch", settled: false, operationInstanceId: operation.operationInstanceId, instanceId: currentTransferApiInstanceId() };
+      const boundOperation = operation || transferOperation;
+      const boundOperationId = operationId || selectedTransferOperationId;
+      const explicitRoot = params.consumerRoot !== undefined;
+      const normalizeRoot = value => process.platform === "win32" ? path.win32.normalize(String(value || "")).toLowerCase() : path.resolve(String(value || ""));
+      const rootStatus = () => {
+        if (!explicitRoot) return "";
+        const savedRoot = boundOperation?.origin?.localPath || boundOperation?.origin?.consumerRoot
+          || boundOperation?.recoveryContext?.params?.projectBinding?.localRoot
+          || boundOperation?.recoveryContext?.params?.consumerRoot || boundOperation?.recoveryContext?.params?.localPath
+          || selectedTransfer?.resourceOrigin?.localPath;
+        if (!savedRoot || !params.consumerRoot) return "outcomeUnknown";
+        return normalizeRoot(savedRoot) === normalizeRoot(params.consumerRoot) ? "" : "identityMismatch";
+      };
+      const rejected = status => ({ ok: true, transferId: id, operationId, cancelled: false, status, settled: false, instanceId: currentTransferApiInstanceId() });
+      const initialRootStatus = rootStatus();
+      if (initialRootStatus) return rejected(initialRootStatus);
+      const selectedTargets = explicitRoot && !id
+        ? [...activeTransfers.entries()].filter(([, transfer]) => transfer.operationId === operationId)
+        : undefined;
+      const bindingStatus = () => {
+        if (!explicitRoot) return "";
+        if (boundOperationId && transferOperationLedger.get(boundOperationId) !== boundOperation) return "outcomeUnknown";
+        if (id && (activeTransfers.get(id) !== selectedTransfer || selectedTransfer?.operationId !== selectedTransferOperationId)) return "outcomeUnknown";
+        if (selectedTargets && selectedTargets.some(([key, transfer]) => {
+          const current = activeTransfers.get(key);
+          return current && (current !== transfer || transfer.operationId !== operationId);
+        })) return "outcomeUnknown";
+        return rootStatus();
+      };
       if (operation && operation.status === "settled") {
         const settledOperation = operation;
         await transferLedgerWrite.catch(() => undefined);
         if (id && (activeTransfers.get(id) !== selectedTransfer || selectedTransfer.operationId !== selectedTransferOperationId))
           return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
         operation = transferOperationLedger.get(operationId);
+        const status = bindingStatus();
+        if (status) return rejected(status);
         if (operation === settledOperation && operation.status === "settled" && operation.persisted && !operation.resourceLeaseKeys?.length)
           return { ok: true, transferId: id, operationId, cancelled: true, status: "settled", settled: true, operationInstanceId: operation.operationInstanceId, instanceId: currentTransferApiInstanceId() };
         return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, operationInstanceId: operation?.operationInstanceId || "", instanceId: currentTransferApiInstanceId() };
@@ -6325,7 +6347,11 @@ function createLocalApiMethods() {
         return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
       if (id && (activeTransfers.get(id) !== selectedTransfer || selectedTransfer && selectedTransfer.operationId !== selectedTransferOperationId))
         return { ok: true, transferId: id, operationId, cancelled: false, status: "outcomeUnknown", settled: false, instanceId: currentTransferApiInstanceId() };
-      const targets = id ? (selectedTransfer ? [selectedTransfer] : []) : [...activeTransfers.values()].filter(t => t.operationId === operationId);
+      const status = bindingStatus();
+      if (status) return rejected(status);
+      const targets = id ? (selectedTransfer ? [selectedTransfer] : []) : selectedTargets
+        ? selectedTargets.filter(([key, transfer]) => activeTransfers.get(key) === transfer && transfer.operationId === operationId).map(([, transfer]) => transfer)
+        : [...activeTransfers.values()].filter(t => t.operationId === operationId);
       if (!targets.length && !operationId) throw new Error("未找到活动传输：" + id);
       for (const transfer of targets) transfer.cancel(reason);
       if (operation) await maybeSettleTransferOperation(operationId);

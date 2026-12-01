@@ -16,7 +16,7 @@ function fixture(onPersist) {
   const context = { activeTransfers: transfers, transferOperationLedger: operations, cancelledTransferOperations: new Map(),
     MAX_TRANSFER_OPERATIONS: 512, transferLedgerWrite: Promise.resolve(), currentTransferApiInstanceId: () => 'instance',
     persistTransferOperationLedger: async () => { writes.push('ledger'); if (onPersist) await onPersist(transfers); },
-    maybeSettleTransferOperation: async () => {}, Date, String, Boolean, Error };
+    maybeSettleTransferOperation: async () => {}, Date, String, Boolean, Error, path, process };
   return { call: vm.runInNewContext(`(${expression})`, context), operations, transfers, cancelled, writes, context };
 }
 
@@ -110,5 +110,89 @@ test('settled receipt is not attributed to a replaced operation during the wait'
   const result = await pending;
   assert.equal(result.cancelled, false);
   assert.equal(result.settled, false);
+  assert.deepEqual(f.writes, []);
+});
+
+
+test('consumer root binds all cancellation address forms without requiring a new ID', async () => {
+  for (const args of [{ operationId: 'a' }, { transferId: 'a-transfer' }, { id: 'a-transfer' }, { operationId: 'a', transferId: 'a-transfer' }]) {
+    for (const [root, expected] of [['C:/project-a', 'cancelling'], ['C:/other', 'identityMismatch'], ['', 'outcomeUnknown']]) {
+      const f = fixture();
+      f.operations.get('a').origin = { localPath: 'C:/project-a' };
+      const result = await f.call({ ...args, consumerRoot: root });
+      assert.equal(result.status, expected);
+      assert.deepEqual(f.cancelled, expected === 'cancelling' ? ['a'] : []);
+      if (expected !== 'cancelling') {
+        assert.deepEqual(f.writes, []);
+        assert.equal(f.context.cancelledTransferOperations.size, 0);
+        assert.equal(f.operations.get('a').status, 'running');
+      }
+    }
+    const f = fixture();
+    const result = await f.call({ ...args, consumerRoot: 'C:/project-a' });
+    assert.equal(result.status, 'outcomeUnknown');
+    assert.deepEqual(f.cancelled, []);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.context.cancelledTransferOperations.size, 0);
+  }
+});
+
+test('consumer root and every operation controller are rechecked after the ledger wait', async () => {
+  for (const mutation of ['root', 'record', 'controller', 'reassigned']) {
+    let f;
+    f = fixture(transfers => {
+      if (mutation === 'root') f.operations.get('a').origin.localPath = 'C:/other';
+      if (mutation === 'record') f.operations.set('a', { operationId: 'a', origin: { localPath: 'C:/project-a' } });
+      if (mutation === 'controller') transfers.set('a-transfer', { operationId: 'a', cancel: () => assert.fail('replacement cancelled') });
+      if (mutation === 'reassigned') transfers.get('a-transfer').operationId = 'b';
+    });
+    f.operations.get('a').origin = { localPath: 'C:/project-a' };
+    const result = await f.call({ operationId: 'a', consumerRoot: 'C:/project-a' });
+    assert.equal(result.status, mutation === 'root' ? 'identityMismatch' : 'outcomeUnknown');
+    assert.equal(result.cancelled, false);
+    assert.deepEqual(f.cancelled, []);
+    assert.deepEqual(f.writes, ['ledger']);
+  }
+});
+
+test('settled ownership drift during the receipt wait is not reported as settled', async () => {
+  const f = fixture();
+  Object.assign(f.operations.get('a'), { status: 'settled', persisted: true, origin: { localPath: 'C:/project-a' } });
+  let release;
+  f.context.transferLedgerWrite = new Promise(resolve => { release = resolve; });
+  const pending = f.call({ operationId: 'a', consumerRoot: 'C:/project-a' });
+  f.operations.get('a').origin.localPath = 'C:/other';
+  release();
+  const result = await pending;
+  assert.equal(result.status, 'identityMismatch');
+  assert.equal(result.settled, false);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.cancelled, []);
+});
+
+
+test('operation cancellation binds all original controllers and excludes replacements', async () => {
+  for (const mode of ['normal', 'finished', 'replacement']) {
+    const f = fixture(transfers => {
+      if (mode === 'finished') transfers.delete('a-extra');
+      if (mode === 'replacement') transfers.set('a-extra', { id: 'a-extra', operationId: 'b', cancel: () => assert.fail('replacement cancelled') });
+    });
+    f.operations.get('a').origin = { localPath: 'C:/project-a' };
+    f.transfers.set('a-extra', { id: 'a-extra', operationId: 'a', cancel: () => f.cancelled.push('extra') });
+    const result = await f.call({ operationId: 'a', consumerRoot: 'C:/project-a' });
+    assert.equal(result.status, mode === 'replacement' ? 'outcomeUnknown' : 'cancelling');
+    assert.deepEqual(f.cancelled, mode === 'normal' ? ['a', 'extra'] : mode === 'finished' ? ['a'] : []);
+    assert.deepEqual(f.writes, ['ledger']);
+  }
+});
+
+
+test('a transfer without a ledger record uses its explicit controller origin when available', async () => {
+  const f = fixture();
+  f.operations.delete('a');
+  f.transfers.get('a-transfer').resourceOrigin = { localPath: 'C:/project-a' };
+  const result = await f.call({ transferId: 'a-transfer', consumerRoot: 'C:/project-a' });
+  assert.equal(result.cancelled, true);
+  assert.deepEqual(f.cancelled, ['a']);
   assert.deepEqual(f.writes, []);
 });
