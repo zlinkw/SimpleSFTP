@@ -81,3 +81,14 @@ test("SimpleSFTP path mapping rejects traversal and path injection", () => {
     fsPath: "/workspaces/demo",
   }, { ...mapping, hostRoot: "\\\\server\\share" }), /Windows 盘符绝对路径/);
 });
+
+
+test("container root slash maps both root and nested paths within the host root", () => {
+  const rootMapping = { hostRoot: "D:\\GitRepo", containerRoot: "/" };
+  const resolve = remotePath => resolveWorkspaceLocation({ scheme:"vscode-remote", path:remotePath, fsPath:remotePath }, rootMapping);
+  assert.equal(resolve("/").hostPath, "D:\\GitRepo");
+  assert.equal(resolve("/workspaces/demo").hostPath, "D:\\GitRepo\\workspaces\\demo");
+  assert.equal(resolve("/workspaces/demo").relativePath, "workspaces/demo");
+  for (const invalid of ["//server/share", "/../escape", "/%2e%2e/escape", "/C:/escape", "/bad\\name"])
+    assert.throws(() => resolve(invalid), undefined, invalid);
+});
