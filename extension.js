@@ -743,23 +743,35 @@ function startSharedServerWatcher() {
 }
 
 async function selectServer() {
-  const data = readSharedServers(true);
-  const items = data.servers.filter((item) => item.enabled !== false).map((item) => ({
-    label: item.label || item.id,
-    description: `${item.user || ""}@${item.host}${item.remotePath ? ":" + item.remotePath : ""}`,
-    id: item.id,
-  })).concat([
-    { label: "+ 从 VS Code SSH 配置导入", id: "__import" },
-    { label: "+ 打开共享服务器配置", id: "__open" },
-    { label: "+ 刷新服务器列表", id: "__refresh" },
-  ]);
-  const picked = await vscode.window.showQuickPick(items, { title: "SimpleSFTP 服务器" });
-  if (!picked) return;
-  if (picked.id === "__import") return importSharedSshConfig();
-  if (picked.id === "__open") return openSharedServerConfig();
-  if (picked.id === "__refresh") return updateServerStatusButton();
-  writeSharedServers({ ...data, activeServerId: picked.id });
-  updateServerStatusButton();
+  while (true) {
+    const data = readSharedServers(true);
+    const enabled = data.servers.filter((item) => item.enabled !== false);
+    const active = enabled.find((item) => item.id === data.activeServerId) || enabled[0];
+    const items = enabled.map((item) => ({
+      label: item.label || item.id,
+      description: `${item.user || ""}@${item.host}${item.remotePath ? ":" + item.remotePath : ""}${item.id === active?.id ? " · 当前" : ""}`,
+      id: item.id,
+    })).concat([
+      { label: "+ 从 VS Code SSH 配置导入", id: "__import" },
+      { label: "+ 打开共享服务器配置", id: "__open" },
+      { label: "+ 刷新服务器列表", id: "__refresh" },
+    ]);
+    const picked = await vscode.window.showQuickPick(items, { title: "SimpleSFTP 服务器" });
+    if (!picked) return;
+    if (picked.id === "__import") return importSharedSshConfig();
+    if (picked.id === "__open") return openSharedServerConfig();
+    if (picked.id === "__refresh") { updateServerStatusButton(); continue; }
+    const latest = readSharedServers(true);
+    const selected = enabled.find((item) => item.id === picked.id);
+    const current = latest.servers.find((item) => item.id === picked.id && item.enabled !== false);
+    if (!current || JSON.stringify(current) !== JSON.stringify(selected)) {
+      vscode.window.showWarningMessage("所选服务器已变化、移除或停用，请重新选择。");
+      continue;
+    }
+    writeSharedServers({ ...latest, activeServerId: picked.id });
+    updateServerStatusButton();
+    return;
+  }
 }
 
 async function openSharedServerConfig() {
@@ -778,39 +790,100 @@ function importSharedSshConfigCore() {
   const imported = readProfilesFromSshConfig();
   const data = readSharedServers(true);
   const byId = new Map(data.servers.map((item) => [item.id, item]));
-  for (const item of imported) byId.set(item.id, { ...byId.get(item.id), ...item, enabled: true });
+  for (const item of imported) {
+    const previous = byId.get(item.id);
+    byId.set(item.id, { ...previous, ...item, label: previous?.label || item.label, enabled: previous?.enabled ?? true });
+  }
   const next = { ...data, servers: [...byId.values()] };
-  if (!next.activeServerId && next.servers[0]) next.activeServerId = next.servers[0].id;
+  if (!next.activeServerId) next.activeServerId = next.servers.find((item) => item.enabled !== false)?.id || "";
   writeSharedServers(next);
   return { ok: true, imported: imported.length, activeServerId: next.activeServerId };
 }
 
-function readProfilesFromSshConfig() {
-  const sshConfigPath = path.join(os.homedir(), ".ssh", "config");
-  if (!fs.existsSync(sshConfigPath)) return [];
-  const text = fs.readFileSync(sshConfigPath, "utf8");
-  const lines = text.split(/\r?\n/);
-  const profiles = [];
-  let current;
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const match = /^(\S+)\s+(.+)$/.exec(line);
-    if (!match) continue;
-    const key = match[1].toLowerCase();
-    const value = match[2].trim();
-    if (key === "host") {
-      if (current && current.host && current.id !== "*") profiles.push(current);
-      current = { id: value, label: value, sshConfigHost: value, source: "vscode-ssh-config", authType: "ssh-config", enabled: true, port: 22 };
-      continue;
-    }
-    if (!current) continue;
-    if (key === "hostname") current.host = value;
-    if (key === "user") current.user = value;
-    if (key === "port") current.port = Number(value) || 22;
+function sshConfigWords(value) {
+  const words = [];
+  const pattern = /\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(#.*)|([^\s]+))/g;
+  let match;
+  while ((match = pattern.exec(value))) {
+    if (match[3]) break;
+    words.push(match[1] ?? match[2] ?? match[4]);
   }
-  if (current && current.host && current.id !== "*") profiles.push(current);
-  return profiles;
+  return words;
+}
+
+function sshHostPatternMatches(alias, patterns) {
+  let included = false;
+  for (const raw of patterns) {
+    const negated = raw.startsWith("!");
+    const pattern = negated ? raw.slice(1) : raw;
+    const regex = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
+    if (!regex.test(alias)) continue;
+    if (negated) return false;
+    included = true;
+  }
+  return included;
+}
+
+function sshIncludeFiles(pattern) {
+  const sshRoot = path.join(os.homedir(), ".ssh");
+  const expanded = pattern === "~" ? os.homedir() : pattern.startsWith("~/") || pattern.startsWith("~\\")
+    ? path.join(os.homedir(), pattern.slice(2)) : pattern;
+  const absolute = path.resolve(path.isAbsolute(expanded) ? expanded : path.join(sshRoot, expanded));
+  const parsed = path.parse(absolute);
+  let paths = [parsed.root];
+  for (const part of absolute.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean)) {
+    if (!/[*?]|\[[^\]]+\]/.test(part)) { paths = paths.map((base) => path.join(base, part)); continue; }
+    const expression = part.replace(/\[[^\]]+\]|[?*]|[\\^$+.()|{}\[\]]/g, (token) => {
+      if (token === "*") return ".*";
+      if (token === "?") return ".";
+      if (token.startsWith("[")) return token.startsWith("[!") ? `[^${token.slice(2)}` : token;
+      return `\\${token}`;
+    });
+    const regex = new RegExp(`^${expression}$`, process.platform === "win32" ? "i" : "");
+    paths = paths.flatMap((base) => {
+      let names;
+      try { names = fs.readdirSync(base); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
+      return names.filter((name) => regex.test(name)).sort().map((name) => path.join(base, name));
+    });
+  }
+  return paths.filter((file) => fs.existsSync(file));
+}
+
+function readProfilesFromSshConfig() {
+  const configPath = path.join(os.homedir(), ".ssh", "config");
+  if (!fs.existsSync(configPath)) return [];
+  const aliases = new Map();
+  function readFile(file, guards, ancestors) {
+    const resolved = path.resolve(file);
+    if (ancestors.has(resolved)) throw new Error(`SSH 配置 Include 循环：${resolved}`);
+    const nextAncestors = new Set(ancestors); nextAncestors.add(resolved);
+    let patterns = ["*"], conditional = false;
+    for (const raw of fs.readFileSync(resolved, "utf8").split(/\r?\n/)) {
+      const match = /^\s*([^\s=#]+)\s*(?:=\s*|\s+)(.*)$/.exec(raw);
+      if (!match) continue;
+      const key = match[1].toLowerCase(), words = sshConfigWords(match[2]);
+      if (!words.length) continue;
+      if (key === "host") {
+        patterns = words;
+        conditional = false;
+        for (const alias of words.filter((word) => !/[*!?]/.test(word))) {
+          if (guards.every((guard) => sshHostPatternMatches(alias, guard)) && !aliases.has(alias.toLowerCase())) {
+            aliases.set(alias.toLowerCase(), alias);
+          }
+        }
+      } else if (key === "match") {
+        conditional = true;
+      } else if (key === "include" && !conditional) {
+        for (const include of words) for (const included of sshIncludeFiles(include)) {
+          readFile(included, [...guards, patterns], nextAncestors);
+        }
+      }
+    }
+  }
+  readFile(configPath, [], new Set());
+  return [...aliases.values()].map((alias) => ({
+    id: alias, label: alias, sshConfigHost: alias, source: "vscode-ssh-config", authType: "ssh-config", enabled: true, host: alias,
+  }));
 }
 
 class ActionTreeProvider {
