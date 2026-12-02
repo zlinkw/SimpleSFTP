@@ -217,6 +217,7 @@ function activate(context) {
     return localApiServer.downloadPathsFromHost(options, getWorkspaceRoot());
   }));
   context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.agentLifecycle", options => agentLifecycle(options)));
+  const transferStatusCommand = vscode.commands.registerCommand("simpleSftp.showTransfers", () => showTransfers());
   const selectServerCommand = vscode.commands.registerCommand(
     "simpleSftp.selectServer",
     () => selectServer()
@@ -241,7 +242,7 @@ function activate(context) {
     "simpleSftp.configureDownloadScope",
     (options) => withSelectedWorkspace(options, selected => configureDownloadScope(selected))
   );
-  context.subscriptions.push(command, syncCommand, uploadWorkspaceCommand, uploadFilesCommand, uploadSelectionCommand, browseDownloadCommand, previewDownloadCommand, handoffCommand, configureDownloadScopeCommand, selectServerCommand, importSshConfigCommand, openSharedServerConfigCommand, showCurrentTargetCommand);
+  context.subscriptions.push(command, syncCommand, uploadWorkspaceCommand, uploadFilesCommand, uploadSelectionCommand, browseDownloadCommand, previewDownloadCommand, handoffCommand, configureDownloadScopeCommand, transferStatusCommand, selectServerCommand, importSshConfigCommand, openSharedServerConfigCommand, showCurrentTargetCommand);
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((document) => {
       void handleSavedDocument(document);
@@ -757,12 +758,14 @@ async function selectServer() {
       description: `${item.user || ""}@${item.host}${item.remotePath ? ":" + item.remotePath : ""}${item.id === active?.id ? " · 当前" : ""}`,
       id: item.id,
     })).concat([
+      { label: "编辑服务器配置", id: "__edit" },
       { label: "+ 从 VS Code SSH 配置导入", id: "__import" },
       { label: "+ 打开共享服务器配置", id: "__open" },
       { label: "+ 刷新服务器列表", id: "__refresh" },
     ]);
     const picked = await vscode.window.showQuickPick(items, { title: "SimpleSFTP 服务器" });
     if (!picked) return;
+    if (picked.id === "__edit") { await editSharedServer(); updateServerStatusButton(); continue; }
     if (picked.id === "__import") return importSharedSshConfig();
     if (picked.id === "__open") return openSharedServerConfig();
     if (picked.id === "__refresh") { updateServerStatusButton(); continue; }
@@ -777,6 +780,43 @@ async function selectServer() {
     updateServerStatusButton();
     return;
   }
+}
+
+async function editSharedServer() {
+  const original = readSharedServers(true);
+  const picked = await vscode.window.showQuickPick(original.servers.map(server => ({
+    label: server.label || server.id, description: `${server.id} · ${server.enabled === false ? "已停用" : "已启用"}`, id: server.id,
+  })), { title: "选择要编辑的服务器", ignoreFocusOut: true });
+  if (!picked) return;
+  const before = original.servers.find(server => server.id === picked.id);
+  if (!before) throw new Error("所选服务器不存在，请刷新列表。");
+  const initialLabel = String(before.label || before.id), initialRemote = String(before.remotePath || before.remoteBase || ""), initialLocal = String(before.localBase ?? "");
+  const label = await vscode.window.showInputBox({ title: "服务器显示名", value: initialLabel, ignoreFocusOut: true });
+  if (label === undefined) return;
+  if (!label.trim()) throw new Error("服务器显示名不能为空。");
+  const remotePath = await vscode.window.showInputBox({ title: "远端项目根目录", value: initialRemote, ignoreFocusOut: true });
+  if (remotePath === undefined) return;
+  const localBase = await vscode.window.showInputBox({ title: "本地项目根目录", value: initialLocal, ignoreFocusOut: true });
+  if (localBase === undefined) return;
+  const states = [{ label: "启用", enabled: true }, { label: "停用", enabled: false }];
+  if (before.enabled === false) states.reverse();
+  const enabled = await vscode.window.showQuickPick(states,
+    { title: `服务器状态（当前${before.enabled === false ? "停用" : "启用"}）`, ignoreFocusOut: true });
+  if (!enabled) return;
+  const latest = readSharedServers(true), current = latest.servers.find(server => server.id === picked.id);
+  if (!current || JSON.stringify(current) !== JSON.stringify(before)) {
+    await vscode.window.showWarningMessage("所选服务器在编辑期间已变化或移除，请重新选择。"); return;
+  }
+  const changes = {};
+  if (label !== initialLabel) changes.label = label.trim();
+  if (remotePath !== initialRemote) {
+    changes.remotePath = remotePath.trim();
+    if (Object.prototype.hasOwnProperty.call(before, "remoteBase")) changes.remoteBase = remotePath.trim();
+  }
+  if (localBase !== initialLocal) changes.localBase = localBase.trim();
+  if (enabled.enabled !== (before.enabled !== false)) changes.enabled = enabled.enabled;
+  if (!Object.keys(changes).length) return;
+  writeSharedServers({ ...latest, servers: latest.servers.map(server => server.id === picked.id ? { ...server, ...changes } : server) });
 }
 
 async function openSharedServerConfig() {
@@ -927,6 +967,12 @@ class ActionTreeProvider {
         description: "选择允许下载的远端文件和文件夹",
         icon: "cloud-download",
         command: "simpleSftp.configureDownloadScope",
+      }),
+      new ActionTreeItem({
+        label: "查看当前传输",
+        description: "查看本窗口传输并手动刷新",
+        icon: "sync",
+        command: "simpleSftp.showTransfers",
       }),
       new ActionTreeItem({
         label: "查看当前目标",
@@ -5239,6 +5285,38 @@ function listActiveTransfers() {
   }));
 }
 
+async function transferListSnapshot(params = {}) {
+  const operationState = await listTransferOperationState({ includeScopes: params.includeScopes === true });
+  return { ok: true, instanceId: operationState.instanceId, scopeProjectionVersion: operationState.scopeProjectionVersion,
+    scopeComplete: operationState.scopeComplete, pendingScopes: operationState.pendingScopes, transfers: listActiveTransfers(), operations: operationState.operations,
+    settledOperations: operationState.settledOperations, busy: currentTransferBusySnapshot() };
+}
+
+async function showTransfers() {
+  while (true) {
+    const snapshot = await transferListSnapshot();
+    const active = snapshot.transfers.map(row => {
+      const op = String(row.operation || "未知操作");
+      const direction = /upload|上传/i.test(op) ? "本地 → 远端" : /download|下载|远端到本地|同步到本地/i.test(op) ? "远端 → 本地" : op;
+      const wire = row.phase === "transferring";
+      const bytes = wire ? row.transferredBytes : row.processedBytes;
+      const progress = Number.isFinite(bytes) ? `${wire ? "已传输" : "阶段已处理"} ${bytes}${wire && Number.isFinite(row.totalBytes) ? "/" + row.totalBytes : ""} 字节${!wire && Number.isFinite(row.processedFiles) ? ` · ${row.processedFiles} 个文件` : ""}` : "进度未报告";
+      return { label: direction, description: `${op} · ${row.phase || row.status || "阶段未知"} · ${progress}`,
+        detail: `本地：${row.localPath || "未知"} · 远端：${row.host || "未知"}:${row.remotePath || "未知"}`, transferId: row.id };
+    });
+    const known = new Set(snapshot.transfers.map(row => row.operationId).filter(Boolean));
+    const operations = snapshot.operations.filter(row => {
+      const id = row.operationId || row.id;
+      if (!(row.operationInstanceId === snapshot.instanceId || activeUploadOperations.get(id) === row) || known.has(id)) return false;
+      known.add(id); return true;
+    }).map(row => ({ label: activeUploadOperations.get(row.id) === row ? "本地 → 远端（准备中）" : "传输请求", description: `${row.stage || row.status || "状态未知"} · ${row.reason || "等待传输明细"}`,
+      detail: `${row.origin?.host || "目标未知"}:${row.origin?.remotePath || "路径未知"} · ${row.operationId || row.id || ""}` }));
+    const items = [{ label: "刷新", action: "refresh" }, ...active, ...operations];
+    const picked = await vscode.window.showQuickPick(items, { title: "当前窗口传输", placeHolder: active.length || operations.length ? "显示当前窗口的传输；选择刷新重新读取" : "当前窗口没有传输；选择刷新重新读取", ignoreFocusOut: true });
+    if (!picked || picked.action !== "refresh") return;
+  }
+}
+
 /** 守卫与只读 transfers.list 的唯一忙投影入口：同步、纯内存，不加租约、不碰远端、不写状态。
  *  活跃条件与 0.2.102 逐项等价（非终态传输 / 上传操作 / 保存时上传排队队列），未知状态继续按忙处理。 */
 function currentTransferBusySnapshot(observedAt = new Date().toISOString(), selfController = null) {
@@ -6654,13 +6732,7 @@ function createLocalApiMethods() {
       });
       return result;
     },
-    "transfers.list": async (params = {}) => {
-      const operationState = await listTransferOperationState({ includeScopes: params.includeScopes === true });
-      // 普通列表使用内存投影；路径核查还读取本机资源登记，不连接远端或改变任务队列。
-      return { ok: true, instanceId: operationState.instanceId, scopeProjectionVersion: operationState.scopeProjectionVersion,
-        scopeComplete: operationState.scopeComplete, pendingScopes: operationState.pendingScopes, transfers: listActiveTransfers(), operations: operationState.operations,
-        settledOperations: operationState.settledOperations, busy: currentTransferBusySnapshot() };
-    },
+    "transfers.list": params => transferListSnapshot(params),
     "transfers.confirmCodeTakeover": params => confirmCodeTakeover(params),
     "transfers.clearCodeTakeover": async (params = {}) => ({ ok: true, cleared: codeTakeoverApprovals.delete(String(params.token || "")) }),
     "transfers.reconcile": async (params = {}) => reconcileTransferOperation(params),

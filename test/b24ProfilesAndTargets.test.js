@@ -23,6 +23,8 @@ const code = [
   ['function toPosixPath(', 'function toTarPath('],
   ['function requestedRemotePath(', 'function createCodeSyncState('],
   ['async function listTransferOperationState(', 'async function reconcileTransferOperation('],
+  ['async function transferListSnapshot(', '/** 守卫与只读 transfers.list'],
+  ['async function transferListSnapshot(', '/** 守卫与只读 transfers.list'],
   ['function createLocalApiMethods(', 'function requireApiConfirmation('],
   ['function apiTransferSftp(', 'function simpleSftpConfigSchema('],
   ['function serverIdFromLabel(', 'function publishLocalApiEvent('],

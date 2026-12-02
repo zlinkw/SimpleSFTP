@@ -107,3 +107,47 @@ test('selector refuses a server disabled while the picker is open', async () => 
   assert.equal(warnings, 1); assert.equal(JSON.parse(files.get(profiles)).servers[0].enabled, false);
   assert.equal(JSON.parse(files.get(profiles)).activeServerId, '');
 });
+
+
+test('selector edits the chosen disabled server and returns to the refreshed list', async () => {
+  const { box, files, profiles } = fixture();
+  files.set(profiles, JSON.stringify({ activeServerId:'a', extra:'keep', servers:[{id:'a',host:'one'}, {id:'b',label:'Old',host:'alias',remotePath:'/old',localBase:'C:/old',enabled:false,custom:'keep'}] }));
+  let choice = 0, inputs = ['Renamed','/new','C:/new'];
+  box.vscode.window.showInputBox = async () => {
+    if (inputs.length === 3) { const data = JSON.parse(files.get(profiles)); data.servers[0].host = 'changed elsewhere'; files.set(profiles, JSON.stringify(data)); }
+    return inputs.shift();
+  };
+  box.vscode.window.showQuickPick = async items => {
+    if (choice++ === 0) return items.find(item => item.id === '__edit');
+    if (choice === 2) return items.find(item => item.id === 'b');
+    if (choice === 3) return items.find(item => item.enabled === true);
+    assert.ok(items.some(item => item.id === 'b')); return undefined;
+  };
+  await box.selectServer(); const result = JSON.parse(files.get(profiles));
+  assert.equal(result.activeServerId,'a'); assert.equal(result.extra,'keep'); assert.equal(box.readSharedServers(true).extra,'keep'); assert.equal(result.servers[0].host,'changed elsewhere');
+  assert.deepEqual(result.servers[1],{id:'b',label:'Renamed',host:'alias',remotePath:'/new',localBase:'C:/new',enabled:true,custom:'keep'});
+});
+
+test('server editing cancellation or same-record concurrent edit does not overwrite', async () => {
+  for (const conflict of [false,true]) {
+    const { box, files, profiles } = fixture();
+    const original={activeServerId:'a',servers:[{id:'a',label:'Old',host:'alias',remotePath:'/old',localBase:'C:/old',custom:'keep'}]};
+    files.set(profiles,JSON.stringify(original)); let step=0, warnings=0, inputs=['New','/new','C:/new'];
+    box.vscode.window.showWarningMessage=()=>{warnings++;};
+    box.vscode.window.showInputBox=async()=>{ if (!conflict) return undefined; const data=JSON.parse(files.get(profiles));data.servers[0].host='changed';files.set(profiles,JSON.stringify(data));return inputs.shift(); };
+    box.vscode.window.showQuickPick=async items=>{ if(step++===0)return items.find(item=>item.id==='__edit');if(step===2)return items.find(item=>item.id==='a');if(conflict&&step===3)return items.find(item=>item.enabled===true);return undefined; };
+    await box.selectServer(); const saved=JSON.parse(files.get(profiles));
+    assert.equal(saved.servers[0].label,'Old'); assert.equal(saved.servers[0].remotePath,'/old'); assert.equal(saved.servers[0].host,conflict?'changed':'alias');assert.equal(warnings,conflict?1:0);
+  }
+});
+
+
+test('disabled state and clearing both remote root aliases survive saving and reread', async () => {
+  const {box,files,profiles}=fixture();
+  files.set(profiles,JSON.stringify({extra:'keep',servers:[{id:'b',label:'Old',enabled:false,host:'h',remotePath:'/old',remoteBase:'/legacy',custom:'keep'}]}));
+  const inputs=['New','',''];let step=0;
+  box.vscode.window.showInputBox=async()=>inputs.shift();
+  box.vscode.window.showQuickPick=async items=>{if(step++===0)return items[0];assert.equal(items[0].enabled,false);return items[0];};
+  await box.editSharedServer();const data=box.readSharedServers(true), server=data.servers[0];
+  assert.equal(data.extra,'keep');assert.equal(server.enabled,false);assert.equal(server.remotePath,'');assert.equal(server.remoteBase,'');assert.equal(server.custom,'keep');
+});
