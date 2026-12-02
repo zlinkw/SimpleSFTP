@@ -206,6 +206,11 @@ function activate(context) {
     "simpleSftp.uploadFiles",
     (options) => withSelectedWorkspace(options, selected => uploadFiles(selected))
   );
+  const uploadSelectionCommand = vscode.commands.registerCommand("simpleSftp.uploadExplorerSelection", uploadExplorerSelection);
+  const browseDownloadCommand = vscode.commands.registerCommand("simpleSftp.downloadSelection", () =>
+    withSelectedWorkspace({}, options => downloadRemoteSelection(options)));
+  const previewDownloadCommand = vscode.commands.registerCommand("simpleSftp.previewDownloadScope", () =>
+    withSelectedWorkspace({}, options => previewDownloadScope(options)));
   context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.downloadPaths", async (options = {}) => {
     await localApiReady;
     if (!localApiServer || localApiServer.disposed) throw new Error("SimpleSFTP 当前窗口 API 未就绪。");
@@ -236,7 +241,7 @@ function activate(context) {
     "simpleSftp.configureDownloadScope",
     (options) => withSelectedWorkspace(options, selected => configureDownloadScope(selected))
   );
-  context.subscriptions.push(command, syncCommand, uploadWorkspaceCommand, uploadFilesCommand, handoffCommand, configureDownloadScopeCommand, selectServerCommand, importSshConfigCommand, openSharedServerConfigCommand, showCurrentTargetCommand);
+  context.subscriptions.push(command, syncCommand, uploadWorkspaceCommand, uploadFilesCommand, uploadSelectionCommand, browseDownloadCommand, previewDownloadCommand, handoffCommand, configureDownloadScopeCommand, selectServerCommand, importSshConfigCommand, openSharedServerConfigCommand, showCurrentTargetCommand);
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((document) => {
       void handleSavedDocument(document);
@@ -3192,7 +3197,7 @@ async function syncFromRemoteCore(options = {}, resolvedSftp) {
     assertHandoffCurrent();
 
     const savedScope = options.requireSavedScope === true ? readTargetDownloadScope(localPath, options, sftp, true) : undefined;
-    await confirmTransferPath({ localPath, sftp, operation: "远端同步到本地", detail: "远端项目文件覆盖到当前工作区", options });
+    await confirmTransferPath({ localPath, sftp, operation: "远端同步到本地", detail: Array.isArray(options.paths) ? `仅下载：${options.paths.join("、")}` : "远端项目文件覆盖到当前工作区", options });
     assertHandoffCurrent();
     if (options.expectedDownloadScope && (JSON.stringify(options.expectedDownloadScope) !== JSON.stringify(savedScope)
       || JSON.stringify(savedScope) !== JSON.stringify(readTargetDownloadScope(localPath, options, sftp, true))))
@@ -3535,12 +3540,45 @@ async function uploadManifestLocalFilesToRemote({ localPath, sftp, manifest, cha
   };
 }
 
+async function uploadExplorerSelection(uri, selectedUris) {
+  try {
+    const uris = Array.isArray(selectedUris) && selectedUris.length ? selectedUris : uri ? [uri] : [];
+    if (!uris.length) throw new Error("请在资源管理器中选择一个或多个文件。");
+    const folder = vscode.workspace.getWorkspaceFolder(uris[0]);
+    if (!folder || uris.some(item => vscode.workspace.getWorkspaceFolder(item)?.uri.toString(true) !== folder.uri.toString(true)))
+      throw new Error("请选择同一工作区内的文件。");
+    const workspaceUri = folder.uri.toString(true), localBase = getWorkspaceRoot(folder);
+    const server = projectUploadServer(localBase);
+    const target = resolveUploadSftp(localBase, { server });
+    const files = uris.map(item => {
+      const localPath = workspaceHostPathForUri(item), relative = path.relative(localBase, localPath);
+      if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+        throw new Error("所选文件不在工作区内。");
+      if (localPath.trim() !== localPath || !fs.lstatSync(localPath).isFile()) throw new Error(`不能上传所选路径：${localPath}`);
+      return { localPath, relativePath: sanitizeRelativeUploadPath(toPosixPath(relative)) };
+    });
+    assertWorkspaceStillOpen(workspaceUri);
+    return await uploadFiles({ localBase, files, server, expectedTransferTarget: target, workspaceUploadUri: workspaceUri, requireTargetPreview: true });
+  } catch (error) {
+    vscode.window.showErrorMessage(`上传所选文件失败：${formatError(error)}`);
+    return { ok: false, error: formatError(error) };
+  }
+}
+
+function projectUploadServer(localBase) {
+  const server = readSftpConfig(localBase);
+  if (!server?.host || !server?.remotePath) throw new Error("所选工作区未配置 SFTP 目标。");
+  const port = normalizeSshPort(server.port, 22), username = server.username || "";
+  return { ...server, port, sshPort: port, user: username, username, privateKeyPath: server.privateKeyPath || "" };
+}
+
 async function uploadFiles(options = {}) {
   const localPath = resolveLocalWorkspacePath(options.localBase || options.localPath, "上传指定文件");
   if (!transferContext.getStore()?.operationId) {
     const operationId = String(options.transferId || nextTransferId("upload-files"));
     try {
       const target = resolveUploadSftp(localPath, options);
+      if (options.expectedTransferTarget) assertTransferTargetUnchanged(options.expectedTransferTarget, target);
       const scope = uploadFilesTransferScope("upload.files", options);
       await beginTransferOperation(operationId, "", true, transferRequestKey("upload.files", options), undefined, scope,
         { method: "upload.files", localPath, host: target.host, port: target.port, remotePath: target.remotePath, username: target.username || "",
@@ -3589,7 +3627,14 @@ async function uploadFilesCore(options = {}) {
     if (!files.length && !options.manifest) throw new Error("没有要上传的文件。");
     const targets = uploadFileTargets(options, localBase);
     setUploadOperationStage(options.transferId, "confirming-path");
-    await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail: filesSummary(options.files, localBase), options });
+    const detail = options.workspaceUploadUri
+      ? targets.map(item => `${item.relativePath} → ${path.posix.join(sftp.remotePath, item.relativePath)}`).join("\n")
+      : filesSummary(options.files, localBase);
+    await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail, options });
+    if (options.workspaceUploadUri) {
+      assertWorkspaceStillOpen(options.workspaceUploadUri);
+      assertTransferTargetUnchanged(sftp, resolveUploadSftp(localBase, { server: projectUploadServer(localBase) }));
+    }
     setUploadOperationStage(options.transferId, "preparing-files");
     const relativePaths = [];
     const uploadPlanFiles = [];
@@ -4436,80 +4481,166 @@ async function configureDownloadScopeCore(options = {}) {
       return { ok: true, targetId: targetScopeKey(options, sftp), remotePath: sftp.remotePath, scope: saved };
     }
 
-    const action = await vscode.window.showQuickPick([
-      { label: "$(folder-opened) 添加远端文件夹", description: "浏览远端项目；选中后立即保存", id: "folder" },
-      { label: "$(file-add) 添加远端文件", description: "先进入所在目录，再多选文件", id: "file" },
-      { label: "$(symbol-file) 设置允许的文件类型", description: current.extensions.join("、"), id: "extensions" },
-      { label: "$(file-binary) 设置单文件大小上限", description: `${current.maxFileSizeMB} MB`, id: "max-size" },
-      { label: "$(list-selection) 查看已选远端路径", description: `${current.paths.length} 条`, id: "preview" },
-      { label: "$(trash) 移除已选远端路径", description: current.paths.join("、") || "暂无", id: "remove" },
-    ], { title: "设置下载文件范围", placeHolder: "只下载明确选择的远端文件或文件夹", ignoreFocusOut: true });
-    if (!action) return { ok: false, cancelled: true };
-
     let next = { ...current, paths: [...current.paths] };
-    if (action.id === "extensions") {
-      const value = await vscode.window.showInputBox({
-        title: "允许下载的文件类型",
-        prompt: "用英文逗号分隔，例如 .py,.yaml,.json；填写 * 表示任意类型。",
-        value: current.extensions.join(","),
-        ignoreFocusOut: true,
-        validateInput: (input) => { try { normalizeDownloadExtensions(input.split(",")); return undefined; } catch (error) { return formatError(error); } },
-      });
-      if (value === undefined) return { ok: false, cancelled: true };
-      next.extensions = normalizeDownloadExtensions(value.split(","));
-    } else if (action.id === "max-size") {
-      const value = await vscode.window.showInputBox({
-        title: "下载单文件大小上限",
-        prompt: "单位 MB，允许 0.1–1048576。",
-        value: String(current.maxFileSizeMB),
-        ignoreFocusOut: true,
-        validateInput: (input) => { try { normalizeDownloadMaxFileSizeMB(Number(input)); return undefined; } catch (error) { return formatError(error); } },
-      });
-      if (value === undefined) return { ok: false, cancelled: true };
-      next.maxFileSizeMB = normalizeDownloadMaxFileSizeMB(Number(value));
-    } else if (action.id === "preview") {
-      if (!current.paths.length) {
-        void vscode.window.showInformationMessage("尚未设置下载文件范围；远端到本地同步会沿用原有整项目规则。");
-        return { ok: true, scope: current };
+    for (;;) {
+      const action = await vscode.window.showQuickPick([
+        { label: "$(folder-opened) 添加远端文件夹", description: "浏览远端项目", id: "folder" },
+        { label: "$(file-add) 添加远端文件", description: "先进入所在目录，再多选文件", id: "file" },
+        { label: "$(symbol-file) 设置允许的文件类型", description: next.extensions.join("、"), id: "extensions" },
+        { label: "$(file-binary) 设置单文件大小上限", description: `${next.maxFileSizeMB} MB`, id: "max-size" },
+        { label: "$(list-selection) 查看已选远端路径", description: `${next.paths.length} 条`, id: "preview" },
+        { label: "$(trash) 移除已选远端路径", description: next.paths.join("、") || "暂无", id: "remove" },
+        { label: "$(save) 保存全部更改", id: "save" },
+        { label: "$(close) 取消全部更改", id: "cancel" },
+      ], { title: "设置下载文件范围", placeHolder: "更改暂未保存；选择保存或取消", ignoreFocusOut: true });
+      if (!action || action.id === "cancel") return { ok: false, cancelled: true };
+      if (action.id === "save") {
+        const added = next.paths.filter(value => !current.paths.includes(value));
+        const removed = current.paths.filter(value => !next.paths.includes(value));
+        const review = [`新增路径：${added.join("、") || "无"}`, `移除路径：${removed.join("、") || "无"}`,
+          `文件类型：${current.extensions.join("、")} → ${next.extensions.join("、")}`,
+          `单文件大小：${current.noSizeLimit ? "不限" : `${current.maxFileSizeMB} MB`} → ${next.noSizeLimit ? "不限" : `${next.maxFileSizeMB} MB`}`].join("\n");
+        const decision = await vscode.window.showWarningMessage(`保存下载范围更改？\n\n${review}`, { modal: true }, "确认保存", "继续编辑");
+        if (decision !== "确认保存") continue;
+        if (current.paths.length && !next.paths.length) {
+          const confirmed = await vscode.window.showWarningMessage(
+            "移除最后一条路径后，远端到本地同步将使用整项目内置规则；已设置的筛选条件暂不生效。",
+            { modal: true }, "移除并使用整项目规则"
+          );
+          if (confirmed !== "移除并使用整项目规则") continue;
+        }
+        const latest = readTargetDownloadScope(localPath, options, sftp, false, true) || normalizeDownloadScope({ paths: [] });
+        if (JSON.stringify(latest) !== JSON.stringify(current)) throw new Error("已保存的下载范围发生变化，请重新审核。");
+        const saved = writeTargetDownloadScope(localPath, options, sftp, next);
+        void vscode.window.showInformationMessage(`下载范围已保存：${saved.paths.length} 条路径，${saved.extensions.join("、")}，单文件不超过 ${saved.maxFileSizeMB} MB。`);
+        return { ok: true, targetId: targetScopeKey(options, sftp), remotePath: sftp.remotePath, scope: saved };
       }
-      await vscode.window.showQuickPick(current.paths.map((relative) => ({ label: relative, description: `${sftp.remotePath.replace(/\/+$/, "")}/${relative === "." ? "" : relative}` })), { title: "已选远端下载路径", placeHolder: "只读预览", ignoreFocusOut: true });
-      return { ok: true, scope: current };
-    } else if (action.id === "remove") {
-      if (!current.paths.length) return { ok: true, scope: current };
-      const picked = await vscode.window.showQuickPick(current.paths.map((relative) => ({ label: relative })), { title: "移除远端下载路径", canPickMany: true, ignoreFocusOut: true });
-      if (!picked?.length) return { ok: false, cancelled: true };
-      const removed = new Set(picked.map((item) => item.label));
-      next.paths = current.paths.filter((relative) => !removed.has(relative));
-      if (!next.paths.length) {
-        const confirmed = await vscode.window.showWarningMessage(
-          "移除最后一条路径后，远端到本地同步将使用整项目内置规则；已设置的筛选条件暂不生效。",
-          { modal: true }, "移除并使用整项目规则"
-        );
-        if (confirmed !== "移除并使用整项目规则") return { ok: false, cancelled: true };
+      if (action.id === "extensions") {
+        const value = await vscode.window.showInputBox({
+          title: "允许下载的文件类型",
+          prompt: "用英文逗号分隔，例如 .py,.yaml,.json；填写 * 表示任意类型。",
+          value: next.extensions.join(","),
+          ignoreFocusOut: true,
+          validateInput: (input) => { try { normalizeDownloadExtensions(input.split(",")); return undefined; } catch (error) { return formatError(error); } },
+        });
+        if (value === undefined) continue;
+        next.extensions = normalizeDownloadExtensions(value.split(","));
+      } else if (action.id === "max-size") {
+        const value = await vscode.window.showInputBox({
+          title: "下载单文件大小上限",
+          prompt: "单位 MB，允许 0.1–1048576。",
+          value: String(next.maxFileSizeMB),
+          ignoreFocusOut: true,
+          validateInput: (input) => { try { normalizeDownloadMaxFileSizeMB(Number(input)); return undefined; } catch (error) { return formatError(error); } },
+        });
+        if (value === undefined) continue;
+        next.maxFileSizeMB = normalizeDownloadMaxFileSizeMB(Number(value));
+        delete next.noSizeLimit;
+      } else if (action.id === "preview") {
+        if (!next.paths.length) {
+          void vscode.window.showInformationMessage("尚未设置下载文件范围；远端到本地同步会沿用原有整项目规则。");
+          continue;
+        }
+        await vscode.window.showQuickPick(next.paths.map((relative) => ({ label: relative, description: `${sftp.remotePath.replace(/\/+$/, "")}/${relative === "." ? "" : relative}` })), { title: "已选远端下载路径", placeHolder: "只读预览", ignoreFocusOut: true });
+      } else if (action.id === "remove") {
+        if (!next.paths.length) continue;
+        const picked = await vscode.window.showQuickPick(next.paths.map((relative) => ({ label: relative })), { title: "移除远端下载路径", canPickMany: true, ignoreFocusOut: true });
+        if (!picked?.length) continue;
+        const removed = new Set(picked.map((item) => item.label));
+        next.paths = next.paths.filter((relative) => !removed.has(relative));
+      } else if (action.id === "folder") {
+        const selected = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true });
+        if (!selected) continue;
+        next.paths = [...new Set([...next.paths, relativeRemoteScopePath(sftp.remotePath, selected)])].sort((a, b) => a.localeCompare(b));
+      } else if (action.id === "file") {
+        const selectedDir = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true });
+        if (!selectedDir) continue;
+        const files = await listRemoteFiles(sftp, selectedDir);
+        const picked = await vscode.window.showQuickPick(files.map((file) => ({ label: file.name, description: formatBytes(file.sizeBytes), file })), { title: `选择远端文件：${selectedDir}`, canPickMany: true, ignoreFocusOut: true });
+        if (!picked?.length) continue;
+        const selectedPaths = picked.map((item) => relativeRemoteScopePath(sftp.remotePath, `${selectedDir}/${item.file.name}`));
+        next.paths = [...new Set([...next.paths, ...selectedPaths])].sort((a, b) => a.localeCompare(b));
       }
-    } else if (action.id === "folder") {
-      const selected = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true });
-      if (!selected) return { ok: false, cancelled: true };
-      next.paths = [...new Set([...current.paths, relativeRemoteScopePath(sftp.remotePath, selected)])].sort((a, b) => a.localeCompare(b));
-    } else if (action.id === "file") {
-      const selectedDir = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true });
-      if (!selectedDir) return { ok: false, cancelled: true };
-      const files = await listRemoteFiles(sftp, selectedDir);
-      const picked = await vscode.window.showQuickPick(files.map((file) => ({ label: file.name, description: formatBytes(file.sizeBytes), file })), { title: `选择远端文件：${selectedDir}`, canPickMany: true, ignoreFocusOut: true });
-      if (!picked?.length) return { ok: false, cancelled: true };
-      const selectedPaths = picked.map((item) => relativeRemoteScopePath(sftp.remotePath, `${selectedDir}/${item.file.name}`));
-      next.paths = [...new Set([...current.paths, ...selectedPaths])].sort((a, b) => a.localeCompare(b));
     }
-
-    const saved = writeTargetDownloadScope(localPath, options, sftp, next);
-    void vscode.window.showInformationMessage(`下载范围已保存：${saved.paths.length} 条路径，${saved.extensions.join("、")}，单文件不超过 ${saved.maxFileSizeMB} MB。`);
-    return { ok: true, targetId: targetScopeKey(options, sftp), remotePath: sftp.remotePath, scope: saved };
   } catch (error) {
     if (options.apiMode) throw error;
     const message = `设置下载文件范围失败：${formatError(error)}`;
     vscode.window.showErrorMessage(message);
     return { ok: false, error: message };
   }
+}
+
+async function downloadRemoteSelection(options = {}) {
+  try {
+    const localPath = resolveLocalWorkspacePath(options.localPath, "下载所选远端内容");
+    const sftp = readSftpConfig(localPath);
+    if (!sftp?.host || !sftp?.remotePath) throw new Error("当前工作区未配置 SFTP 目标。");
+    const folder = getWorkspaceFolderForFile(localPath), workspaceUri = folder?.uri.toString(true);
+    await confirmTransferPath({ localPath, sftp, operation: "浏览并下载所选内容", detail: "仅下载本次选择；不修改已保存范围", options });
+    const directory = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择远端目录或文件所在目录", showHiddenTopLevel: true });
+    if (!directory) return { ok: false, cancelled: true };
+    const relativeDirectory = relativeRemoteScopePath(sftp.remotePath, directory);
+    const action = await vscode.window.showQuickPick([
+      ...(relativeDirectory === "." ? [] : [{ label: "下载当前目录", id: "folder", description: directory }]),
+      { label: "选择当前目录中的文件", id: "files" },
+    ], { title: "下载所选远端内容", ignoreFocusOut: true });
+    if (!action) return { ok: false, cancelled: true };
+    let paths;
+    if (action.id === "folder") paths = [relativeDirectory];
+    else {
+      const files = await listRemoteFiles(sftp, directory);
+      const picked = await vscode.window.showQuickPick(files.map(file => ({ label: file.name, description: formatBytes(file.sizeBytes), file })),
+        { title: `选择远端文件：${directory}`, canPickMany: true, ignoreFocusOut: true });
+      if (!picked?.length) return { ok: false, cancelled: true };
+      paths = picked.map(item => relativeRemoteScopePath(sftp.remotePath, `${directory}/${item.file.name}`));
+    }
+    explicitDownloadScope({ paths });
+    if (workspaceUri) assertWorkspaceStillOpen(workspaceUri);
+    assertTransferTargetUnchanged(sftp, readSftpConfig(localPath));
+    return await syncFromRemote({ localPath, paths, expectedTransferTarget: sftp, expectedWorkspaceUri: workspaceUri }, sftp);
+  } catch (error) {
+    vscode.window.showErrorMessage(`下载所选远端内容失败：${formatError(error)}`);
+    return { ok: false, error: formatError(error) };
+  }
+}
+
+async function previewDownloadScope(options = {}) {
+  try {
+    const localPath = resolveLocalWorkspacePath(options.localPath, "预览下载范围");
+    const sftp = readSftpConfig(localPath);
+    if (!sftp?.host || !sftp?.remotePath) throw new Error("当前工作区未配置 SFTP 目标。");
+    await confirmTransferPath({ localPath, sftp, operation: "预览下载范围", detail: "只列出当前规则命中的远端内容，不传输文件", options });
+    const scope = readTargetDownloadScope(localPath, options, sftp);
+    const files = await listDownloadPreview(sftp, scope);
+    const bytes = files.reduce((sum, file) => sum + file.sizeBytes, 0);
+    await vscode.window.showQuickPick(files.map(file => ({ label: file.path, description: `${formatBytes(file.sizeBytes)}${file.kind === "symlink" ? " · 符号链接" : ""}` })),
+      { title: `下载预览 ${localPath} ← ${sftp.host}:${sftp.remotePath}：${files.length} 项，${formatBytes(bytes)}`, placeHolder: scope ? "已保存的下载范围" : "整项目内置规则", ignoreFocusOut: true });
+    return { ok: true, files, count: files.length, sizeBytes: bytes };
+  } catch (error) {
+    vscode.window.showErrorMessage(`预览下载范围失败：${formatError(error)}`);
+    return { ok: false, error: formatError(error) };
+  }
+}
+
+async function listDownloadPreview(sftp, scope) {
+  if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
+  const script = scope?.paths?.length ? createRemoteDownloadScript(sftp.remotePath, scope, true) : createDefaultDownloadPreviewScript(sftp);
+  const command = `python3 -c ${shellQuote(script)}`;
+  const output = await new Promise((resolve, reject) => {
+    const child = spawn("ssh", getSshArgs(sftp, command), { windowsHide: true });
+    const chunks = [], errors = [];
+    child.stdout.on("data", chunk => chunks.push(chunk)); child.stderr.on("data", chunk => errors.push(chunk));
+    child.on("error", reject);
+    child.on("close", code => code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(Buffer.concat(errors).toString("utf8") || `ssh 退出码：${code}`)));
+    const monitor = watchTransferProcess(child, reject, true);
+    child.stdout.on("data", monitor.receive);
+  });
+  const text = output.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(output)) throw new Error("远端清单不是有效 UTF-8。");
+  const files = JSON.parse(text);
+  if (!Array.isArray(files) || files.some(file => !file || typeof file.path !== "string" || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0))
+    throw new Error("远端下载预览格式无效。");
+  return files;
 }
 
 function mergeIgnorePatterns(...groups) {
@@ -5839,7 +5970,7 @@ async function confirmTransferPath({ localPath, sftp, operation, detail, options
   const remembered = extensionContext && extensionContext.globalState
     ? extensionContext.globalState.get(PATH_CONFIRMATIONS_STATE, [])
     : [];
-  if (Array.isArray(remembered) && remembered.includes(key)) return true;
+  if (!options.requireTargetPreview && Array.isArray(remembered) && remembered.includes(key)) return true;
   const preview = createTransferPreview({ localPath, sftp, operation, detail });
 
   if (options && options.apiMode) {
@@ -9464,7 +9595,7 @@ function createRemoteTarCommand(sftp, downloadScope) {
   return `cd ${shellQuote(remotePath)} && ${args.map(shellQuote).join(" ")}`;
 }
 
-function createRemoteDownloadScript(remotePath, downloadScope) {
+function createRemoteDownloadScript(remotePath, downloadScope, preview = false) {
     const scope = normalizeDownloadScope(downloadScope);
     const payload = Buffer.from(JSON.stringify(scope), "utf8").toString("base64");
     return [
@@ -9521,9 +9652,43 @@ function createRemoteDownloadScript(remotePath, downloadScope) {
       "        original='/'.join(prefix); key=original.lower()",
       "        if key in names and names[key]!=original: raise ValueError('远端名称在 Windows 本机冲突：'+repr(names[key])+' / '+repr(original))",
       "        names[key]=original",
-      "with tarfile.open(fileobj=sys.stdout.buffer,mode='w|') as archive:",
-      "    for rel,full in sorted(selected): archive.add(full,arcname=rel,recursive=False)",
+      ...(preview ? [
+        "json.dump([{'path':rel,'sizeBytes':os.path.getsize(full),'kind':'file'} for rel,full in sorted(selected)],sys.stdout,ensure_ascii=False)",
+      ] : [
+        "with tarfile.open(fileobj=sys.stdout.buffer,mode='w|') as archive:",
+        "    for rel,full in sorted(selected): archive.add(full,arcname=rel,recursive=False)",
+      ]),
     ].join("\n");
+}
+
+function createDefaultDownloadPreviewScript(sftp) {
+  const remotePath = String(sftp.remotePath).replace(/\/+$/, "");
+  const patterns = getTarExcludeArgs(sftp.ignore).map(value => value.slice("--exclude=".length));
+  return [
+    "import fnmatch,json,os,stat,sys",
+    `root=${JSON.stringify(remotePath)}`,
+    `patterns=json.loads(${JSON.stringify(JSON.stringify(patterns))})`,
+    "def excluded(rel):",
+    "    parts=rel.split('/')",
+    "    candidates=['/'.join(parts[i:]) for i in range(len(parts))]",
+    "    for pattern in patterns:",
+    "        values=['./'+rel] if pattern.startswith('./') else candidates",
+    "        if any(fnmatch.fnmatchcase(value,pattern) for value in values): return True",
+    "    return False",
+    "files=[]",
+    "def walk(current,relative=''):",
+    "    with os.scandir(current) as entries:",
+    "        for entry in entries:",
+    "            rel=(relative+'/'+entry.name).lstrip('/')",
+    "            if excluded(rel): continue",
+    "            info=entry.stat(follow_symlinks=False)",
+    "            if stat.S_ISDIR(info.st_mode): walk(entry.path,rel)",
+    "            elif stat.S_ISREG(info.st_mode): files.append({'path':rel,'sizeBytes':info.st_size,'kind':'file'})",
+    "            elif stat.S_ISLNK(info.st_mode): files.append({'path':rel,'sizeBytes':0,'kind':'symlink'})",
+    "            elif not stat.S_ISSOCK(info.st_mode): files.append({'path':rel,'sizeBytes':0,'kind':'special'})",
+    "walk(root)",
+    "json.dump(files,sys.stdout,ensure_ascii=False)",
+  ].join("\n");
 }
 
 function getTarExcludeArgs(ignorePatterns) {

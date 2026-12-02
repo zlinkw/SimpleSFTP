@@ -87,6 +87,18 @@
 				"title": "SimpleSFTP：上传指定文件到目标"
 			},
 			{
+				"command": "simpleSftp.uploadExplorerSelection",
+				"title": "SimpleSFTP：上传所选文件"
+			},
+			{
+				"command": "simpleSftp.downloadSelection",
+				"title": "SimpleSFTP：浏览并下载所选内容"
+			},
+			{
+				"command": "simpleSftp.previewDownloadScope",
+				"title": "SimpleSFTP：预览当前下载范围"
+			},
+			{
 				"command": "simpleSftp.markHandoffReady",
 				"title": "SimpleSFTP：上传并标记交接"
 			},
@@ -111,6 +123,9 @@
 				"title": "SimpleSFTP：查看当前目标"
 			}
 		],
+		"menus": {
+			"explorer/context": [{ "command": "simpleSftp.uploadExplorerSelection", "when": "explorerResourceIsFolder == false", "group": "navigation" }]
+		},
 		"views": {
 			"explorer": [
 				{

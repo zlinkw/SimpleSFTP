@@ -4,9 +4,9 @@ const { EventEmitter } = require('node:events');
 const source = fs.readFileSync(path.join(__dirname, '../extension.js'), 'utf8');
 function slice(a,b) { const start = source.indexOf(a), end = source.indexOf(b,start); assert.ok(start >= 0 && end > start, a); return source.slice(start,end); }
 function fixture() {
-  const state = { files: new Map(), picks: [], inputs: [], warnings: [], calls: [] };
+  const state = { files: new Map(), picks: [], inputs: [], warnings: [], calls: [], writes: 0 };
   const fakeFs = { readFileSync: file => { if (!state.files.has(file)) throw Object.assign(Error('missing'), { code:'ENOENT' }); return state.files.get(file); },
-    mkdirSync: () => {}, writeFileSync: (file,value) => state.files.set(file,value) };
+    mkdirSync: () => {}, writeFileSync: (file,value) => { state.writes++; state.files.set(file,value); } };
   const target = { host:'worker',remotePath:'/project',username:'alice',port:22 };
   const box = { Buffer, path, fs: fakeFs, TARGET_DOWNLOAD_SCOPE_STATE:'scope.json', DEFAULT_DOWNLOAD_EXTENSIONS:['*'], DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB:1024,
     targetScopeKey: () => 'worker', targetDownloadScopeStatePath: local => path.join(local,'simple_cluster','scope.json'), resolveLocalWorkspacePath: () => 'C:\\project', readSftpConfig: () => target,
@@ -17,7 +17,7 @@ function fixture() {
       queueMicrotask(() => callback(null,Buffer.from(' leading.csv\x004\x00','utf8'),Buffer.alloc(0))); return child; },
     vscode: { window: {
       showQuickPick: async (items,options) => { const choice=state.picks.shift(); return typeof choice === 'function' ? choice(items,options) : choice; },
-      showInputBox: async () => state.inputs.shift(), showWarningMessage: async (...args) => { state.warnings.push(args); return state.confirm; },
+      showInputBox: async () => state.inputs.shift(), showWarningMessage: async (...args) => { state.warnings.push(args); return args[0].startsWith('保存下载范围更改') ? (state.review ?? '确认保存') : state.confirm; },
       showInformationMessage: () => {}, showErrorMessage: message => { state.error=message; },
     } },
   };
@@ -28,11 +28,28 @@ function fixture() {
   return { box,state };
 }
 
+test('multiple scope edits save together and cancellation preserves the old scope', async () => {
+  const { box, state } = fixture(), target = {host:'worker',remotePath:'/project'};
+  box.writeTargetDownloadScope('C:\\project',{},target,{paths:['old.csv'],extensions:['.csv'],maxFileSizeMB:8});
+  state.writes = 0;
+  state.picks.push({id:'extensions'},{id:'max-size'},{id:'file'}, items => items,
+    {id:'remove'}, items => items.filter(item => item.label === 'old.csv'), {id:'save'});
+  state.inputs.push('.json', '5');
+  const result = await box.configureDownloadScopeCore({});
+  assert.equal(state.writes, 1); assert.deepEqual(Array.from(result.scope.paths), [' leading.csv']);
+  assert.deepEqual(Array.from(result.scope.extensions), ['.json']); assert.equal(result.scope.maxFileSizeMB, 5);
+  assert.match(state.warnings[0][0], /新增路径： leading\.csv/); assert.match(state.warnings[0][0], /移除路径：old\.csv/);
+  assert.match(state.warnings[0][0], /\.csv → \.json/); assert.match(state.warnings[0][0], /8 MB → 5 MB/);
+  state.writes = 0; state.picks.push({id:'extensions'}, {id:'cancel'}); state.inputs.push('.txt');
+  assert.equal((await box.configureDownloadScopeCore({})).cancelled, true); assert.equal(state.writes, 0);
+  assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{},target,false,true).extensions), ['.json']);
+});
+
 test('filters saved before a path survive file selection and reach the remote archive script unchanged', async () => {
   const {box,state}=fixture();
-  state.picks.push({id:'extensions'}); state.inputs.push('.csv'); await box.configureDownloadScopeCore({});
-  state.picks.push({id:'max-size'}); state.inputs.push('8'); await box.configureDownloadScopeCore({});
-  state.picks.push({id:'file'}, items => items);
+  state.picks.push({id:'extensions'}, {id:'save'}); state.inputs.push('.csv'); await box.configureDownloadScopeCore({});
+  state.picks.push({id:'max-size'}, {id:'save'}); state.inputs.push('8'); await box.configureDownloadScopeCore({});
+  state.picks.push({id:'file'}, items => items, {id:'save'});
   const result=await box.configureDownloadScopeCore({});
   assert.equal(result.ok,true); assert.deepEqual(Array.from(result.scope.paths),[' leading.csv']);
   assert.deepEqual(Array.from(result.scope.extensions),['.csv']); assert.equal(result.scope.maxFileSizeMB,8);
@@ -47,12 +64,12 @@ test('removing last path is unselected by default and requires explicit full-pro
   const {box,state}=fixture();
   box.writeTargetDownloadScope('C:\\project',{}, {host:'worker',remotePath:'/project'}, {paths:['a.txt'],extensions:['.txt'],maxFileSizeMB:8});
   const choose = items => { assert.equal(items[0].picked,undefined); return [items[0]]; };
-  state.picks.push({id:'remove'},choose); state.confirm=undefined;
+  state.picks.push({id:'remove'},choose,{id:'save'},{id:'cancel'}); state.confirm=undefined;
   assert.equal((await box.configureDownloadScopeCore({})).cancelled,true);
   assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{}, {host:'worker'},false,true).paths),['a.txt']);
-  state.picks.push({id:'remove'},choose); state.confirm='移除并使用整项目规则';
+  state.picks.push({id:'remove'},choose,{id:'save'}); state.confirm='移除并使用整项目规则';
   const result=await box.configureDownloadScopeCore({}); assert.equal(result.ok,true); assert.equal(result.scope.paths.length,0);
-  assert.match(state.warnings[0][0],/整项目内置规则/);
+  assert.ok(state.warnings.some(args => /整项目内置规则/.test(args[0])));
   assert.equal(box.readTargetDownloadScope('C:\\project',{}, {host:'worker'}),null);
   assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{}, {host:'worker'},false,true).extensions),['.txt']);
 });
