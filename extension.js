@@ -196,15 +196,15 @@ function activate(context) {
   );
   const syncCommand = vscode.commands.registerCommand(
     "simpleSftp.syncFromRemote",
-    () => syncFromRemote()
+    () => withSelectedWorkspace({}, options => syncFromRemote(options))
   );
   const uploadWorkspaceCommand = vscode.commands.registerCommand(
     "simpleSftp.uploadWorkspace",
-    (options) => uploadWorkspace(options)
+    (options) => withSelectedWorkspace(options, selected => uploadWorkspace(selected))
   );
   const uploadFilesCommand = vscode.commands.registerCommand(
     "simpleSftp.uploadFiles",
-    (options) => uploadFiles(options)
+    (options) => withSelectedWorkspace(options, selected => uploadFiles(selected))
   );
   context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.downloadPaths", async (options = {}) => {
     await localApiReady;
@@ -226,15 +226,15 @@ function activate(context) {
   );
   const showCurrentTargetCommand = vscode.commands.registerCommand(
     "simpleSftp.showCurrentTarget",
-    () => showCurrentTarget()
+    () => withSelectedWorkspace({}, options => showCurrentTarget(options))
   );
   const handoffCommand = vscode.commands.registerCommand(
     "simpleSftp.markHandoffReady",
-    () => markHandoffReady()
+    () => withSelectedWorkspace({}, options => markHandoffReady(options))
   );
   const configureDownloadScopeCommand = vscode.commands.registerCommand(
     "simpleSftp.configureDownloadScope",
-    (options) => configureDownloadScope(options)
+    (options) => withSelectedWorkspace(options, selected => configureDownloadScope(selected))
   );
   context.subscriptions.push(command, syncCommand, uploadWorkspaceCommand, uploadFilesCommand, handoffCommand, configureDownloadScopeCommand, selectServerCommand, importSshConfigCommand, openSharedServerConfigCommand, showCurrentTargetCommand);
   context.subscriptions.push(
@@ -889,8 +889,22 @@ async function createOrOpenProject(options = {}, resolvedTarget) {
     }
 
     const projectName = path.posix.basename(remotePath);
-    const localPath = String(options.localPath || path.join(target.localBase, projectName)).trim();
+    let localPath = String(options.localPath || path.join(target.localBase, projectName)).trim();
     const selectedTarget = { ...target.sftp, remotePath };
+    let existingBinding;
+    for (;;) {
+      existingBinding = readWorkspaceBinding(localPath);
+      if (!existingBinding || sameWorkspaceBinding(existingBinding, selectedTarget)) break;
+      if (options.apiMode) throw new Error("现有工作区绑定其他远端目标；请另选本地目录，不能通过创建项目隐式重绑。");
+      const choice = await vscode.window.showWarningMessage(
+        `本地目录：${localPath}\n现有目标：${formatSftpTargetSummary(localPath, existingBinding)}\n新目标：${formatSftpTargetSummary(localPath, selectedTarget)}`,
+        { modal: true }, "明确重绑", "选择其他本地目录");
+      if (choice === "明确重绑") break;
+      if (choice !== "选择其他本地目录") return;
+      const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, title: "选择本地项目目录" });
+      if (!picked?.[0]) return;
+      localPath = picked[0].fsPath;
+    }
     await withHostOperationLease("create-workspace", "创建 SFTP 工作区", localPath, async () => {
       await confirmTransferPath({
         localPath,
@@ -899,6 +913,8 @@ async function createOrOpenProject(options = {}, resolvedTarget) {
         detail: "从远端目录同步到本地工作区",
         options,
       });
+      const currentBinding = readWorkspaceBinding(localPath);
+      if (JSON.stringify(currentBinding) !== JSON.stringify(existingBinding)) throw new Error("工作区绑定在确认期间发生变化，请重新操作。");
       await writeWorkspace({
         execHost: target.execHost,
         localPath,
@@ -931,13 +947,31 @@ async function createOrOpenProject(options = {}, resolvedTarget) {
       await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(localPath));
       return;
     }
-    if (action === "打开项目" || action == null) {
+    if (action === "打开项目") {
       await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(localPath), false);
     }
   } catch (error) {
     if (options.apiMode) throw error;
     vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
+}
+
+function readWorkspaceBinding(localPath) {
+  const file = path.join(localPath, ".vscode", "sftp.json");
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value) || !value.host || !value.remotePath)
+      throw new Error("现有工作区 SFTP 配置无效，请先检查配置。");
+    return value;
+  }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
+function sameWorkspaceBinding(left, right) {
+  return String(left.host || "").toLowerCase() === String(right.host || "").toLowerCase()
+    && String(left.username || "") === String(right.username || "")
+    && normalizeSshPort(left.port, 22) === normalizeSshPort(right.port, 22)
+    && String(left.remotePath || "").replace(/\/+$/, "") === String(right.remotePath || "").replace(/\/+$/, "");
 }
 
 function resolveCreateProjectTargetForOptions(cfg, options = {}) {
@@ -1007,7 +1041,7 @@ async function showCurrentTarget(options = {}) {
       options.sshConfigHost ||
       options.sshConfigAlias)
   );
-  const workspaceFolder = getPrimaryWorkspaceFolder();
+  const workspaceFolder = options.localPath ? getWorkspaceFolderForFile(options.localPath) : getPrimaryWorkspaceFolder();
   if (!workspaceFolder && !options.localPath) {
     if (options.apiMode && hasExplicitTarget) {
       const localPath = String(options.localPath || "").trim();
@@ -1029,7 +1063,7 @@ async function showCurrentTarget(options = {}) {
     if (!options.apiMode) vscode.window.showInformationMessage("当前未打开工作区。");
     return { ok: false, error: "当前未打开工作区。请传入 localPath。" };
   }
-  const localPath = String(options.localPath || getWorkspaceRoot()).trim();
+  const localPath = String(options.localPath || getWorkspaceRoot(workspaceFolder)).trim();
   const sftp = hasExplicitTarget ? resolveUploadSftp(localPath, options) : readSftpConfig(localPath);
   if (!sftp || !sftp.remotePath || !sftp.host) {
     const message = hasExplicitTarget
@@ -1043,7 +1077,13 @@ async function showCurrentTarget(options = {}) {
   if (!options.apiMode) {
     const action = await vscode.window.showInformationMessage(summary, "打开 sftp.json");
     if (action === "打开 sftp.json") {
-      await openWorkspaceRelativeFile(".vscode/sftp.json");
+      if (workspaceFolder) {
+        const relativeRoot = path.win32.relative(getWorkspaceRoot(workspaceFolder), localPath);
+        await openWorkspaceRelativeFile(path.win32.join(relativeRoot, ".vscode", "sftp.json"), workspaceFolder);
+      } else {
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(localPath, ".vscode", "sftp.json")));
+        await vscode.window.showTextDocument(document, { preview: false });
+      }
     }
   }
   return {
@@ -1139,6 +1179,12 @@ async function maybePromptForHandoff() {
 
   const sftp = readSftpConfig(localPath);
   if (!sftp || !sftp.remotePath || !sftp.host) return;
+  const workspaceUri = workspaceFolder.uri.toString(true);
+  const continueHandoff = async () => {
+    assertWorkspaceStillOpen(workspaceUri);
+    assertTransferTargetUnchanged(sftp, readSftpConfig(localPath));
+    await syncFromRemote({ localPath, confirmMarker: false, expectedTransferTarget: sftp, expectedWorkspaceUri: workspaceUri }, sftp);
+  };
 
   const markerName = cfg.get("handoffMarkerName") || DEFAULT_HANDOFF_MARKER;
   let marker = null;
@@ -1151,7 +1197,7 @@ async function maybePromptForHandoff() {
       "跳过"
     );
     if (action === "远端同步到本地") {
-      await syncFromRemote({ confirmMarker: false });
+      await continueHandoff();
     }
     return;
   }
@@ -1170,7 +1216,7 @@ async function maybePromptForHandoff() {
     "跳过"
   );
   if (action === "远端同步到本地") {
-    await syncFromRemote({ confirmMarker: false });
+    await continueHandoff();
   }
 }
 
@@ -3065,8 +3111,16 @@ async function syncFromRemoteCore(options = {}, resolvedSftp) {
       return { ok: false, error: message };
     }
 
+    const assertHandoffCurrent = () => {
+      if (!options.expectedWorkspaceUri) return;
+      assertWorkspaceStillOpen(options.expectedWorkspaceUri);
+      assertTransferTargetUnchanged(options.expectedTransferTarget, readSftpConfig(localPath));
+    };
+    assertHandoffCurrent();
+
     const savedScope = options.requireSavedScope === true ? readTargetDownloadScope(localPath, options, sftp, true) : undefined;
     await confirmTransferPath({ localPath, sftp, operation: "远端同步到本地", detail: "远端项目文件覆盖到当前工作区", options });
+    assertHandoffCurrent();
     if (options.expectedDownloadScope && (JSON.stringify(options.expectedDownloadScope) !== JSON.stringify(savedScope)
       || JSON.stringify(savedScope) !== JSON.stringify(readTargetDownloadScope(localPath, options, sftp, true))))
       throw new Error("已保存的下载范围发生变化，请重新审核。");
@@ -3091,6 +3145,7 @@ async function syncFromRemoteCore(options = {}, resolvedSftp) {
     const scopedPaths = options.requireSavedScope !== true && Array.isArray(options.paths) ? options.paths : null;
     const downloadScope = options.requireSavedScope === true ? savedScope
       : scopedPaths ? explicitDownloadScope(options) : readTargetDownloadScope(localPath, options, sftp);
+    assertHandoffCurrent();
     if (scopedPaths) assertSafeScopedLocalPaths(localPath, downloadScope.paths);
     await downloadRemoteToLocal({ localPath, sftp, downloadScope });
     if (!scopedPaths) {
@@ -3141,7 +3196,7 @@ function resolveHandoffTarget(localPath, options) {
 
 async function markHandoffReadyCore(options = {}) {
   try {
-    const workspaceFolder = getPrimaryWorkspaceFolder();
+    const workspaceFolder = getWorkspaceFolderForFile(options.localPath || "") || getPrimaryWorkspaceFolder();
     const localPath = String(options.localPath || getWorkspaceRoot() || "").trim();
     if (!workspaceFolder && !localPath) {
       const message = "请先打开 SimpleSFTP 工作区，或由调用方传入 localPath。";
@@ -3158,11 +3213,9 @@ async function markHandoffReadyCore(options = {}) {
     }
 
     if (options.expectedTransferTarget) assertTransferTargetUnchanged(options.expectedTransferTarget, sftp);
-    const workspace = workspaceFolder ? workspaceLocationForFolder(workspaceFolder).hostPath : "";
+    const workspaceUri = workspaceFolder?.uri.toString(true);
     const assertCurrent = () => {
-      const currentFolder = getPrimaryWorkspaceFolder();
-      const currentWorkspace = currentFolder ? workspaceLocationForFolder(currentFolder).hostPath : "";
-      if (currentWorkspace !== workspace) throw new Error("工作区已变化，未继续交接。");
+      if (workspaceUri) assertWorkspaceStillOpen(workspaceUri);
       assertTransferTargetUnchanged(sftp, resolveHandoffTarget(localPath, options));
     };
     await confirmTransferPath({ localPath, sftp, operation: "写入交接标记", detail: "远端项目交接标记；若选择上传则包含全部本地文件", options });
@@ -3461,9 +3514,9 @@ async function uploadFilesCore(options = {}) {
     if (!sftp || !sftp.remotePath || !sftp.host) throw new Error("没有可用的 SFTP 上传目标。");
     const files = Array.isArray(options.files) ? options.files : [];
     if (!files.length && !options.manifest) throw new Error("没有要上传的文件。");
-    const targets = uploadFileTargets(options);
+    const targets = uploadFileTargets(options, localBase);
     setUploadOperationStage(options.transferId, "confirming-path");
-    await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail: filesSummary(options.files), options });
+    await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail: filesSummary(options.files, localBase), options });
     setUploadOperationStage(options.transferId, "preparing-files");
     const relativePaths = [];
     const uploadPlanFiles = [];
@@ -4534,6 +4587,26 @@ function getPrimaryWorkspaceFolder() {
   return folders && folders.length > 0 ? folders[0] : null;
 }
 
+function assertWorkspaceStillOpen(uri) {
+  if (!(vscode.workspace.workspaceFolders || []).some(folder => folder.uri.toString(true) === uri))
+    throw new Error("工作区已变化，未继续交接。");
+}
+
+async function withSelectedWorkspace(options = {}, operation) {
+  if (options.apiMode || options.localPath || options.localBase) return operation(options);
+  const folders = vscode.workspace.workspaceFolders || [];
+  if (folders.length <= 1) return operation(options);
+  let folder = vscode.window.activeTextEditor?.document?.uri && vscode.workspace.getWorkspaceFolder(vscode.window.activeTextEditor.document.uri);
+  if (!folder) {
+    const selected = await vscode.window.showQuickPick(folders.map(item => ({ label: item.name, description: item.uri.toString(true), folder: item })),
+      { title: "选择 SimpleSFTP 工作区", ignoreFocusOut: true, matchOnDescription: true });
+    if (!selected) return { ok: false, cancelled: true };
+    folder = selected.folder;
+  }
+  assertWorkspaceStillOpen(folder.uri.toString(true));
+  return operation({ ...options, localPath: getWorkspaceRoot(folder) });
+}
+
 function workspaceMappingConfig() {
   const cfg = vscode.workspace.getConfiguration("simpleSftp");
   return {
@@ -4697,7 +4770,12 @@ function workspaceHostPathForUri(uri) {
 
 function resolveLocalWorkspacePath(value, operation) {
   const input = String(value || "").trim();
-  const folder = getPrimaryWorkspaceFolder();
+  const remoteFolder = input.startsWith("/") && !input.startsWith("//")
+    ? (vscode.workspace.workspaceFolders || []).filter(item => item.uri.scheme === "vscode-remote" &&
+        (input === item.uri.path || input.startsWith(`${item.uri.path.replace(/\/$/, "")}/`)))
+        .sort((a, b) => b.uri.path.length - a.uri.path.length)[0]
+    : null;
+  const folder = input && getWorkspaceFolderForFile(input) || remoteFolder || getPrimaryWorkspaceFolder();
   if (!folder) return input;
   const location = workspaceLocationForFolder(folder);
   if (!input) return location.hostPath;
@@ -4721,9 +4799,9 @@ function resolveLocalWorkspacePath(value, operation) {
   return resolved;
 }
 
-function resolveUploadFilePath(value) {
+function resolveUploadFilePath(value, localBase) {
   const input = String(value || "").trim();
-  const folder = getPrimaryWorkspaceFolder();
+  const folder = localBase ? getWorkspaceFolderForFile(localBase) : getPrimaryWorkspaceFolder();
   if (!input || !folder) return input;
   const location = workspaceLocationForFolder(folder);
   if (!location.remote || !input.startsWith("/") || input.startsWith("//")) return input;
@@ -4735,8 +4813,7 @@ function resolveUploadFilePath(value) {
   }, workspaceMappingConfig()).hostPath;
 }
 
-function workspaceEditorUriForRelative(relativePath) {
-  const folder = getPrimaryWorkspaceFolder();
+function workspaceEditorUriForRelative(relativePath, folder = getPrimaryWorkspaceFolder()) {
   if (!folder) throw new Error("请先打开工作区。");
   const normalized = path.posix.normalize(String(relativePath || "").replace(/\\/g, "/").replace(/^\/+/, ""));
   if (!normalized || normalized === ".." || normalized.startsWith("../") || path.posix.isAbsolute(normalized)) {
@@ -4747,8 +4824,8 @@ function workspaceEditorUriForRelative(relativePath) {
   return vscode.Uri.file(path.join(location.hostPath, ...normalized.split("/")));
 }
 
-async function openWorkspaceRelativeFile(relativePath) {
-  const document = await vscode.workspace.openTextDocument(workspaceEditorUriForRelative(relativePath));
+async function openWorkspaceRelativeFile(relativePath, folder = getPrimaryWorkspaceFolder()) {
+  const document = await vscode.workspace.openTextDocument(workspaceEditorUriForRelative(relativePath, folder));
   await vscode.window.showTextDocument(document, { preview: false });
 }
 
@@ -5037,10 +5114,10 @@ function fpsyncTransferScope(method, params) {
 
 // Explicit uploads have no shared staging slot: bind admission to the exact
 // destination files, while retaining the legacy broad guard for old receipts.
-function uploadFileTargets(params) {
+function uploadFileTargets(params, localBase) {
   const targets = (Array.isArray(params.files) ? params.files : []).map(item => {
     const raw = typeof item === "string" ? item : String(item && (item.localPath || item.path) || "");
-    const localPath = resolveUploadFilePath(raw);
+    const localPath = resolveUploadFilePath(raw, localBase);
     const relativePath = toPosixPath(sanitizeRelativeUploadPath(typeof item === "string" ? path.basename(localPath) : (item.remoteName || item.relativePath || path.basename(localPath))));
     return { localPath, relativePath };
   });
@@ -5059,7 +5136,7 @@ function uploadFilesTransferScope(method, params) {
   if (method !== "upload.files") return undefined;
   const localBase = resolveLocalWorkspacePath(params.localBase || params.localPath, "上传指定文件");
   const sftp = resolveUploadSftp(localBase, params);
-  const paths = uploadFileTargets(params).map(item => item.relativePath);
+  const paths = uploadFileTargets(params, localBase).map(item => item.relativePath);
   return uploadFilesScopeForPaths(sftp, paths);
 }
 function uploadFilesScopeForPaths(sftp, paths) {
@@ -5674,7 +5751,7 @@ async function confirmTransferPath({ localPath, sftp, operation, detail, options
   }
 
   const currentLocation = (() => {
-    try { return workspaceLocationForFolder(getPrimaryWorkspaceFolder()); } catch { return null; }
+    try { return workspaceLocationForFolder(getWorkspaceFolderForFile(localPath) || getPrimaryWorkspaceFolder()); } catch { return null; }
   })();
   const currentUriMatches = currentLocation && currentLocation.remote && (() => {
     const relative = path.win32.relative(currentLocation.hostPath, path.win32.normalize(String(localPath || "")));
@@ -6888,13 +6965,13 @@ function publishLocalApiEvent(type, data) {
   });
 }
 
-function filesSummary(files) {
+function filesSummary(files, localBase) {
   const items = Array.isArray(files) ? files : [];
   if (!items.length) return "调用方提供的 runtime manifest";
   const names = items.slice(0, 8).map((item) => {
     const value = typeof item === "string" ? item : String(item && (item.localPath || item.path || item.remoteName) || "");
     if (!value) return "-";
-    try { return resolveUploadFilePath(value); } catch { return value; }
+    try { return resolveUploadFilePath(value, localBase); } catch { return value; }
   });
   return `${names.join("、")}${items.length > names.length ? ` 等 ${items.length} 个文件` : ""}`;
 }

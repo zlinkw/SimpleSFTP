@@ -56,6 +56,7 @@ test("remote workspace paths map to the Windows host while editor files keep rem
     extractFunction("workspaceMappingConfig"),
     extractFunction("workspaceLocationForFolder"),
     extractFunction("getWorkspaceRoot"),
+    extractFunction("getWorkspaceFolderForFile"),
     extractFunction("resolveLocalWorkspacePath"),
     extractFunction("workspaceEditorUriForRelative"),
     "this.api = { getWorkspaceRoot, resolveLocalWorkspacePath, workspaceEditorUriForRelative };",
