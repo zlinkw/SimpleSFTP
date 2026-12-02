@@ -4110,13 +4110,18 @@ function normalizeDownloadMaxFileSizeMB(value) {
 }
 
 function normalizeDownloadScopePath(value) {
-  const normalized = toPosixPath(String(value || "").trim()).replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+  const normalized = String(value ?? "").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
   if (!normalized || normalized === ".") return ".";
   if (path.posix.isAbsolute(normalized) || normalized.split("/").some((part) => !part || part === "." || part === "..")) {
     throw new Error(`下载范围必须是远端项目内相对路径：${value}`);
   }
   if (downloadScopeBlockedPath(normalized)) {
     throw new Error(`下载范围包含插件或版本控制状态目录：${value}`);
+  }
+  for (const part of normalized.split("/")) {
+    if (/[<>:"\\|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) || /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)) {
+      throw new Error(`远端名称无法在 Windows 本机保存：${value}`);
+    }
   }
   return normalized;
 }
@@ -4146,7 +4151,7 @@ function normalizeDownloadScope(value = {}) {
 function explicitDownloadScope(options = {}) {
   if (!Array.isArray(options.paths) || !options.paths.length || options.paths.some((item) => item === "."))
     throw new Error("显式下载路径必须是一个或多个项目内文件或目录，禁止选择整个项目根目录。");
-  return normalizeDownloadScope({ paths: options.paths, extensions: ["*"], noSizeLimit: true });
+  return normalizeDownloadScope({ paths: options.paths.map((value) => String(value).replace(/\\/g, "/")), extensions: ["*"], noSizeLimit: true });
 }
 
 const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024;
@@ -4356,19 +4361,21 @@ function loadTargetDownloadScopes(localPath) {
         || item.extensions !== undefined && (!Array.isArray(item.extensions) || item.extensions.some(value => typeof value !== "string"))
         || item.noSizeLimit !== undefined && typeof item.noSizeLimit !== "boolean")
       throw new Error("下载范围条目格式无效。");
+    item.paths = item.paths.map((value) => value.replace(/\\/g, "/"));
     normalizeDownloadScope(item);
   }
   return state;
 }
 
-function readTargetDownloadScope(localPath, options, sftp, required = false) {
+function readTargetDownloadScope(localPath, options, sftp, required = false, includeEmpty = false) {
   try {
     const state = loadTargetDownloadScopes(localPath);
     const item = state[targetScopeKey(options || {}, sftp || {})];
-    if (!item || !item.paths.length) {
+    if (!item || (!item.paths.length && !includeEmpty)) {
       if (required) throw new Error("所选 Worker 没有有效的已保存下载范围。");
       return null;
     }
+    if (required && !item.paths.length) throw new Error("所选 Worker 没有有效的已保存下载范围。");
     return normalizeDownloadScope(item);
   } catch (error) {
     if (required) throw new Error("无法读取所选 Worker 的已保存下载范围：" + String(error.message || error), { cause: error });
@@ -4417,12 +4424,12 @@ async function configureDownloadScopeCore(options = {}) {
     if (!sftp || !sftp.remotePath || !sftp.host) throw new Error("未提供可用的 SFTP 目标。");
     await confirmTransferPath({ localPath, sftp, operation: "设置下载文件范围", detail: "浏览远端项目目录并保存允许下载的范围", options });
 
-    const current = readTargetDownloadScope(localPath, options, sftp) || normalizeDownloadScope({ paths: [] });
+    const current = readTargetDownloadScope(localPath, options, sftp, false, true) || normalizeDownloadScope({ paths: [] });
     if (options.apiMode) {
       if (options.expectedDownloadScope && JSON.stringify(options.expectedDownloadScope) !== JSON.stringify(current))
         throw new Error("已保存的下载范围发生变化，请重新审核。");
       const saved = writeTargetDownloadScope(localPath, options, sftp, {
-        paths: Array.isArray(options.paths) ? options.paths : current.paths,
+        paths: Array.isArray(options.paths) ? options.paths.map((value) => String(value).replace(/\\/g, "/")) : current.paths,
         extensions: Array.isArray(options.extensions) ? options.extensions : current.extensions,
         maxFileSizeMB: options.maxFileSizeMB ?? current.maxFileSizeMB,
       });
@@ -4469,10 +4476,17 @@ async function configureDownloadScopeCore(options = {}) {
       return { ok: true, scope: current };
     } else if (action.id === "remove") {
       if (!current.paths.length) return { ok: true, scope: current };
-      const picked = await vscode.window.showQuickPick(current.paths.map((relative) => ({ label: relative, picked: true })), { title: "移除远端下载路径", canPickMany: true, ignoreFocusOut: true });
+      const picked = await vscode.window.showQuickPick(current.paths.map((relative) => ({ label: relative })), { title: "移除远端下载路径", canPickMany: true, ignoreFocusOut: true });
       if (!picked?.length) return { ok: false, cancelled: true };
       const removed = new Set(picked.map((item) => item.label));
       next.paths = current.paths.filter((relative) => !removed.has(relative));
+      if (!next.paths.length) {
+        const confirmed = await vscode.window.showWarningMessage(
+          "移除最后一条路径后，远端到本地同步将使用整项目内置规则；已设置的筛选条件暂不生效。",
+          { modal: true }, "移除并使用整项目规则"
+        );
+        if (confirmed !== "移除并使用整项目规则") return { ok: false, cancelled: true };
+      }
     } else if (action.id === "folder") {
       const selected = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true });
       if (!selected) return { ok: false, cancelled: true };
@@ -4563,7 +4577,7 @@ async function pickRemoteDirectory({ remoteBase, sftp, title = "选择远端项�
         prompt: "输入远端项目根目录路径。",
         value: current,
       });
-      return manual ? manual.trim().replace(/\/+$/, "") : null;
+      return manual ? manual.replace(/\/+$/, "") : null;
     }
     if (picked.kind === "dir") {
       current = `${current}/${picked.name}`;
@@ -4571,18 +4585,34 @@ async function pickRemoteDirectory({ remoteBase, sftp, title = "选择远端项�
   }
 }
 
+function decodeRemoteListing(stdout, fieldsPerEntry) {
+  const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || "", "utf8");
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error("远端名称不是有效 UTF-8，无法无损显示。");
+  if (!text) return [];
+  if (!text.endsWith("\0")) throw new Error("远端目录列表不完整。");
+  const fields = text.slice(0, -1).split("\0");
+  if (fields.length % fieldsPerEntry) throw new Error("远端目录列表格式无效。");
+  const entries = [];
+  for (let index = 0; index < fields.length; index += fieldsPerEntry) {
+    const name = fields[index];
+    if (!name || name.includes("/")) throw new Error("远端目录列表包含无效名称。");
+    if (fieldsPerEntry === 1) entries.push(name);
+    else {
+      const size = fields[index + 1];
+      if (!/^\d+$/.test(size)) throw new Error(`远端文件大小无效：${name}`);
+      entries.push({ name, sizeBytes: Number(size) });
+    }
+  }
+  return entries.sort((a, b) => (typeof a === "string" ? a : a.name).localeCompare(typeof b === "string" ? b : b.name));
+}
+
 function listRemoteFiles(sftp, remotePath) {
-  const command = `output=$(find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type f -printf '%f\\t%s\\n') || exit $?; printf '%s\\n' "$output" | sort`;
+  const command = `find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type f -printf '%f\\0%s\\0'`;
   return new Promise((resolve, reject) => {
-    const child = execFile("ssh", getSshArgs(sftp, command), { timeout: 0, windowsHide: true }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(`列出远端文件失败：${stderr || error.message}`));
-        return;
-      }
-      resolve(stdout.split(/\r?\n/).map((line) => {
-        const [name, sizeText] = line.split("\t");
-        return { name: String(name || "").trim(), sizeBytes: Number(sizeText) || 0 };
-      }).filter((item) => item.name));
+    const child = execFile("ssh", getSshArgs(sftp, command), { timeout: 0, windowsHide: true, encoding: "buffer" }, (error, stdout, stderr) => {
+      if (error) { reject(new Error(`列出远端文件失败：${String(stderr || "") || error.message}`)); return; }
+      try { resolve(decodeRemoteListing(stdout, 2)); } catch (failure) { reject(failure); }
     });
     const monitor = watchTransferProcess(child, reject, true);
     child.stdout?.on("data", monitor.receive);
@@ -4592,12 +4622,9 @@ function listRemoteFiles(sftp, remotePath) {
 function listRemoteDirs(sftp, remotePath) {
   const args = createListRemoteDirsSshArgs(sftp, remotePath);
   return new Promise((resolve, reject) => {
-    const child = execFile("ssh", args, { timeout: 0, windowsHide: true }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(`列出远端目录失败：${stderr || error.message}`));
-        return;
-      }
-      resolve(stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+    const child = execFile("ssh", args, { timeout: 0, windowsHide: true, encoding: "buffer" }, (error, stdout, stderr) => {
+      if (error) { reject(new Error(`列出远端目录失败：${String(stderr || "") || error.message}`)); return; }
+      try { resolve(decodeRemoteListing(stdout, 1)); } catch (failure) { reject(failure); }
     });
     const monitor = watchTransferProcess(child, reject, true);
     child.stdout?.on("data", monitor.receive);
@@ -4605,7 +4632,7 @@ function listRemoteDirs(sftp, remotePath) {
 }
 
 function createListRemoteDirsSshArgs(sftp, remotePath) {
-  const command = `output=$(find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n') || exit $?; printf '%s\\n' "$output" | sort`;
+  const command = `find ${shellQuote(remotePath)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\0'`;
   return getSshArgs(sftp, command);
 }
 
@@ -6656,7 +6683,9 @@ function createLocalApiMethods() {
       const sftp = apiTransferSftp(params);
       requireApiConfirmation(params, {
         method: "downloadScope.configure",
-        operation: "设置下载文件范围",
+        operation: Array.isArray(params.paths) && !params.paths.length
+          ? "清空下载路径；同步将使用整项目内置规则"
+          : "设置下载文件范围",
         sftp,
         localPath,
         pathRequired: true,
@@ -6672,7 +6701,7 @@ function createLocalApiMethods() {
     "downloadScope.read": async (params = {}) => {
       const localPath = String(params.localPath || "").trim();
       const sftp = apiTransferSftp(params);
-      return { ok: true, scope: readTargetDownloadScope(localPath, params, sftp, params.required === true) || normalizeDownloadScope({ paths: [] }) };
+      return { ok: true, scope: readTargetDownloadScope(localPath, params, sftp, params.required === true, params.required !== true) || normalizeDownloadScope({ paths: [] }) };
     },
     "confirmations.reset": async (params = {}) => {
       requireApiConfirmation(params, {
@@ -9439,7 +9468,7 @@ function createRemoteDownloadScript(remotePath, downloadScope) {
     const scope = normalizeDownloadScope(downloadScope);
     const payload = Buffer.from(JSON.stringify(scope), "utf8").toString("base64");
     return [
-      "import base64,json,os,sys,tarfile",
+      "import base64,json,os,re,sys,tarfile",
       `root=os.path.realpath(${JSON.stringify(remotePath)})`,
       `scope=json.loads(base64.b64decode(${JSON.stringify(payload)}).decode('utf-8'))`,
       "paths=scope.get('paths') or []",
@@ -9483,6 +9512,15 @@ function createRemoteDownloadScript(remotePath, downloadScope) {
       "            full=os.path.join(current,name)",
       "            rel=os.path.relpath(full,root).replace(os.sep,'/')",
       "            if allowed(rel,full): seen.add(rel); selected.append((rel,full))",
+      "names={}",
+      "for rel,full in selected:",
+      "    prefix=[]",
+      "    for part in rel.split('/'):",
+      "        if any(ord(ch)<32 or 0xd800<=ord(ch)<=0xdfff or ch in '<>:\"\\\\|?*' for ch in part) or part.endswith((' ','.')) or re.match(r'^(con|prn|aux|nul|conin\\$|conout\\$|com[1-9¹²³]|lpt[1-9¹²³])(\\.|$)',part,re.I): raise ValueError('远端名称无法在 Windows 本机保存：'+repr(rel))",
+      "        prefix.append(part)",
+      "        original='/'.join(prefix); key=original.lower()",
+      "        if key in names and names[key]!=original: raise ValueError('远端名称在 Windows 本机冲突：'+repr(names[key])+' / '+repr(original))",
+      "        names[key]=original",
       "with tarfile.open(fileobj=sys.stdout.buffer,mode='w|') as archive:",
       "    for rel,full in sorted(selected): archive.add(full,arcname=rel,recursive=False)",
     ].join("\n");

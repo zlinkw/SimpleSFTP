@@ -57,6 +57,7 @@ test("scoped remote archive applies selected paths, extensions and size", () => 
     fs.mkdirSync(path.join(root, "results"), { recursive: true });
     fs.mkdirSync(path.join(root, "logs"), { recursive: true });
     fs.writeFileSync(path.join(root, "results", "small.csv"), "ok\n");
+    fs.writeFileSync(path.join(root, "results", " leading.csv"), "ok\n");
     fs.writeFileSync(path.join(root, "results", "model.pt"), "weight\n");
     fs.writeFileSync(path.join(root, "results", "large.csv"), Buffer.alloc(256 * 1024));
     fs.writeFileSync(path.join(root, "logs", "outside.csv"), "skip\n");
@@ -65,7 +66,7 @@ test("scoped remote archive applies selected paths, extensions and size", () => 
     assert.equal(python.status, 0, String(python.stderr || ""));
     const listed = spawnSync("tar", ["-tf", "-"], { input: python.stdout, encoding: "utf8", timeout: 10000, windowsHide: true });
     assert.equal(listed.status, 0, listed.stderr);
-    assert.deepEqual(listed.stdout.trim().split(/\r?\n/).filter(Boolean), ["results/small.csv"]);
+    assert.deepEqual(listed.stdout.split(/\r?\n/).filter(Boolean), ["results/ leading.csv", "results/small.csv"]);
   } finally {
     fs.writeFileSync(path.join(root, "KEEP.txt"), "Isolated test evidence retained.\n", "utf8");
   }

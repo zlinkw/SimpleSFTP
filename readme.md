@@ -121,7 +121,7 @@ npm run install:latest
 
 默认排除 `.git`、IDE 目录、Python 缓存、虚拟环境、构建产物、`node_modules`、数据集、checkpoint、模型权重、日志、输出目录、压缩包和常见二进制数组文件。
 
-旧的“设置跳过文件”和目标级 ignore 配置已移除，插件不再读取 `sftp-target-ignores.json`、调用参数或服务器配置中的自定义 ignore。未设置下载范围时使用内置安全排除规则；设置下载范围后，远端到本地同步只读取所选远端路径中符合扩展名和大小上限的文件。范围按服务器保存到本机项目的 `simple_cluster/sftp-download-scopes.json`。`.git`、`.vscode`、`.codex` 和插件状态目录始终不会进入下载范围。
+旧的“设置跳过文件”和目标级 ignore 配置已移除，插件不再读取 `sftp-target-ignores.json`、调用参数或服务器配置中的自定义 ignore。未设置下载范围时使用内置安全排除规则；设置下载范围后，远端到本地同步只读取所选远端路径中符合扩展名和大小上限的文件。移除最后一条路径前会提示将使用整项目内置规则；已设置的文件类型与大小保留，重新选择路径后生效。远端名称按原样选择；Windows 不支持或会冲突的本机名称会报错，不会改名。范围按服务器保存到本机项目的 `simple_cluster/sftp-download-scopes.json`。`.git`、`.vscode`、`.codex` 和插件状态目录始终不会进入下载范围。
 
 全量上传不会镜像删除远端文件。manifest 同步采用调用方已确认的文件类型与大小规则，不再根据 `data/` 子目录或文件名重复过滤；仍会阻止路径越界以及 `.git`、`.vscode`、`.codex`、旧插件状态目录。manifest 同步只会清理上一版 manifest 存在、当前 manifest 缺失且通过路径安全检查的受管文件。
 

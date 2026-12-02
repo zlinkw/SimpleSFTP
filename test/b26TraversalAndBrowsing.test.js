@@ -31,18 +31,21 @@ test('workspace and changed uploads surface traversal failures without publishin
 
 test('remote file and directory browsing returns empty and sorted entries or the original find error', async () => {
   const calls=[];let result={error:null,stdout:'',stderr:''};
-  const box={shellQuote:p=>"'"+p+"'",getSshArgs:(s,c)=>[s.alias,'-i',s.privateKeyPath,c],
+  const box={Buffer,shellQuote:p=>"'"+p+"'",getSshArgs:(s,c)=>[s.alias,'-i',s.privateKeyPath,c],
     execFile:(_binary,args,_options,callback)=>{calls.push(args);const child=new EventEmitter();child.stdout=new EventEmitter();queueMicrotask(()=>callback(result.error,result.stdout,result.stderr));return child;},
     watchTransferProcess:()=>({receive:()=>{}})};
-  vm.createContext(box);vm.runInContext(slice('function listRemoteFiles(', 'async function writeWorkspace('),box);
+  vm.createContext(box);vm.runInContext(slice('function decodeRemoteListing(', 'async function writeWorkspace('),box);
   const target={alias:'alias',privateKeyPath:'local-key'};
   assert.deepEqual(Array.from(await box.listRemoteFiles(target,'/p')),[]);
   assert.deepEqual(Array.from(await box.listRemoteDirs(target,'/p')),[]);
-  result={error:null,stdout:'a\t1\nz\t2\n',stderr:''};
+  result={error:null,stdout:'a\x001\x00z\x002\x00',stderr:''};
   assert.deepEqual(Array.from(await box.listRemoteFiles(target,'/p'),x=>x.name),['a','z']);
-  result={error:null,stdout:'a\nz\n',stderr:''};assert.deepEqual(Array.from(await box.listRemoteDirs(target,'/p')),['a','z']);
+  result={error:null,stdout:'a\x00z\x00',stderr:''};assert.deepEqual(Array.from(await box.listRemoteDirs(target,'/p')),['a','z']);
   result={error:Error('exit 1'),stdout:'',stderr:'find: permission denied'};
   await assert.rejects(box.listRemoteFiles(target,'/p'),/find: permission denied/);
   await assert.rejects(box.listRemoteDirs(target,'/p'),/find: permission denied/);
-  for(const args of calls){assert.deepEqual(Array.from(args).slice(0,3),['alias','-i','local-key']);assert.doesNotMatch(args.at(-1),/2>\/dev\/null/);assert.match(args.at(-1),/\|\| exit \$\?;.*\| sort/);}
+  result={error:Error('spawn denied'),stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
+  await assert.rejects(box.listRemoteFiles(target,'/p'),/spawn denied/);
+  await assert.rejects(box.listRemoteDirs(target,'/p'),/spawn denied/);
+  for(const args of calls){assert.deepEqual(Array.from(args).slice(0,3),['alias','-i','local-key']);assert.doesNotMatch(args.at(-1),/2>\/dev\/null/);assert.match(args.at(-1),/-printf/);}
 });
