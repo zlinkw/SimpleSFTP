@@ -55,6 +55,7 @@ class LocalApiServer {
       crypto.randomBytes(32).toString("base64url").replace(/[^a-zA-Z0-9]/g, "");
     this.methods = options.methods && typeof options.methods === "object" ? options.methods : {};
     this.methodOptions = options.methodOptions || {};
+    this.takeChatConfirmation = options.takeChatConfirmation;
     this.discoveryPath = options.discoveryPath || "";
     this.getWorkspace = typeof options.getWorkspace === "function" ? options.getWorkspace : () => ({ workspace: String(options.workspace || "") });
     this.sseTimeoutMs = positiveNumber(options.sseTimeoutMs, DEFAULT_SSE_TIMEOUT_MS);
@@ -242,9 +243,13 @@ class LocalApiServer {
         const invoke = () => {
           assertScope();
           queued = false;
-          return apiRequestContext.run({ readOnly, signal: controller.signal, assertCurrent: assertScope }, () => {
+          const { _chatConfirmationId, ...params } = normalParams(payload.params);
+          if (_chatConfirmationId && !this.takeChatConfirmation) throw apiError(403, 'CHAT_CONFIRMATION_UNAVAILABLE');
+          const chatConfirmation = _chatConfirmationId ? this.takeChatConfirmation(_chatConfirmationId, payload.method, params) : undefined;
+          const assertCurrent = () => { assertScope(); chatConfirmation?.assertCurrent(); };
+          return apiRequestContext.run({ readOnly, signal: controller.signal, assertCurrent, chatConfirmation }, () => {
             controller.signal.throwIfAborted();
-            return handler(normalParams(payload.params), this, { signal: controller.signal });
+            return handler(params, this, { signal: controller.signal });
           });
         };
         result = await (humanReview ? Promise.resolve().then(invoke) : this.rpcLanes[lane].run([Symbol(payload.method)], controller.signal, invoke)).catch(error => {

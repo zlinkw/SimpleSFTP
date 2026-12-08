@@ -1,4 +1,4 @@
-const vscode = require("vscode");
+const vscode = require("./chat-confirmation").confirmationVscode(require("vscode"));
 const { registerQuickAccess } = require("./quick-access");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { ProgressInactivity } = require("./progress-inactivity");
@@ -637,6 +637,11 @@ function startLocalApiServer(context) {
     getWorkspace: currentApiWorkspace,
     methods: createLocalApiMethods(),
     methodOptions: API_METHOD_CAPABILITIES,
+    takeChatConfirmation: (id, method, params) => {
+      const provider = vscode.extensions.getExtension("simple-local.simple-experiment");
+      if (!provider?.isActive || typeof provider.exports?.takeChatConfirmation !== "function") throw Error("CHAT_CONFIRMATION_UNAVAILABLE");
+      return provider.exports.takeChatConfirmation(id, method, params);
+    },
   });
   localApiServer = server;
   context.subscriptions.push({
@@ -2490,7 +2495,7 @@ const API_METHOD_CAPABILITIES = {
       "files.branchRoot.bindControl": { readOnly: true, zeroWrites: true, exactPreviewRequired: true },
       "files.branchRoot.aliasStatus": { readOnly: true, zeroWrites: true, exactHumanReviewRequired: true },
       "files.branchRoot.bindLocalControl": { readOnly: true, zeroWrites: true, exactPreviewRequired: true },
-      "files.branchCleanup.review": { interactiveHumanReview: true, completePathBatch: true, confirmationCount: 2 },
+      "files.branchCleanup.review": { interactiveHumanReview: true, completePathBatch: true, confirmationCount: 2, chatConfirmation: 1 },
       "files.cleanup.isolationParentsPreview": { readOnly: true, zeroWrites: true, emptyDirectoriesOnly: 1, exactParentPaths: 1, deleteConfirmationCount: 2 },
       "files.cleanup.confirm": { exactBatchDigest: true, deleteConfirmationCount: 2, rememberedPaths: false },
       "files.cleanup.cancelReview": { exactNativeReview: true },
@@ -6293,15 +6298,16 @@ async function requestBranchCleanupReview(params) {
     return `<section data-token="${escape(row.token)}"><h3>${escape(endpoint)}</h3><p>安全根：${escape(node.root)}<br>控制根：${escape(control)}</p>${sharedKernel ? `<p>同内核节点按一组复查；此节点 UID ${escape(kernel.user)}，各账号和路径仍分别确认。</p>` : ""}${registry ? `<p>${escape(registry)}</p>` : ""}${sharedRoots}<table><thead><tr><th>类型</th><th>完整路径</th><th>状态</th></tr></thead><tbody>${entries}</tbody></table>${git ? `<p>未提交修改：</p><pre>${escape(git)}</pre>` : ""}${metadata ? `<p>Git 身份：</p><pre>${escape(metadata)}</pre>` : ""}${worktree ? `<p>worktree 信息：</p><pre>${escape(worktree)}</pre>` : ""}${protectedPaths ? `<p>保护路径：</p><pre>${escape(protectedPaths)}</pre>` : ""}${peerPaths ? `<p>相关节点的保护路径：</p><pre>${escape(peerPaths)}</pre>` : ""}${aliases ? `<p>同分支节点关联：</p><pre>${escape(aliases)}</pre>` : ""}</section>`;
   }).join("") + (preRejected.length ? `<section><h3>未进入本轮审核的节点</h3><p>这些节点不会单独发送；若与其他节点共享目录仍可能受影响。</p><pre>${escape(preRejected.map(item => item.reason).join("\n"))}</pre></section>` : "");
   const refDisplay = frozenReferences.map(item => `<tr><td>${item.kind === "local" ? "本地 Git" : "GitHub"}</td><td>${escape(item.repository)}</td><td>${escape(item.ref)}</td><td>${escape(item.oid)}</td></tr>`).join("");
-  const panel = vscode.window.createWebviewPanel("simpleSftp.branchCleanupReview", "永久删除审核", vscode.ViewColumn.Active, { enableScripts: true });
-  panel.webview.html = `<!DOCTYPE html><html lang="zh"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>body{font:var(--vscode-font-size) var(--vscode-font-family);padding:20px;color:var(--vscode-foreground)}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--vscode-panel-border);padding:8px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}button{padding:10px;margin:16px 8px 0 0}</style></head><body><h2 id="title">第 1 页：核对永久删除范围</h2>${rows.length ? `<p>项目：${escape(rows[0].consumerRoot)}。</p>` : ""}<p>请完整核对全部节点、路径和引用；两次确认后仍由原请求执行并查询结果。</p>${display}${refDisplay ? `<section><h3>已选 Git 引用</h3><table><thead><tr><th>类型</th><th>仓库</th><th>完整引用</th><th>当前提交</th></tr></thead><tbody>${refDisplay}</tbody></table></section>` : ""}<p id="message">第一次确认全部目标。</p><button id="confirm">第一次确认</button><button id="cancel">取消</button><script nonce="${nonce}">const api=acquireVsCodeApi();let phase=1;const button=document.getElementById('confirm'),message=document.getElementById('message'),title=document.getElementById('title');button.onclick=()=>{button.disabled=true;api.postMessage({type:'confirm',phase});};document.getElementById('cancel').onclick=()=>api.postMessage({type:'cancel'});window.addEventListener('message',event=>{const value=event.data;if(value.type==='next'){for(const item of value.rejected||[]){for(const section of document.querySelectorAll('section[data-token]'))if(section.dataset.token===item.token){const notice=document.createElement('p');notice.textContent='本节点未核实，不单独发送；若与其他节点共享目录仍会受影响：'+item.reason;section.prepend(notice);}}phase=2;title.textContent='第 2 页：最终确认永久删除';message.textContent='第二次确认其余已核实目标；未核实节点不单独发送，共享目录仍可能受影响。';button.textContent='确认永久删除';button.disabled=false;window.scrollTo(0,0);}else if(value.type==='error'){message.textContent=value.message;button.disabled=true;}});</script></body></html>`;
+  const chat = apiContext?.chatConfirmation;
+  const panel = chat ? undefined : vscode.window.createWebviewPanel("simpleSftp.branchCleanupReview", "永久删除审核", vscode.ViewColumn.Active, { enableScripts: true });
+  if (panel) panel.webview.html = `<!DOCTYPE html><html lang="zh"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>body{font:var(--vscode-font-size) var(--vscode-font-family);padding:20px;color:var(--vscode-foreground)}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--vscode-panel-border);padding:8px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}button{padding:10px;margin:16px 8px 0 0}</style></head><body><h2 id="title">第 1 页：核对永久删除范围</h2>${rows.length ? `<p>项目：${escape(rows[0].consumerRoot)}。</p>` : ""}<p>请完整核对全部节点、路径和引用；两次确认后仍由原请求执行并查询结果。</p>${display}${refDisplay ? `<section><h3>已选 Git 引用</h3><table><thead><tr><th>类型</th><th>仓库</th><th>完整引用</th><th>当前提交</th></tr></thead><tbody>${refDisplay}</tbody></table></section>` : ""}<p id="message">第一次确认全部目标。</p><button id="confirm">第一次确认</button><button id="cancel">取消</button><script nonce="${nonce}">const api=acquireVsCodeApi();let phase=1;const button=document.getElementById('confirm'),message=document.getElementById('message'),title=document.getElementById('title');button.onclick=()=>{button.disabled=true;api.postMessage({type:'confirm',phase});};document.getElementById('cancel').onclick=()=>api.postMessage({type:'cancel'});window.addEventListener('message',event=>{const value=event.data;if(value.type==='next'){for(const item of value.rejected||[]){for(const section of document.querySelectorAll('section[data-token]'))if(section.dataset.token===item.token){const notice=document.createElement('p');notice.textContent='本节点未核实，不单独发送；若与其他节点共享目录仍会受影响：'+item.reason;section.prepend(notice);}}phase=2;title.textContent='第 2 页：最终确认永久删除';message.textContent='第二次确认其余已核实目标；未核实节点不单独发送，共享目录仍可能受影响。';button.textContent='确认永久删除';button.disabled=false;window.scrollTo(0,0);}else if(value.type==='error'){message.textContent=value.message;button.disabled=true;}});</script></body></html>`;
   return new Promise((resolve, reject) => {
     let phase = 1, busy = false, settled = false, cancelled = false;
     const aliasProofs = [], rejected = [...preRejected];
     let subscription;
     const abort = () => finish(null, { ok: false, cancelled: true });
-    const finish = (error, value) => { if (settled) return; settled = true; apiContext?.signal?.removeEventListener("abort", abort); if (error || !value?.ok) { cancelled = true; cleanupFileApi.invalidateHumanReview(reviewId); } subscription?.dispose(); panel.dispose(); error ? reject(error) : resolve(value); };
-    subscription = panel.webview.onDidReceiveMessage(async message => {
+    const finish = (error, value) => { if (settled) return; settled = true; apiContext?.signal?.removeEventListener("abort", abort); if (error || !value?.ok) { cancelled = true; cleanupFileApi.invalidateHumanReview(reviewId); } subscription?.dispose(); panel?.dispose(); error ? reject(error) : resolve(value); };
+    const handleConfirmation = async message => {
       if (message?.type === "cancel") return finish(null, { ok: false, cancelled: true });
       if (busy || message?.type !== "confirm" || message.phase !== phase) return;
       busy = true;
@@ -6345,19 +6351,35 @@ async function requestBranchCleanupReview(params) {
         assertCurrent();
         const approved = requests.filter(item => !absent.includes(item.token) && !rejected.some(failure => failure.token === item.token));
         if (!approved.length && !frozenReferences.length) throw new Error("所有节点均未核实；请重新预览。");
-        if (phase === 1) { phase = 2; busy = false; await panel.webview.postMessage({ type: "next", rejected }); return; }
+        if (phase === 1) { phase = 2; busy = false; await panel?.webview.postMessage({ type: "next", rejected }); return; }
         const result = approved.length ? await cleanupFileApi.finishHumanReview(approved, reviewId, () => { assertCurrent(); return !cancelled && !apiContext?.signal?.aborted; })
           : { ok: true, reviewed: 0, backendGroups: [] };
         assertCurrent();
         finish(null, { ...result, references: frozenReferences, aliasProofs, rejected, absent });
       } catch (error) {
-        await panel.webview.postMessage({ type: "error", message: String(error.message || error) + "；请关闭并重新预览。" });
+        await panel?.webview.postMessage({ type: "error", message: String(error.message || error) + "；请关闭并重新预览。" });
         finish(error);
       }
-    });
-    panel.onDidDispose(() => { if (!settled) { settled = true; cancelled = true; apiContext?.signal?.removeEventListener("abort", abort); cleanupFileApi.invalidateHumanReview(reviewId); subscription.dispose(); resolve({ ok: false, cancelled: true }); } });
+    };
+    if (panel) subscription = panel.webview.onDidReceiveMessage(handleConfirmation);
+    panel?.onDidDispose(() => { if (!settled) { settled = true; cancelled = true; apiContext?.signal?.removeEventListener("abort", abort); cleanupFileApi.invalidateHumanReview(reviewId); subscription.dispose(); resolve({ ok: false, cancelled: true }); } });
     apiContext?.signal?.addEventListener("abort", abort, { once: true });
     if (apiContext?.signal?.aborted) abort();
+    if (chat && !settled) void (async () => {
+      const exactTargets = rows.flatMap(row => [...row.targets, ...(reviewArtifacts.get(row.token) || [])].map(target => ({ node: row.node, path: target.absolutePath, type: target.type,
+        missing: !!target.missing, digest: row.digest, confirmationPaths: row.confirmationPaths }))).concat(frozenReferences.map(reference => ({ reference })));
+      const detail = display.replace(/<[^>]*>/g, "\n").replace(/&(amp|lt|gt|quot|#39);/g, (_, key) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[key]);
+      for (const expectedPhase of [1, 2]) {
+        assertCurrent();
+        if (settled || phase !== expectedPhase) return;
+        const reply = await chat.request({ kind: "delete", title: `永久删除确认 ${expectedPhase}/2`, phase: expectedPhase,
+          detail, exactTargets, rejected, references: frozenReferences });
+        if (reply.decision !== "confirm") { abort(); return; }
+        assertCurrent();
+        if (settled) return;
+        await handleConfirmation({ type: "confirm", phase: expectedPhase });
+      }
+    })().catch(error => finish(error));
   });
 }
 

@@ -2,7 +2,7 @@
 	"name": "simple-sftp",
 	"displayName": "SimpleSFTP",
 	"description": "为远端项目创建本地 SFTP 同步工作区，并提供批量文件上传下载与进度反馈。",
-  "version": "0.2.129",
+  "version": "0.2.130",
 	"publisher": "simple-local",
 	"extensionKind": [
 		"ui"
@@ -19,6 +19,7 @@
 		"extension.js",
 		"quick-access.js",
 		"api-server.js",
+		"chat-confirmation.js",
 		"host-operation-lease.js",
 		"progress-inactivity.js",
 		"latest-snapshot-writer.js",
