@@ -1,7 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm'),crypto=require('node:crypto');
 const {AsyncLocalStorage}=require('node:async_hooks');
 const {HostOperationLeaseManager}=require('../host-operation-lease');
-const source=fs.readFileSync(path.join(__dirname,'../extension.js'),'utf8');
+const source=fs.readFileSync(path.join(__dirname,'../extension.js'),'utf8').replace(/\r\n/g,'\n');
 const slice=(a,b)=>{const i=source.indexOf(a),j=source.indexOf(b,i);assert.ok(i>=0&&j>i);return source.slice(i,j)};
 
 test('remote tar wrapper holds exact remote read and local write ranges in the consuming project',async()=>{

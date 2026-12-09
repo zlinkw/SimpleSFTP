@@ -1,5 +1,13 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),Module=require('node:module'),{spawnSync}=require('node:child_process');
-const original=Module._load;Module._load=function(name,...args){return name==='vscode'?{TreeItem:class{},ProgressLocation:{Notification:1},workspace:{workspaceFolders:[],getConfiguration:()=>({get:(_,fallback)=>fallback})},window:{withProgress:(_,work)=>work({report(){}})}}:original.call(this,name,...args);};
+// This suite tests capacity lanes and metadata, independent of disk-backed lease timing.
+// Exact lease admission/retention is exercised by remoteTarLease and metadataFailureSettlement.
+const original=Module._load;Module._load=function(name,...args){
+ if(name==='./host-operation-lease.js')return {...original.call(this,name,...args),HostOperationLeaseManager:class{
+  async run(_input,work){return work();}
+  async runPendingTransfer(_key,_input,work,admit){admit();return {value:await work()};}
+  async resolvePendingTransfer(){}
+ }};
+ return name==='vscode'?{TreeItem:class{},ProgressLocation:{Notification:1},workspace:{workspaceFolders:[],getConfiguration:()=>({get:(_,fallback)=>fallback})},window:{withProgress:(_,work)=>work({report(){}})}}:original.call(this,name,...args);};
 const {__test}=require('../extension.js');Module._load=original;
 test('recursive metadata inventory counts nested file facts without opening contents or creating a hash cache',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'sftp-metadata-')),script=path.join(root,'probe.py');
@@ -67,7 +75,11 @@ test('new inventory reads do not wait for or replace old uncertain read receipts
  const old=[{operationId:'old-read',operationInstanceId:'old',status:'outcomeUnknown',requestKey:'a'.repeat(64),remoteMutation:false,recoveryContext:{method:'sync.projectInventory'}}];let saved;
  __test.setTransferSettlementTestContext({instanceId:'new',globalState:{get:(_,fallback)=>saved||old||fallback,update:async(_,value)=>saved=value}});
  __test.setRemoteBatchTransport(async()=>JSON.stringify({files:{}}));
- try{const result=await __test.createLocalApiMethods()['sync.projectInventory']({source:{host:'fixture.invalid',username:'u',remotePath:'/fixture'},relativePath:'.',scopePaths:['work_dirs'],_operationId:'new-read',_operationInstanceId:'new',_requestKey:'a'.repeat(64)});assert.deepEqual(result.files,{});assert.equal(saved,undefined,'pure reads persist no transfer transaction');}
+ try{const result=await __test.createLocalApiMethods()['sync.projectInventory']({source:{host:'fixture.invalid',username:'u',remotePath:'/fixture'},relativePath:'.',scopePaths:['work_dirs'],_operationId:'new-read',_operationInstanceId:'new',_requestKey:'a'.repeat(64)});assert.deepEqual(result.files,{});
+  await __test.listTransferOperationState();
+  assert.equal(saved.find(row=>row.operationId==='old-read').status,'outcomeUnknown','new reads cannot settle old unknown evidence');
+  const current=saved.find(row=>row.operationId==='new-read');assert.equal(current.status,'settled');assert.deepEqual(current.resourceLeaseKeys,[]);
+ }
  finally{__test.setRemoteBatchTransport(null);}
 });
 test('empty tree and existence queries do not queue behind large inventory or file-transfer work',async()=>{
@@ -154,7 +166,7 @@ test('bounded memory result reads bypass bulk inventory on the same host and rel
  let release,started=0,notify;const began=new Promise(resolve=>notify=resolve);
  __test.setTransferSettlementTestContext({instanceId:'memory-lane',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
  __test.setRemoteBatchTransport(async()=>new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}}))));
- __test.setMappedDownloadTransport(async()=>{started++;notify();throw Error('memory source changed');});
+ __test.setMappedDownloadTransport(async()=>{started++;notify();throw Object.assign(Error('memory source changed'),{apiData:{notStarted:true}});});
  const methods=__test.createLocalApiMethods(),bulk=methods['sync.projectInventory']({source,scopePaths:['work_dirs'],_operationId:'bulk-memory'});
  await new Promise(setImmediate);
  const params={server:source,localPath:root,memoryOnly:true,metricsOnly:true,wrapperResults:true,compression:'none',confirm:true,pathConfirmed:true,

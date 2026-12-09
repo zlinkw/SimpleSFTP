@@ -216,7 +216,8 @@ function activate(context) {
     if (!localApiServer || localApiServer.disposed) throw new Error("SimpleSFTP 当前窗口 API 未就绪。");
     return localApiServer.downloadPathsFromHost(options, getWorkspaceRoot());
   }));
-  context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.agentLifecycle", options => agentLifecycle(options)));
+  context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.agentLifecycle", options =>
+    require("./chat-confirmation").withCommandConfirmation(vscode, "agents.lifecycle", options, agentLifecycle)));
   const transferStatusCommand = vscode.commands.registerCommand("simpleSftp.showTransfers", () => showTransfers());
   const selectServerCommand = vscode.commands.registerCommand(
     "simpleSftp.selectServer",
@@ -2214,13 +2215,17 @@ async function runRemoteBatchSsh(source, command, paths, timeoutMs, options = {}
       wireBuffer = wireBuffer.slice(-1024);
     });
     child.on("error", (error) => finish(error));
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (optionalTimedOut) return finish(Object.assign(new Error("别名关联查询超时，状态未知。"), { code: "ALIAS_OBSERVATION_TIMEOUT" }));
       try { stdout += stdoutDecoder.decode(); }
       catch { return finish(new Error("远端批量清单包含无效 UTF-8，未核实文件路径。")); }
       if (code === 0) return finish(null, stdout.trim());
       const stderr = errors.text();
-      finish(Object.assign(new Error(`跨 Worker ${stage}失败（退出码 ${code}）：${stderr || stdout.trim().slice(-4096) || "SSH 不可用"}`), { exitCode: code, stage, stderr }));
+      finish(Object.assign(new Error(`跨 Worker ${stage}失败（退出码 ${code}）：${stderr || stdout.trim().slice(-4096) || "SSH 不可用"}`), {
+        exitCode: code, stage, stderr,
+        // SSH 255 or a local signal cannot prove that the foreground remote read ended.
+        remoteReadExited: options.remoteMutation === false && !signal && Number.isInteger(code) && code > 0 && code < 255,
+      }));
     });
     child.stdin.on("error", () => {});
     child.stdin.end(options.stdinData || Buffer.from(paths.map((name) => `${name}\0`).join(""), "utf8"));
@@ -4952,7 +4957,8 @@ async function withFileResourceLeases(inputs, work, localOrigin) {
   let row = operationId ? transferOperationLedger.get(operationId) : undefined;
   const recovery = row?.recoveryContext?.params;
   const consumerRoot = row?.origin?.localPath || row?.origin?.consumerRoot || row?.origin?.projectBinding?.localRoot
-    || recovery?.projectBinding?.localRoot || recovery?.consumerRoot || recovery?.localPath || controller?.resourceOrigin?.localPath;
+    || recovery?.projectBinding?.localRoot || recovery?.consumerRoot || recovery?.localPath
+    || controller?.resourceOrigin?.consumerRoot || controller?.resourceOrigin?.localPath;
   if (consumerRoot) input.consumerRoot = consumerRoot;
   const originTargets = [...(Array.isArray(row?.origin?.targets) ? row.origin.targets : row?.origin ? [row.origin] : []),
     recovery?.server, recovery?.sftp, recovery?.source, recovery?.destination].filter(Boolean);
@@ -4994,9 +5000,10 @@ async function withFileResourceLeases(inputs, work, localOrigin) {
       if (row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(); }
       return result.value;
     } catch (error) {
-      // Closing the local client does not prove a remote reader or writer has exited.
+      // A foreground read's SSH exit is authoritative; connection loss and writer failures are not.
       const provenStopped = row && !row.outcomeUnknown && transferOperationResourceCount(operationId) === 0 &&
-        (error?.apiData?.notStarted === true || !input.resources.some(resource => resource.server !== "local"));
+        (error?.apiData?.notStarted === true || !input.resources.some(resource => resource.server !== "local")
+          || error?.remoteReadExited === true && input.resources.every(resource => resource.access === "read"));
       if (admitted && provenStopped) await hostOperationLease.resolvePendingTransfer(key, operationId);
       if ((!admitted || provenStopped) && row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(); }
       if (admitted && row && !provenStopped) markTransferOperationUnknown(operationId,
@@ -5392,8 +5399,9 @@ function persistTransferOperationLedger() {
 }
 
 function transferRequestKey(method, params) {
-  const localPath = String(params.localPath || params.localBase || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
-  const boundTarget = params.projectBinding !== undefined ? resolveProjectBoundUpload(params.localPath, { ...params, server: params.server || params.source }) : undefined;
+  const localPath = String((method === "upload.files" ? params.localBase || params.localPath : params.localPath || params.localBase)
+    || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
+  const boundTarget = params.projectBinding !== undefined ? resolveProjectBoundUpload(localPath, { ...params, server: params.server || params.source }) : undefined;
   const identity = {
     method,
     ...(params.projectBinding !== undefined ? { projectBound: true } : {}),
@@ -7029,6 +7037,7 @@ function createLocalApiMethods() {
       controller.codeTakeoverOwners = codeTakeover.owners;
       controller.resourceRequestKey = params._requestKey || transferRequestKey(name, params);
       controller.resourceRecoveryContext = recoveryContext;
+      controller.resourceOrigin = origin;
       controller.uploadFilesScope = uploadScope;
       const requestContext = currentApiRequestContext();
       const readSignal = requestContext?.readOnly ? requestContext.signal : undefined;

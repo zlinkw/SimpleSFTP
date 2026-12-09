@@ -3,6 +3,32 @@ const test = require("node:test"), assert = require("node:assert/strict"), fs = 
 const { CleanupFileApi } = require("../cleanup-file-api");
 const { LocalApiServer, currentApiRequestContext } = require("../api-server");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+test("direct Agent command carries a one-use confirmation handoff and retains native fallback", async () => {
+  const { confirmationVscode, withCommandConfirmation } = require('../chat-confirmation');
+  let nativeCalls=0, prompts=0, resolvePrompt, guard=true;
+  const native={window:{showWarningMessage:async()=>{nativeCalls++;return 'native';}},extensions:{getExtension:()=>({isActive:true,exports:{
+    takeChatConfirmation(id,method,params){
+      assert.equal(id,'issued');assert.equal(method,'agents.lifecycle');
+      assert.deepEqual(params,{action:'restart',expectedWindow:{windowId:'@12'}});
+      return {assertCurrent(){if(!guard)throw Error('changed');},run:work=>work(),window:{showWarningMessage:async()=>{
+        prompts++;return new Promise(resolve=>{resolvePrompt=resolve;});
+      }}};
+    }
+  }})}};
+  const window=confirmationVscode(native).window;
+  const options={action:'restart',expectedWindow:{windowId:'@12'},assertCurrent(){},_chatConfirmationId:'issued'};
+  const pending=withCommandConfirmation(native,'agents.lifecycle',options,async params=>{
+    assert.equal(params._chatConfirmationId,undefined);assert.equal(params.assertCurrent,options.assertCurrent);
+    return window.showWarningMessage('confirm exact window');
+  });
+  await tick();assert.equal(prompts,1);assert.equal(nativeCalls,0);
+  resolvePrompt('approved');assert.equal(await pending,'approved');
+  assert.equal(await withCommandConfirmation(native,'agents.lifecycle',{},()=>window.showWarningMessage('native')),'native');
+  assert.equal(nativeCalls,1);
+  guard=false;assert.throws(()=>withCommandConfirmation(native,'agents.lifecycle',options,()=>assert.fail('must not execute')),/changed/);
+  assert.throws(()=>withCommandConfirmation(native,'agents.lifecycle',{...options,_chatConfirmationId:'forged'},()=>assert.fail('must not execute')));
+  assert.match(fs.readFileSync(path.join(__dirname,'../extension.js'),'utf8'),/registerCommand\("simpleSftp\.agentLifecycle", options =>\s*require\("\.\/chat-confirmation"\)\.withCommandConfirmation\(vscode, "agents.lifecycle", options, agentLifecycle\)/);
+});
 function reviewFixture() {
   const root = path.resolve("virtual-project"), target = path.join(root, "result.txt"), control = { root: path.resolve("virtual-control"), anchor: { path: path.resolve("virtual-control") } };
   let row = { token: "b".repeat(48), digest: "digest", consumerRoot: root, action: "delete", authorizationMode: "confirmed_paths",

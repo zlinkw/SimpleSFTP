@@ -41,6 +41,27 @@ test('project-bound upload retains the observed task socket', () => {
   assert.equal(target.taskObservationSocket, server.taskObservationSocket);
 });
 
+test('project-bound transfer identity accepts the actual localBase upload root and rejects another project', () => {
+  const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
+  const path = require('node:path');
+  const extract = name => { const start = source.indexOf(`function ${name}(`); assert.ok(start >= 0); return source.slice(start, source.indexOf('\n}', start) + 2); };
+  const box = { path, process, crypto, firstNonEmpty: (...values) => values.find(Boolean) || '',
+    requestedRemotePath: options => options.server.remotePath, boundSshIdentity: binding => binding,
+    resolvedConnectTimeoutSeconds: () => 5, mergeIgnorePatterns: () => [], DEFAULT_IGNORES: [], FIXED_IGNORES: [], registeredTaskRoots: () => [] };
+  vm.createContext(box);
+  vm.runInContext(extract('resolveProjectBoundUpload') + '\n' + extract('transferRequestKey'), box);
+  const localRoot = path.resolve('runtime'), other = path.resolve('another-project');
+  const options = { server: { host: 'worker', user: 'alice', port: 22, remotePath: '/project/agent', sshBinding: {} },
+    projectBinding: { localRoot, remoteRoot: '/project/agent' }, files: [{ localPath: path.join(localRoot, 'cluster_agent.py') }] };
+  const canonical = box.transferRequestKey('upload.files', { ...options, localPath: localRoot });
+  assert.equal(box.transferRequestKey('upload.files', { ...options, localBase: localRoot }), canonical);
+  assert.equal(box.transferRequestKey('upload.files', { ...options, localBase: localRoot, localPath: other }), canonical);
+  assert.throws(() => box.transferRequestKey('upload.files', { ...options, localBase: other, localPath: localRoot }), /PROJECT_BINDING_INVALID/);
+  assert.throws(() => box.transferRequestKey('upload.files', options), /PROJECT_BINDING_INVALID/);
+  assert.throws(() => box.transferRequestKey('upload.files', { ...options, localBase: localRoot,
+    projectBinding: { localRoot, remoteRoot: '/another-project' } }), /PROJECT_BINDING_INVALID/);
+});
+
 test('confirmed bound single-file stream uses the declared byte count', () => {
   const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
   const first = source.indexOf('function normalizeMappedDownloadEntries('), last = source.indexOf('\n}', first) + 2;
