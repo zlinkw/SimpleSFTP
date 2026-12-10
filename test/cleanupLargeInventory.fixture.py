@@ -1,8 +1,4 @@
-# v1.9 note: confirmed exact paths never pass through the managed window;
-# they run on the entry-bound fast chain (covered by fastDeleteGuard and the
-# confirmed* fixtures). The multi-MiB managed lifecycle proven here stays on
-# the live non-confirmed managed route, with deletions still replaced by
-# moves inside the fixture's own disposable scratch (noDeletion contract).
+"""Bounded input, frozen-target integrity and compact read-only observations; no deletion."""
 import json, os, pathlib, runpy, subprocess, sys, tempfile
 
 engine_path = pathlib.Path(sys.argv[1]).resolve()
@@ -76,64 +72,6 @@ assert engine['main'](missing)['state'] == 'unknown'
 assert sorted(str(p) for p in managed.iterdir()) == before, 'read-only check wrote a frozen input'
 env['managed_tmux'] = lambda args: '@2\t%2\t0\t\t' + engine['managed_key'](missing)
 assert engine['main'](missing)['state'] == 'executing', 'missing input cannot release a live cleanup executor'
-env['managed_tmux'] = lambda args: ''
-os.rename(job, archive / 'preserved-job')
-assert engine['main'](compact)['state'] == 'completed'
-job.mkdir()
-(job / 'recreated.txt').write_text('new fixture',encoding='utf-8')
-assert engine['main'](compact)['state'] == 'changed'
-assert (archive / 'preserved-job' / 'keep.bin').read_bytes() == b'fixture'
-
-# Exercise managed-start and its actual child stdin, with unlink/rmdir replaced
-# inside that child by moves of these exact isolated fixture paths.
-second = root / 'output' / 'second'
-second.mkdir()
-(second / 'keep.txt').write_text('preserve child bytes',encoding='utf-8')
-t = {'relativePath':'output/second','destination':'clean_dir/output/second','type':'directory'}
-t = {**t, **engine['inspect'](root_text,t), 'destination':t['destination'], 'fixturePadding':'x'*1200000}
-source = engine_path.read_text(encoding='utf-8')
-patch = '''
-fixture_removed = 0
-def fixture_remove(name):
-    global fixture_removed
-    assert name.startswith('./') and '/' not in name[2:]
-    full = os.path.realpath(name)
-    boundary = os.path.join(request['root'],'output','second')
-    assert full == boundary or below(boundary,full)
-    fixture_removed += 1
-    os.rename(name,os.path.join(request['root'],'clean_dir','fixture-only','child-' + str(fixture_removed)))
-os.unlink = fixture_remove
-os.rmdir = fixture_remove
-'''
-source = source.replace('if __name__ == "__main__":',patch + '\nif __name__ == "__main__":')
-# The window program comes only from the pinned managed program area: the
-# exact verified bytes are installed there first and the very same pinned
-# file then performs managed-start and runs as the window's child process.
-import hashlib
-prepared = run(json.dumps({'root':root_text,'action':'runtime-prepare',
-                           'runtimeSha256':hashlib.sha256(source.encode('utf-8')).hexdigest(),'runtimeSource':source}))
-assert prepared.get('ok') and prepared.get('state') in ('installed','verified'), prepared
-pinned = managed / ('runtime-' + prepared['runtimeSha256'] + '.py')
-assert pinned.name == 'runtime-' + hashlib.sha256(source.encode('utf-8')).hexdigest() + '.py'
-start = {'root':root_text,'rootIdentity':identity,'operationId':'large-child','action':'managed-start','cleanupAction':'delete',
-         'target':t,'localObservation':True}
-original_run = subprocess.run
-original_unlink, original_rmdir = os.unlink, os.rmdir
-from types import SimpleNamespace
-subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=0)
-pinned_main = runpy.run_path(str(pinned))['main']
-pinned_env = pinned_main.__globals__
-pinned_env['managed_tmux'] = lambda args: '%fixture' if args[0] == 'new-window' else ''
-try:
-    assert pinned_main(start)['state'] == 'requested'
-finally:
-    subprocess.run = original_run
-    os.unlink, os.rmdir = original_unlink, original_rmdir
-key2 = engine['managed_key'](start)
-raw_input = (managed / (key2 + '.json')).read_bytes()
-assert len(raw_input) > 1048576
-child = subprocess.run([sys.executable,'-B','-X','utf8',str(pinned)],input=raw_input,capture_output=True,timeout=4)
-assert child.returncode == 0 and json.loads(child.stdout).get('ok'), (child.stderr,child.stdout)
-assert not second.exists()
-assert any(p.is_file() and p.read_text(encoding='utf-8') == 'preserve child bytes' for p in archive.glob('child-*'))
+# The retired managed-start deletion route must not be revived by this fixture.
+assert (job / 'keep.bin').read_bytes() == b'fixture'
 print(json.dumps({'ok':True,'largeInput':True,'compactProgress':True,'tamperRejected':True,'noDeletion':True}))

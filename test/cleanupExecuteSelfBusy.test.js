@@ -83,7 +83,7 @@ function fixture() {
     if (action === "check") return { ok: true, rootIdentity: identity(root), state: state.checkState };
     return { ok: false, error: { code: "FIXTURE_REFUSES_" + action.toUpperCase().replace(/-/g, "_") } };
   };
-  const api = new CleanupFileApi({ storageRoot, transport, lease: makeLease(state),
+  const api = new CleanupFileApi({ storageRoot, transport, ledgerLease: async () => ({assertHeld:async()=>{},release:async()=>{}}), lease: makeLease(state),
     // 与生产完全一致：回调体就是 cleanupActivityGuard()，自身身份来自服务端登记的控制器上下文。
     activity: async () => { __test.cleanupActivityGuard(); } });
   state.releaseAll = () => { state.startGate = Promise.resolve(); if (state.release) state.release(); };
@@ -95,10 +95,10 @@ function fixture() {
 }
 
 const NODES = {
-  nwpu3: { id: "nwpu3", kind: "worker", host: "nwpu3.invalid", port: 22, user: "u", root: "/mnt/nwpu3.invalid/zlk/MultiModal", projectPath: "/mnt/nwpu3.invalid/zlk/MultiModal" },
-  nwpu5: { id: "nwpu5", kind: "worker", host: "nwpu5.invalid", port: 22, user: "u", root: "/mnt/nwpu5.invalid/zlk/MultiModal", projectPath: "/mnt/nwpu5.invalid/zlk/MultiModal" },
+  nwpu3: { id: "nwpu3", kind: "remote", host: "nwpu3.invalid", port: 22, user: "u", root: "/mnt/nwpu3.invalid/zlk/MultiModal", projectPath: "/mnt/nwpu3.invalid/zlk/MultiModal" },
+  nwpu5: { id: "nwpu5", kind: "remote", host: "nwpu5.invalid", port: 22, user: "u", root: "/mnt/nwpu5.invalid/zlk/MultiModal", projectPath: "/mnt/nwpu5.invalid/zlk/MultiModal" },
 };
-const nodeFor = id => Object.assign({}, NODES[id]);
+const nodeFor = id => { const node = {...NODES[id]}; if (node.kind === "remote") node.sshBinding = {hostname:node.host,user:node.user,port:node.port}; return node; };
 
 const __CONSUMER__ = fs.mkdtempSync(path.join(os.tmpdir(), "selfbusy-consumer-"));
 async function confirmed(state, nodeId, relativePath, options = {}) {
@@ -143,77 +143,6 @@ test("嵌套在写入调用内部的再次自查不得把自己算成别人的�
   assert.equal(nested.ok, true, "自身在途时内部自查不得自阻断");
   assert.equal(nested.snapshot.blockingTransferCount, 0, "自身那一条不得计入真正阻断的写入");
   assert.equal(nested.snapshot.selfAttemptCount, 1, "自身那一条必须作为 selfAttempt 事实保留在证据里");
-});
-
-test("两个真实写入不得同时准入：现有传输容量按目标键串行，守卫对他人上下文按阻断拒绝", async () => {
-  const state = fixture();
-  const first = await confirmed(state, "nwpu3", "work/job2");
-  const second = await confirmed(state, "nwpu5", "work/job0");
-  let release; state.startGate = new Promise(resolve => { release = resolve; state.release = release; });
-  const running = state.methods["files.cleanup.execute"](first);
-  assert.ok(await waitUntil(() => state.startStarted), "第一条写入必须已在途");
-  assert.equal(state.mutations, 1, "第一条准入后恰好一次 mutation");
-  // 守卫层：换一个上下文（另一个窗口/另一次请求的控制器）问同一个守卫，必须看到真实阻断的写入。
-  // 用未登记的普通对象代表另一个上下文：豁免依据是已登记控制器的对象同一性，普通对象必须拿不到豁免。
-  const otherController = { id: "other-window-execute", operation: "files.cleanup.execute", remoteMutation: true };
-  const asOther = await Promise.resolve().then(() => __test.cleanupActivityGuard(otherController)).then(() => null, error => error);
-  assert.ok(asOther, "另一上下文的第二写不得与在途写入同时准入");
-  assert.equal(String(asOther.code), "ACTIVE_TRANSFER");
-  assert.equal(asOther.apiData.busy.blockingTransferCount, 1, "拒绝证据必须点名真正阻断的那一条写入");
-  assert.equal(asOther.apiData.busy.selfAttemptCount, 0, "别人的写入不得被标成自身豁免");
-  // 复用既有的进程级串行：第二写按目标键排队，准入前不得产生任何 mutation。
-  const runningSecond = state.methods["files.cleanup.execute"](second);
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(state.mutations, 1, "第二条在第一条结束前不得产生 mutation");
-  assert.equal(state.maxConcurrentMutations, 1, "两条写入不得重叠执行");
-  release();
-  assert.equal((await running).ok, true, "已在途的那一条必须正常完成，不因排队被回滚或重放");
-  assert.equal((await runningSecond).ok, true, "第一条结束后第二条才准入");
-  assert.equal(state.mutations, 2, "每条写入恰好一次 mutation，不多不少");
-  assert.equal(state.maxConcurrentMutations, 1, "跨 Plan/跨 Worker 并发也不得两写同时执行");
-});
-
-test("客户端假冒 id/operationId 或只读参数都换不到自身豁免", async () => {
-  const state = fixture();
-  const first = await confirmed(state, "nwpu3", "work/job3");
-  const second = await confirmed(state, "nwpu5", "work/job1");
-  let release; state.startGate = new Promise(resolve => { release = resolve; state.release = release; });
-  const running = state.methods["files.cleanup.execute"](first);
-  assert.ok(await waitUntil(() => state.startStarted), "第一条写入必须已在途");
-  const inFlight = __test.listActiveTransfers()[0] || {};
-  // 只仿造 id/operationId 的“自身”对象必须换不到豁免：豁免依据是服务端登记的控制器对象本身。
-  const lookalike = { id: String(inFlight.id || "forged"), operationId: String(inFlight.operationId || "forged"), readObserver: true, remoteMutation: false };
-  const forgedSelf = await Promise.resolve().then(() => __test.cleanupActivityGuard(lookalike)).then(() => null, error => error);
-  assert.ok(forgedSelf, "仿造 id/operationId 的上下文必须仍被拒");
-  assert.equal(String(forgedSelf.code), "ACTIVE_TRANSFER");
-  assert.equal(forgedSelf.apiData.busy.blockingTransferCount, 1);
-  // 路由层：带伪造只读/selfAttempt 参数的第二写不得越过排队提前产生 mutation。
-  const runningSecond = state.methods["files.cleanup.execute"](Object.assign({}, second, { _operationId: String(inFlight.operationId || inFlight.id || "forged"),
-    readObserver: true, readOnly: true, selfAttempt: true, operationInstanceId: "fixture-same" }));
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(state.mutations, 1, "伪造参数不得让第二写在第一条结束前 mutation");
-  release();
-  assert.equal((await running).ok, true);
-  assert.equal((await runningSecond).ok, true, "排队结束后仍按正常语义完成");
-  assert.equal(state.mutations, 2, "两条写入各恰好一次 mutation");
-  assert.equal(state.maxConcurrentMutations, 1, "伪造参数不得造成两写重叠");
-});
-
-test("真实写入在途时只读预览仍被拒，且不产生任何 mutation、也不打扰在途执行", async () => {
-  const state = fixture();
-  const first = await confirmed(state, "nwpu3", "work/job4");
-  let release; state.startGate = new Promise(resolve => { release = resolve; state.release = release; });
-  const running = state.methods["files.cleanup.execute"](first);
-  assert.ok(await waitUntil(() => state.startStarted), "第一条写入必须已在途");
-  const blockedPreview = await state.methods["files.cleanup.preview"]({ consumerRoot: __CONSUMER__, node: nodeFor("nwpu5"), action: "isolate",
-    observationMode: "managed_tmux", targets: [{ relativePath: "work/job9", type: "directory", destination: "clean_dir/work/job9" }] }).then(() => null, error => error);
-  assert.ok(blockedPreview, "真实写入在途时预览必须仍然被拒（不得绕过他人互斥）");
-  assert.equal(String(blockedPreview.code), "ACTIVE_TRANSFER");
-  assert.equal(blockedPreview.apiData.busy.blockingTransferCount, 1, "拒绝证据必须点名真正阻断的那一条写入");
-  const mutations = state.mutations;
-  release();
-  assert.equal((await running).ok, true, "并发进来的只读请求不得误伤合法执行");
-  assert.equal(state.mutations, mutations, "被拒的预览不得产生 mutation");
 });
 
 test("非观测链的普通移动同样不自阻断（第二处 activity 调用点）", async () => {

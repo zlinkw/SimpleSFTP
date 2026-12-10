@@ -6,7 +6,8 @@ import hashlib, json, os, pathlib, subprocess, sys, tempfile, time
 
 engine_path = pathlib.Path(sys.argv[1]).resolve()
 source = engine_path.read_text(encoding="utf-8")
-root = pathlib.Path(tempfile.mkdtemp(prefix="se-isolate-window2-"))
+admission = json.load(sys.stdin)["admissionScript"]
+root = pathlib.Path(tempfile.mkdtemp(prefix="i-"))
 engine = root / "engine.py"
 engine.write_text(source, encoding="utf-8")
 os.environ["TMUX_TMPDIR"] = str(root)
@@ -35,6 +36,8 @@ helper = root / "lockhelper.py"
 helper.write_text(HELPER, encoding="utf-8")
 
 def run(request, timeout=6):
+    if request.get("action") == "managed-start":
+        request = {**request, "cleanupInstanceId": hashlib.sha256(request["operationId"].encode("utf-8")).hexdigest()[:32], "admissionScript": admission, "admissionSha256": hashlib.sha256(admission.encode("utf-8")).hexdigest()}
     proc = subprocess.run([sys.executable, "-B", str(engine)], input=json.dumps(request),
                           capture_output=True, text=True, timeout=timeout)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
@@ -66,6 +69,8 @@ prepared = run({"root": str(root), "action": "runtime-prepare",
 pinned = root / "clean_dir" / ".operations" / "managed" / ("runtime-" + prepared["runtimeSha256"] + ".py")
 
 def run_pinned(request, timeout=6):
+    if request.get("action") == "managed-start":
+        request = {**request, "cleanupInstanceId": hashlib.sha256(request["operationId"].encode("utf-8")).hexdigest()[:32], "admissionScript": admission, "admissionSha256": hashlib.sha256(admission.encode("utf-8")).hexdigest()}
     proc = subprocess.run([sys.executable, "-B", str(pinned)], input=json.dumps(request),
                           capture_output=True, text=True, timeout=timeout)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)

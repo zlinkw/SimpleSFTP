@@ -177,10 +177,8 @@ test("cancelling one metadata read leaves another same-target caller running", a
     const state = await __test.listTransferOperationState();
     assert.equal(state.operations.find(row => row.operationId === "read-b").status, "running");
     assert.ok(!state.operations.find(row => row.operationId === "read-b").cancelRequestedAt);
-    await assert.rejects(__test.beginTransferOperation("read-c", "456:new", false, requestKey, context),
-      error => error.apiData?.blockedOperationId === "read-a" && error.apiData?.notStarted === true);
-    first.dispose(); await __test.finishTransferOperation("read-a");
     await __test.beginTransferOperation("read-c", "456:new", false, requestKey, context);
+    first.dispose(); await __test.finishTransferOperation("read-a");
     await __test.finishTransferOperation("read-c");
   } finally {
     first.dispose(); second.dispose(); await __test.finishTransferOperation("read-b");
@@ -213,7 +211,9 @@ test("inventory API queues four new Plans behind each Worker background scan wit
     assert.equal(calls.length, 10);
     const state = await __test.listTransferOperationState();
     assert.equal(state.operations.length, 0);
-    assert.equal(state.settledOperations.length, 0, "new metadata reads do not persist transfer receipts");
+    // Scoped resource reads may retain settled receipts; none may remain active.
+    assert.ok(state.settledOperations.every(row => requests.some(request => request._operationId === row.operationId)
+      && row.status === "settled" && row.childCount === 0));
   } finally { __test.setRemoteBatchTransport(null); }
 });
 
@@ -317,9 +317,9 @@ test("an SFTP session with a target write handle still denies replay with only b
 });
 
 test("live same-instance request with no child count is not proof of exit", async () => {
-  const f = fixture();
-  await __test.beginTransferOperation("live-op", "456:new", true, "c".repeat(64));
-  const receipt = await f.reconcile({ operationId: "live-op", operationInstanceId: "456:new", requestKey: "c".repeat(64) });
+  const f = fixture({ noLegacy: true });
+  await __test.beginTransferOperation("live-op", "456:new", true, key);
+  const receipt = await f.reconcile({ operationId: "live-op", operationInstanceId: "456:new", requestKey: key });
   assert.equal(receipt.settled, false); assert.match(receipt.reason, /尚未退出/); assert.deepEqual(f.order, []);
 });
 

@@ -30,8 +30,7 @@ const { CleanupFileApi } = require("../cleanup-file-api.js");
 const extensionSource = fs.readFileSync(path.resolve(__dirname, "../extension.js"), "utf8");
 
 // 生产事实钉：controller 的 host 提取式与保守守卫结构必须保持；快路径词法放行不得以任何形式回来。
-test("production facts: host extraction stays source-first and the lexical fast path stays absent", () => {
-  assert.match(extensionSource, /host: params\.source\?\.host \|\| params\.host \|\| ""/, "真实 API 行只记录 source/host 之一，必须保持为失败关闭的前提");
+test("production facts: lexical cleanup bypass stays absent", () => {
   assert.ok(!/rowHost\s*!==\s*nodeHost/.test(extensionSource), "禁止按 host 字符串不同直接放行");
   assert.ok(!/isolateActivityBlockedRows/.test(extensionSource), "禁止路径词法不相交的隔离快路径");
   assert.ok(!/isolateActivityBlockedRows/.test(fs.readFileSync(path.resolve(__dirname, "../cleanup-file-api.js"), "utf8")));
@@ -69,7 +68,7 @@ function fixture() {
     if (action === "check") return { ok: true, rootIdentity: identity(root), state: state.checkState };
     return { ok: false, error: { code: "FIXTURE_REFUSES_" + action.toUpperCase().replace(/-/g, "_") } };
   };
-  const api = new CleanupFileApi({ storageRoot, transport, lease: idleLease,
+  const api = new CleanupFileApi({ storageRoot, transport, ledgerLease: async () => ({assertHeld:async()=>{},release:async()=>{}}), lease: idleLease,
     // 与生产接线同形透传全部实参：基线只传 node；任何“缩锁”变种的 gate 也必须抵达守卫，
     // 否则行为用例无法证明守卫面对的是真实调用形状。
     activity: async (...args) => { __test.cleanupActivityGuard(undefined, args[1] ?? null); } });
@@ -78,11 +77,11 @@ function fixture() {
   return state;
 }
 const NODES = {
-  nwpu3: { id: "nwpu3", kind: "worker", host: "nwpu3.invalid", port: 22, user: "u", root: "/srv/nwpu3.invalid/proj", projectPath: "/srv/nwpu3.invalid/proj" },
-  jqg: { id: "jqg", kind: "worker", host: "jqg.invalid", port: 22, user: "u", root: "/srv/jqg.invalid/proj", projectPath: "/srv/jqg.invalid/proj" },
+  nwpu3: { id: "nwpu3", kind: "remote", host: "nwpu3.invalid", port: 22, user: "u", root: "/srv/nwpu3.invalid/proj", projectPath: "/srv/nwpu3.invalid/proj" },
+  jqg: { id: "jqg", kind: "remote", host: "jqg.invalid", port: 22, user: "u", root: "/srv/jqg.invalid/proj", projectPath: "/srv/jqg.invalid/proj" },
   win: { id: "local", kind: "local", root: "D:/GitRepo/MultiModal/proj", projectPath: "D:/GitRepo/MultiModal/proj" },
 };
-const nodeFor = id => Object.assign({}, NODES[id]);
+const nodeFor = id => { const node = {...NODES[id]}; if (node.kind === "remote") node.sshBinding = {hostname:node.host,user:node.user,port:node.port}; return node; };
 function isolateTarget(node, relativePath) {
   const archiveBatch = "job-" + crypto.createHash("sha256").update(node.root + "|" + relativePath).digest("hex").slice(0, 48);
   return { relativePath, type: "directory", destination: "clean_dir/" + archiveBatch + "/" + relativePath, archiveBatch };

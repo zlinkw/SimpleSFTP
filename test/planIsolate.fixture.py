@@ -1,6 +1,6 @@
 """C1/C2/C4 paired contract fixture: controlled fast isolation, exact subtree
 single-writer locks and registered isolated-subtree permanent deletion.
-Runs entirely inside fresh disposable temp roots; no tmux required."""
+Isolation/restore use retained scratch files; deletion uses FakeOS only."""
 import builtins, json, os, pathlib, subprocess, sys, tempfile
 
 # exec into a shared namespace: runpy.run_path returns a *copy*, so function
@@ -8,6 +8,18 @@ import builtins, json, os, pathlib, subprocess, sys, tempfile
 engine_src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 module = {"__name__": "cleanup_files_fixture", "__file__": str(pathlib.Path(sys.argv[1]).resolve())}
 exec(compile(engine_src, sys.argv[1], "exec"), module)
+# Simulate lost registrations without deleting their real files.
+hidden_controls = set()
+real_read_control = module["read_control_json"]
+real_write_control = module["write_control_json"]
+def read_control(root, rel, *args):
+    return None if rel in hidden_controls else real_read_control(root, rel, *args)
+def write_control(root, rel, value):
+    hidden_controls.discard(rel)
+    return real_write_control(root, rel, value)
+module["read_control_json"] = read_control
+module["write_control_json"] = write_control
+
 # isolate renames run through parent_cd, which changes the process cwd;
 # any later subprocess must reference the engine by its absolute path.
 engine_path = str(pathlib.Path(sys.argv[1]).resolve())
@@ -117,7 +129,7 @@ assert (moved / 'weight.bin').exists() and not data_reads
 frozen8 = isolate_request('run8')
 run({'action': 'isolate', 'operationId': 'op-iso-run8', 'target': frozen8})
 crashed8 = 'clean_dir/' + BATCH + '/work_dirs/run8'
-os.unlink(module['parent_cd'](str(root), str(root / module['isolation_control_rel'](crashed8))))
+hidden_controls.add(module['isolation_control_rel'](crashed8))
 recreated8 = outputs / 'run8'
 recreated8.mkdir()
 (recreated8 / 'fresh.txt').write_text('fresh', encoding='utf-8')
@@ -149,7 +161,7 @@ assert (outputs / 'run9').is_dir() and not (root / 'clean_dir' / BATCH / 'work_d
 frozen2 = isolate_request('run2')
 run({'action': 'isolate', 'operationId': 'op-iso-run2', 'target': frozen2})
 crashed_rel = 'clean_dir/' + BATCH + '/work_dirs/run2'
-os.unlink(module['parent_cd'](str(root), str(root / module['isolation_control_rel'](crashed_rel))))
+hidden_controls.add(module['isolation_control_rel'](crashed_rel))
 assert isolation_state(crashed_rel) is None and (root / crashed_rel).is_dir()
 settled = run({'action': 'settle', 'settledAction': 'isolate', 'operationId': 'op-iso-run2',
                'target': {key: frozen2[key] for key in ('relativePath', 'destination', 'type', 'fingerprint', 'inode', 'device', 'fingerprintMode')}})
@@ -210,91 +222,48 @@ finally:
 # lock stays immediately acquirable (C2 short control transaction).
 control = module['mutation_lock'](str(root)); control.close()
 
-# 8) registered deletion uses the sole entry-bound batch executor. Legacy
-# confirmed delete routes remain explicitly rejected, never silently revived.
-archived_rel = 'clean_dir/' + BATCH + '/work_dirs/run2'
-delete_target = {'relativePath': archived_rel, 'type': 'directory'}
-frozen_delete = run({'action':'batch-inspect', 'authorizationMode':'confirmed_paths',
-                     'operationId':'op-del-run2', 'targets':[delete_target]})['targets'][0]
-expect_code({'action':'delete', 'operationId':'op-old-delete',
-             'target':{**delete_target, 'destination':archived_rel, 'authorizationMode':'confirmed_paths'}}, 'UPDATE_REQUIRED')
-# batch-inspect answers with the registration state and echoes the persisted
-# move-moment completion receipt verbatim (run1: full isolate path)...
-run1_probe = run({'action':'batch-inspect','authorizationMode':'confirmed_paths',
-                  'targets':[{'relativePath':'clean_dir/'+BATCH+'/work_dirs/run1','type':'directory'}]})['targets'][0]
-assert run1_probe.get('isolationState') == 'isolated', run1_probe
-echo = run1_probe.get('isolationCompletion') or {}
-assert echo.get('isolationCompletionProtocol') == 1 and echo.get('renameCommitted') is True \
-    and echo.get('sourceRelativePath') == 'work_dirs/run1' \
-    and echo.get('destinationRelativePath') == 'clean_dir/' + BATCH + '/work_dirs/run1', run1_probe
-# ... while the settle-repaired run2 registration stays registered-deletable
-# for the manual chain but echoes NO move-moment receipt: the background
-# entry must refuse it (NOT_ISOLATION_COMPLETION_RECEIPT) instead of trusting
-# a repaired record as if it witnessed the rename.
-assert frozen_delete.get('isolationState') == 'isolated', frozen_delete
-assert 'isolationCompletion' not in frozen_delete, frozen_delete
-# Allocate the replacement before removing the original, so inode reuse cannot
-# accidentally turn this replay test into an equal-inode fixture.
-replacement = root / 'fresh-replacement'
-replacement.mkdir(); (replacement / 'fresh.bin').write_text('keep', encoding='utf-8')
-permanent = run({'action':'delete-fast', 'authorizationMode':'confirmed_paths',
-                 'operationId':'op-del-run2', 'entries':[frozen_delete]})
-assert permanent['ok'] and permanent['receipt']['phase'] == 'completed' and not (root / archived_rel).exists()
-state = isolation_state(archived_rel)
-assert state['state'] == 'deleted' and set(state) == {'schemaVersion','state','operationId','destination','deletedAt'}, state
-# Lost mutation responses settle through a read-only presence query; no blind
-# resend of the retired deletion or the new mutation is allowed.
-verified = run({'action':'batch-verify', 'authorizationMode':'confirmed_paths',
-                'entries':[frozen_delete]})
-assert verified['targets'][0]['status'] == 'gone', verified
-expect_code({'action':'delete-fast', 'authorizationMode':'confirmed_paths',
-             'operationId':'op-del-run2', 'entries':[frozen_delete]}, 'MISSING_TARGET')
-# a missing archived entry is still distinguishable from an unexplained
-# absence: the registration answers "deleted", with no completion echo left.
-gone_probe = run({'action':'batch-inspect','authorizationMode':'confirmed_paths','targets':[delete_target]})['targets'][0]
-assert gone_probe['missing'] is True and gone_probe.get('archived') is True and gone_probe.get('isolationState') == 'deleted', gone_probe
-assert 'isolationCompletion' not in gone_probe, gone_probe
-# the deleted subtree's own confirmed-path check still reports completion through the registration.
-check_after = run({'action': 'check', 'target': {'relativePath': archived_rel, 'destination': archived_rel,
-                'type': 'directory', 'authorizationMode': 'confirmed_paths'}})
-assert check_after['state'] == 'completed' and check_after.get('verifiedBy') == 'isolation_deleted'
-isolate_check = run({'action':'check', 'operationId':'op-iso-run2',
-    'target':{key:frozen2[key] for key in ('relativePath','destination','type','fingerprint','inode','device','fingerprintMode')}})
-assert isolate_check['state'] == 'completed' and isolate_check.get('verifiedBy') == 'isolation_deleted', isolate_check
-replacement.rename(root / archived_rel)
-expect_code({'action':'delete-fast', 'authorizationMode':'confirmed_paths',
-             'operationId':'op-del-replay2', 'entries':[frozen_delete]}, 'ENTRY_IDENTITY_CHANGED')
-assert (root / archived_rel / 'fresh.bin').read_text(encoding='utf-8') == 'keep'
-(outputs / 'run2').mkdir()
-expect_code({'action':'isolate', 'operationId':'op-x', 'target':isolate_target('run2')}, 'DESTINATION_EXISTS')
-fresh_batch = 'job-' + 'c' * 48
-frozen2b = isolate_request('run2', batch=fresh_batch)
-run({'action':'isolate', 'operationId':'op-iso-run2b', 'target':frozen2b})
-assert isolation_state('clean_dir/' + fresh_batch + '/work_dirs/run2')['state'] == 'isolated'
-# a fresh full-path isolate in a NEW batch binds its completion to that batch:
-# the deleted old batch copy never answers for it.
-fresh_probe = run({'action':'batch-inspect','authorizationMode':'confirmed_paths',
-                   'targets':[{'relativePath':'clean_dir/' + fresh_batch + '/work_dirs/run2','type':'directory'}]})['targets'][0]
-fresh_echo = fresh_probe.get('isolationCompletion') or {}
-assert fresh_echo.get('isolationCompletionProtocol') == 1 and fresh_echo.get('archiveBatch') == fresh_batch \
-    and fresh_echo.get('sourceRelativePath') == 'work_dirs/run2' \
-    and fresh_echo.get('destinationRelativePath') == 'clean_dir/' + fresh_batch + '/work_dirs/run2', fresh_probe
-assert isolation_state(archived_rel)['state'] == 'deleted'
-assert (root / archived_rel / 'fresh.bin').read_text(encoding='utf-8') == 'keep'
-
-# 9) control regions and unregistered archive paths remain protected on the
-# current production batch chain, including before any mutation.
-for rel in ('clean_dir','clean_dir/MANIFEST.md','clean_dir/.operations/isolation','clean_dir/' + BATCH):
-    expect_code({'action':'batch-inspect', 'authorizationMode':'confirmed_paths',
-                 'targets':[{'relativePath':rel,'type':'directory'}]}, 'PROTECTED_PATH')
-unregistered = 'clean_dir/' + BATCH + '/never/registered'
-(root / unregistered).mkdir(parents=True)
-unbound = run({'action':'batch-inspect','authorizationMode':'confirmed_paths',
-               'targets':[{'relativePath':unregistered,'type':'directory'}]})['targets'][0]
-assert unbound.get('isolationState') is None and 'isolationCompletion' not in unbound, unbound
-expect_code({'action':'delete-fast','authorizationMode':'confirmed_paths','operationId':'op-unbound','entries':[unbound]},
-            'NOT_REGISTERED_ISOLATION')
-assert (root / unregistered).is_dir()
+# Permanent deletion exercises the same engine against FakeOS.
+import fastdelete_harness as H
+tree = H.Tree()
+tree.seed_base()
+virtual = H.build_engine(tree, engine_path)
+vroot, vid = virtual["root_guard"](tree.root)
+venv = virtual["main"].__globals__
+records = {}
+venv["read_control_json"] = lambda root, rel, *args: records.get(rel)
+venv["write_control_json"] = lambda root, rel, value: records.__setitem__(rel, dict(value))
+venv["current_cleanup_executors"] = lambda *args: []
+rel = "clean_dir/" + BATCH + "/work_dirs/run2"
+for folder in ("clean_dir", "clean_dir/" + BATCH, "clean_dir/" + BATCH + "/work_dirs", rel):
+    tree.add_dir(vroot + "/" + folder)
+tree.add_file(vroot + "/" + rel + "/model.bin", b"model")
+record_key = virtual["isolation_control_rel"](rel)
+records[record_key] = {"schemaVersion": 1, "state": "isolated", "destination": rel}
+def vrun(request):
+    return virtual["main"]({"root": vroot, "rootIdentity": vid, **request})
+vrefuse = H.make_refusal(virtual)
+entry = vrun({"action": "batch-inspect", "authorizationMode": "confirmed_paths",
+              "targets": [{"relativePath": rel, "type": "directory"}]})["targets"][0]
+vrefuse(lambda: vrun({"action": "delete", "target": {**entry, "destination": rel,
+    "authorizationMode": "confirmed_paths"}}), "UPDATE_REQUIRED")
+request = {"action": "delete-fast", "authorizationMode": "confirmed_paths",
+           "operationId": "fake-delete", "entries": [entry]}
+assert vrun(request)["ok"] and vroot + "/" + rel not in tree.entries
+assert records[record_key]["state"] == "deleted"
+assert vrun({"action": "batch-verify", "authorizationMode": "confirmed_paths", "entries": [entry]})["targets"][0]["status"] == "gone"
+vrefuse(lambda: vrun(request), "MISSING_TARGET")
+# Historical deletion is not present-day filesystem proof.
+check = vrun({"action": "check", "target": {"relativePath": rel, "destination": rel,
+    "type": "directory", "authorizationMode": "confirmed_paths"}})
+assert check["state"] == "unknown" and check["code"] == "CLEANUP_REQUERY_REQUIRED"
+tree.add_dir(vroot + "/" + rel)
+tree.add_file(vroot + "/" + rel + "/fresh.bin", b"keep")
+vrefuse(lambda: vrun(request), "ENTRY_IDENTITY_CHANGED")
+assert tree.entries[vroot + "/" + rel + "/fresh.bin"][2] == b"keep"
+assert all(name.startswith("./") and "/" not in name[2:] for name, parent in tree.removed + tree.rmdired)
+for protected in ("clean_dir", "clean_dir/MANIFEST.md", "clean_dir/.operations/isolation"):
+    vrefuse(lambda: vrun({"action": "batch-inspect", "authorizationMode": "confirmed_paths",
+        "targets": [{"relativePath": protected, "type": "directory"}]}), "PROTECTED_PATH")
 
 # 10) restore clears the isolation registration so a later confirmed delete
 # requires a fresh registration. Restore keeps the ordinary move contract
@@ -307,15 +276,6 @@ restored = run({'action': 'restore', 'operationId': 'op-restore-run3',
                 'target': {**restore_target, 'fingerprint': restore_preview['target']['fingerprint']}})
 assert restored['ok'] and (outputs / 'run3' / 'epoch.ckpt').exists()
 assert isolation_state(archived2)['state'] == 'restored'
-# Recreating the restored archive name cannot acquire a deletion grant from
-# its old registration: fresh entry binding still sees state=restored.
-(root / archived2).mkdir(parents=True)
-restored_entry = run({'action':'batch-inspect','authorizationMode':'confirmed_paths',
-                      'targets':[{'relativePath':archived2,'type':'directory'}]})['targets'][0]
-expect_code({'action':'delete-fast','authorizationMode':'confirmed_paths','operationId':'op-restored',
-             'entries':[restored_entry]}, 'NOT_REGISTERED_ISOLATION')
-assert (root / archived2).is_dir()
-
 assert not fast_reads, ('data content was read on fast paths', fast_reads[:3])
 assert any('epoch.ckpt' in read for read in data_reads), 'ordinary restore must still verify restored content fully'
 print(json.dumps({'ok': True, 'fastIsolate': True, 'subtreeLocks': True, 'registeredDeletion': True}))

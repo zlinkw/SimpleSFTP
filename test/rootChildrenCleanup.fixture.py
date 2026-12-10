@@ -84,7 +84,7 @@ def fast(rel, expected_type, operation="fixture-root-child"):
                                                     "operationId": operation,
                                                     "targets": [{"relativePath": rel, "type": expected_type}]})
     row = insp["targets"][0]
-    entry = {key: row[key] for key in ("relativePath", "type", "absolutePath", "device", "inode") if key in row}
+    entry = dict(row)
     if row.get("isolationName"):
         entry["isolationName"] = row["isolationName"]
     return entry

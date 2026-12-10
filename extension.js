@@ -7902,8 +7902,9 @@ async function observeLocalFastExit(request) {
       || receipt.operationId !== request.operationId || receipt.digest !== request.cleanupDigest
       || (receipt.reviewInstance || undefined) !== request.reviewInstance
       || receipt.action !== (request.managedAction || "delete-fast") || !Number.isInteger(receipt.exitCode)
+      || receipt.notStarted !== undefined && (receipt.notStarted !== true || receipt.exitCode === 0)
       || !same(receipt.rootIdentity, root) || !same(receipt.controlRootIdentity, control)) cleanupFail("CLEANUP_EXIT_RECORD_INVALID");
-  const executor = { dead: true, exitCode: receipt.exitCode };
+  const executor = { dead: true, exitCode: receipt.exitCode, ...(receipt.notStarted === true ? { notStarted: true } : {}) };
   if (receipt.exitCode !== 0) return { ok: true, state: "failed", rootIdentity: root, executor };
   if (request.managedAction === "prune-isolation-parents") {
     const proof = await cleanupFileTransport({ node: request.node, root: request.root, rootIdentity: root,
@@ -7962,13 +7963,15 @@ async function cleanupFileTransport(request) {
         if (managed) {
           let proof;
           try { proof = await observeLocalFastExit({ ...request, action: "local-fast-observe", managedAction: request.action }); }
-          catch (error) { reject(error); return; }
+          catch (error) { error.executorOutput = text + previewError; reject(error); return; }
           if (!proof.executor?.dead || !Number.isInteger(proof.executor.exitCode)) {
-            reject(new Error("LOCAL_CLEANUP_EXIT_UNKNOWN")); return;
+            reject(Object.assign(new Error(previewError ? `LOCAL_CLEANUP_EXIT_UNKNOWN: ${previewError}` : "LOCAL_CLEANUP_EXIT_UNKNOWN"),
+              { managerExitCode: code, executorOutput: text + previewError })); return;
           }
           if (proof.executor.exitCode !== 0) {
             reject(Object.assign(new Error(previewError || "LOCAL_CLEANUP_FAILED"),
-              { localExecutorExited: true, exitCode: proof.executor.exitCode, executorOutput: text + previewError })); return;
+              { localExecutorExited: true, exitCode: proof.executor.exitCode, executorOutput: text + previewError,
+                ...(proof.executor.notStarted === true ? { cleanupNotStarted: true, mutationStarted: false } : {}) })); return;
           }
           if (code !== 0) { reject(new Error("LOCAL_CLEANUP_MANAGER_FAILED")); return; }
           if (proof.state !== "completed") { reject(new Error("LOCAL_CLEANUP_ABSENCE_UNVERIFIED")); return; }

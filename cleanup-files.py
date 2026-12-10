@@ -2585,7 +2585,7 @@ def finalize_managed_window(root, request, completion=None):
         if not pane:
             return {"finalized": False, "receiptWritten": True}
         fields = managed_tmux(["display-message", "-p", "-t", pane, "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@sftp_cleanup}\t#{remain-on-exit}"]).split("\t")
-        if len(fields) != 5 or fields[3] != key or fields[2] != "0" or fields[4] != "on":
+        if len(fields) != 5 or fields[3] != key or fields[2] != "0" or fields[4] not in ("1", "on"):
             return {"finalized": False, "receiptWritten": True}
         managed_tmux(["set-option", "-w", "-t", fields[0], "remain-on-exit", "off"])
         managed_tmux(["kill-pane", "-t", fields[1]])
@@ -2932,6 +2932,8 @@ def managed_start(request):
     if not isinstance(admission, str) or hashlib.sha256(admission.encode("utf-8")).hexdigest() != admission_sha \
             or not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
         deny("TRANSFER_ADMISSION_INPUT_INVALID")
+    admission_program = runtime_prepare({"root": control, "runtimeSource": admission, "runtimeSha256": admission_sha})
+    admission_path = path_guard(control, admission_program["programRelativePath"], True)
     child = shlex.join([sys.executable, "-B", "-X", "utf8", path_guard(control, code_name, True)])
     header = json.dumps([root, rels, request["operationId"], instance, child, False, [], [], False], ensure_ascii=False).encode("utf-8")
     framed = format(len(header), "016x").encode("ascii") + header
@@ -2940,11 +2942,22 @@ def managed_start(request):
     launch = ("for i in $(seq 1 500); do [ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_ready}')\" = " + ready + " ] && break; sleep 0.01; done; "
               + "[ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_ready}')\" = " + ready + " ] || exit 1; set -o pipefail; "
               + "{ printf %s " + shlex.quote(encoded_header) + " | base64 -d; cat " + shlex.quote(path_guard(control, input_name, True)) + "; } | "
-              + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", admission]))
+              + shlex.join([sys.executable, "-B", "-X", "utf8", admission_path]))
     # The parent holds the existing mutation lock until window binding is published;
     # the child acquires that same lock before touching any approved target.
-    pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
-                         "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
+    previous = proof.get("executor")
+    if previous and previous["dead"]:
+        # Reuse the exact failed pane on retry, never duplicate its binding.
+        pane = previous["paneId"]
+        actual = managed_tmux(["display-message", "-p", "-t", pane,
+                               "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@sftp_cleanup}"])
+        if actual.split("\t") != [previous["windowId"], pane, "1", key]:
+            deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        managed_tmux(["set-option", "-uw", "-t", pane, "@sftp_ready"])
+        managed_tmux(["respawn-pane", "-t", pane, "-c", root, "--", "bash", "-c", launch])
+    else:
+        pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
+                             "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
     managed_tmux(["set-option", "-w", "-t", pane, "remain-on-exit", "on"])
     managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup", key])
     binding = {"root": root, "operationId": request["operationId"], "relativePath": request["target"]["relativePath"],
@@ -3117,6 +3130,8 @@ def managed_fast_start(request):
         for candidate in (target, os.path.realpath(target)):
             if os.path.commonpath((admission_root, candidate)) in (admission_root, candidate):
                 deny("CONTROL_SCOPE_OVERLAP", target)
+    admission_program = runtime_prepare({"root": control, "runtimeSource": admission, "runtimeSha256": admission_sha})
+    admission_path = path_guard(control, admission_program["programRelativePath"], True)
     child = shlex.join([sys.executable, "-B", "-X", "utf8", program])
     header = json.dumps([root, [item["relativePath"] for item in entries], request["operationId"], instance,
                          child, False, [], [], False], ensure_ascii=False).encode("utf-8")
@@ -3134,7 +3149,7 @@ def managed_fast_start(request):
               + "[ \"$(tmux display-message -p -t \"$TMUX_PANE\" '#{@sftp_abort}')\" = " + expected_key + " ] && exit 1; sleep 0.05; done; set -o pipefail; "
               + "for ((i=0;i<n;i++)); do tmux show-option -wv -t \"$TMUX_PANE\" \"@sftp_payload_$i\" || exit 1; done | "
               + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", decoder]) + " | "
-              + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", admission]))
+              + shlex.join([sys.executable, "-B", "-X", "utf8", admission_path]))
     pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
                          "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
     try:

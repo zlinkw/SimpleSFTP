@@ -38,7 +38,7 @@ def inspect_row(rel, expected_type):
 
 
 def entry_of(row):
-    value = {key: row[key] for key in ("relativePath", "type", "absolutePath", "device", "inode") if key in row}
+    value = dict(row)
     if row.get("isolationName"):
         value["isolationName"] = row["isolationName"]
     return value

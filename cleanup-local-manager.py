@@ -38,10 +38,13 @@ def verify_programs(expected_programs, program):
         raise ValueError("RUNTIME_PROGRAM_REQUIRED")
     for expected, candidate in zip(expected_programs, (os.path.abspath(__file__), program)):
         info = os.lstat(candidate)
+        # Node/libuv exposes VolumeSerialNumber.LowPart on Windows. Only this
+        # Node-to-Python program binding uses it; target identities stay full.
+        device = str(info.st_dev & 0xffffffff) if os.name == "nt" else str(info.st_dev)
         if not isinstance(expected, dict) or not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) \
                 or getattr(info, "st_file_attributes", 0) & 1024 or os.path.normcase(os.path.realpath(candidate)) != os.path.normcase(candidate) \
                 or os.path.normcase(str(expected.get("path", ""))) != os.path.normcase(candidate) \
-                or str(info.st_dev) != expected.get("device") or str(info.st_ino) != expected.get("inode"):
+                or device != expected.get("device") or str(info.st_ino) != expected.get("inode"):
             raise ValueError("RUNTIME_PROGRAM_CHANGED")
         with open(candidate, "rb") as stream:
             if hashlib.sha256(stream.read()).hexdigest() != expected.get("sha256"):
@@ -82,18 +85,28 @@ def run(request):
         raise ValueError("CLEANUP_ALREADY_RECORDED")
     program = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cleanup-files.py")
     program_binding = request.get("programBinding")
-    verify_programs(program_binding, program)
-    request = dict(request)
-    request.pop("cleanupDigest", None)
-    request.pop("programBinding", None)
-    request["managedInner"] = True
-    result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", PINNED_BOOTSTRAP, program, program_binding[1]["sha256"]], input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    not_started = False
+    try:
+        verify_programs(program_binding, program)
+    except (OSError, ValueError) as error:
+        # The child has not been launched. Publish this exact failure so a
+        # reload cannot turn a rejected program binding into an unknown run.
+        not_started = True
+        result = subprocess.CompletedProcess([], 1, b"", (type(error).__name__ + ": " + str(error)).encode("utf-8"))
+    if not not_started:
+        request = dict(request)
+        request.pop("cleanupDigest", None)
+        request.pop("programBinding", None)
+        request["managedInner"] = True
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", PINNED_BOOTSTRAP, program, program_binding[1]["sha256"]], input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     # Do not publish a receipt if the control root was replaced while the child ran.
     if identity(control["path"]) != control:
         raise ValueError("CONTROL_ROOT_CHANGED")
     receipt = {"schemaVersion": 1, "operationId": operation, "digest": digest, "rootIdentity": root,
                "controlRootIdentity": control, "action": request["action"], "exitCode": result.returncode}
+    if not_started:
+        receipt["notStarted"] = True
     if review:
         receipt["reviewInstance"] = review
     temporary = os.path.join(control["path"], "." + operation + "." + uuid.uuid4().hex + ".tmp")

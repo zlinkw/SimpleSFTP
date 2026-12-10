@@ -24,7 +24,7 @@ def close_fixture_tmux_windows(run, private_root=None, socket_name=None):
         socket, window, pane = row.split("\t")
         actual = pathlib.Path(socket).resolve()
         if root is not None:
-            assert actual.is_relative_to(root), "refusing non-fixture socket"
+            assert root in actual.parents, "refusing non-fixture socket"
         if socket_name is not None:
             assert actual.name == socket_name, "fixture socket changed"
         assert re.fullmatch(r"@\d+", window) and re.fullmatch(r"%\d+", pane), row

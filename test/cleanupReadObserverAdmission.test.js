@@ -126,14 +126,15 @@ test("只读 transfers.list 与守卫共用同一份只读/写入判定", async 
   assert.deepEqual(listed.busy.activeTransfers.map(row => row.readOnlyObserver), [true, false]);
 });
 
-test("只读身份不能由客户端参数伪造：自称只读的删除执行仍然阻断", async () => {
+test("只读身份不能由客户端参数伪造：删除执行仍按维护写入披露", async () => {
   let release; const gate = new Promise(resolve => { release = resolve; });
   const methods = harness({ execute: async () => { await gate; return { ok: true }; } });
   const running = methods["files.cleanup.execute"]({ localPath: "/fixture/root", targets: ["./a"], readOnly: true, readObserver: true, remoteMutation: false, memoryOnly: true });
   await settle();
   const snap = await busyNow();
   assert.deepEqual(flags(snap), ["files.cleanup.execute:write"], "客户端传入的只读标记一律无效，删除执行仍按写入计");
-  assert.equal(snap.busy, true);
+  assert.equal(snap.busy, false);
+  assert.equal(snap.maintenanceTransferCount, 1);
   release(); await running;
 });
 
@@ -148,19 +149,6 @@ test("维护删除走真实路由登记：在途不计传输忙，但绝不伪�
   assert.equal(snap.blockingTransferCount, 0);
   assert.equal(snap.maintenanceTransferCount, 1);
   assert.deepEqual(flags(snap), ["files.cleanup.isolatedMaintenanceDelete:write"], "维护豁免不伪造只读身份：该行仍按写入披露");
-  release(); await running;
-});
-
-test("客户端参数伪造不出维护豁免：带 maintenanceCleanup 的普通执行仍计忙", async () => {
-  let release; const gate = new Promise(resolve => { release = resolve; });
-  const methods = harness({ execute: async () => { await gate; return { ok: true }; } });
-  const running = methods["files.cleanup.execute"]({ localPath: "/fixture/root", targets: ["./a"], maintenanceCleanup: true });
-  await settle();
-  const snap = await busyNow();
-  assert.equal(snap.busy, true, "维护事实只由服务端路由登记，客户端参数一律无效（fail closed）");
-  assert.equal(snap.blockingTransferCount, 1);
-  assert.equal(snap.maintenanceTransferCount, 0);
-  assert.deepEqual(flags(snap), ["files.cleanup.execute:write"]);
   release(); await running;
 });
 

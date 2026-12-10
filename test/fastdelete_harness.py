@@ -249,6 +249,9 @@ def build_engine(tree, engine_path, options=None):
     real = engine["delete_fast"].__globals__
     real["os"] = fake_os
     real["open"] = fake_open
+    real["cleanup_node_identity"] = lambda: {"bootId": "00000000-0000-0000-0000-000000000000", "user": "0"}
+    real["cleanup_control_root"] = lambda *_args: ("/control", {})
+    real["tracked_dirty"] = lambda *_args: None
 
     def fake_no_replace(source, destination):
         # Faithful same-filesystem rename emulation: refuses an existing

@@ -8,6 +8,21 @@ from unittest.mock import patch
 
 module = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "cleanup-local-manager.py"))
 run = module["run"]
+if "programs" in sys.argv:
+    binding = json.load(sys.stdin)
+    program = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cleanup-files.py"))
+    results = []
+    for field in (None, "device", "inode", "sha256"):
+        candidate = [dict(item) for item in binding]
+        if field:
+            candidate[1][field] = "0"
+        try:
+            module["verify_programs"](candidate, program)
+            results.append("accepted")
+        except ValueError as error:
+            results.append(str(error))
+    print(json.dumps(results))
+    sys.exit(0)
 posix = "posix" in sys.argv
 root = {"path": "/project" if posix else "C:\\project", "device": "1", "inode": "2", "machine": "fake", "user": "u"}
 control = {"path": "/control" if posix else "C:\\control", "device": "1", "inode": "3", "machine": "fake", "user": "u"}
@@ -45,7 +60,11 @@ def publish(*args):
         events.append("exists")
         raise FileExistsError("existing receipt wins")
     events.append("linked" if posix else "published")
-with patch.dict(run.__globals__, {"identity": lambda path: root if path == root["path"] else control, "verify_programs": lambda *args: None}), \
+def verify(*args):
+    if "program-changed" in sys.argv:
+        raise ValueError("RUNTIME_PROGRAM_CHANGED")
+
+with patch.dict(run.__globals__, {"identity": lambda path: root if path == root["path"] else control, "verify_programs": verify}), \
      patch.object(os, "name", "posix" if posix else "nt"), patch.object(os, "path", path_module), \
      patch.object(path_module, "lexists", return_value=False), patch("subprocess.run", side_effect=child), \
      patch("builtins.open", return_value=ReceiptFile()), patch.object(os, "fsync"), \

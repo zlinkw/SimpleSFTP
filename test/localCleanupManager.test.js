@@ -1,5 +1,26 @@
 "use strict";
 const test = require("node:test"), assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path"), vm = require("node:vm"), { spawnSync } = require("node:child_process");
+test("Python accepts actual Node program identities and rejects replacements", () => {
+  const binding = ["cleanup-local-manager.py", "cleanup-files.py"].map(name => {
+    const file = path.resolve(__dirname, "..", name), info = fs.lstatSync(file, { bigint: true });
+    return { path: file, device: String(info.dev), inode: String(info.ino),
+      sha256: require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+  });
+  const result = spawnSync(process.platform === "win32" ? "python" : "python3", ["-B", "-X", "utf8", path.join(__dirname, "localCleanupManager.fixture.py"), "programs"],
+    { input: JSON.stringify(binding), encoding: "utf8", timeout: 10000, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), ["accepted", "RUNTIME_PROGRAM_CHANGED", "RUNTIME_PROGRAM_CHANGED", "RUNTIME_PROGRAM_CHANGED"]);
+});
+test("rejected program binding records a failure without launching the child", () => {
+  const result = spawnSync(process.platform === "win32" ? "python" : "python3", ["-B", "-X", "utf8", path.join(__dirname, "localCleanupManager.fixture.py"), "program-changed"],
+    { encoding: "utf8", timeout: 10000, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  const value = JSON.parse(result.stdout);
+  assert.deepEqual(value.events, ["open", "published"]);
+  assert.equal(value.exitCode, 1);
+  assert.equal(value.receipt.exitCode, 1);
+  assert.equal(value.receipt.notStarted, true);
+});
 test("manager publishes the real child exit only after it returns", () => {
   const result = spawnSync(process.platform === "win32" ? "python" : "python3", ["-B", "-X", "utf8", path.join(__dirname, "localCleanupManager.fixture.py")],
     { encoding: "utf8", timeout: 10000, windowsHide: true });
@@ -101,8 +122,54 @@ test("reloaded observer requires the same exit identity and fresh absence", asyn
   targetsOverride = undefined;
   receipt.exitCode = 3;
   assert.equal((await observe(request)).executor.exitCode, 3);
+  receipt.notStarted = true;
+  assert.equal((await observe(request)).executor.notStarted, true);
+  receipt.exitCode = 0;
+  await assert.rejects(observe(request), { code: "CLEANUP_EXIT_RECORD_INVALID" });
+  delete receipt.notStarted;
   receipt.digest = "c".repeat(64);
   await assert.rejects(observe(request), { code: "CLEANUP_EXIT_RECORD_INVALID" });
   receipt = null;
   assert.equal((await observe(request)).state, "unknown");
+});
+
+test("transport preserves bootstrap errors without inventing an executor exit", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
+  const start = source.indexOf("async function cleanupFileTransport(");
+  const end = source.indexOf("\nasync function runSsh(", start);
+  assert.ok(start >= 0 && end > start);
+  const { EventEmitter } = require("node:events");
+  let proof = { state: "unknown" };
+  const transport = vm.runInNewContext("(" + source.slice(start, end).trim() + ")", {
+    path, __dirname: path.resolve(__dirname, ".."), require, process: { platform: "win32" },
+    fs: { readFileSync: () => "" }, currentApiRequestContext: () => undefined,
+    transferContext: { getStore: () => undefined }, watchTransferProcess: () => ({ dispose() {} }),
+    cleanupFail(code) { throw Object.assign(new Error(code), { code }); },
+    observeLocalFastExit: async () => proof,
+    spawn() {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter(); child.stdin.end = () => queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from("ValueError: RUNTIME_PROGRAM_CHANGED"));
+        child.emit("close", 1);
+      });
+      return child;
+    },
+  });
+  const request = { node: { kind: "local", root: path.resolve(__dirname) }, action: "delete-fast", controlRootIdentity: {}, cleanupDigest: "d" };
+  await assert.rejects(transport(request), error => {
+    assert.match(error.message, /LOCAL_CLEANUP_EXIT_UNKNOWN.*RUNTIME_PROGRAM_CHANGED/);
+    assert.equal(error.executorOutput, "ValueError: RUNTIME_PROGRAM_CHANGED");
+    assert.equal(error.localExecutorExited, undefined);
+    assert.equal(error.cleanupNotStarted, undefined);
+    return true;
+  });
+  proof = { state: "failed", executor: { dead: true, exitCode: 1, notStarted: true } };
+  await assert.rejects(transport(request), error => {
+    assert.equal(error.localExecutorExited, true);
+    assert.equal(error.cleanupNotStarted, true);
+    assert.equal(error.mutationStarted, false);
+    assert.equal(error.exitCode, 1);
+    return true;
+  });
 });

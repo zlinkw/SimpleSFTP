@@ -25,11 +25,10 @@ const strip = (text, label) => {
 const activitySource = strip(slice('activity: async () => {', '\n    lease: (node, targets, work)', 'CleanupFileApi activity guard').replace(/^activity: /, ''), 'activity guard');
 const snapshotSource = slice('function currentTransferBusySnapshot(', '\n\nfunction currentTransferApiInstanceId', 'currentTransferBusySnapshot');
 // 0.2.104 起 activity 只是转调真实的 cleanupActivityGuard；守卫本体也取自生产源码，测试不重写谓词。
-const guardSource = strip(slice('function cleanupActivityGuard(', '\n\nfunction startLocalApiServer(', 'cleanupActivityGuard'), 'cleanupActivityGuard');
+const guardSource = strip(slice('function cleanupActivityGuard(', '\n\nfunction cleanupResourceInput(', 'cleanupActivityGuard'), 'cleanupActivityGuard');
 const enqueueSource = slice('function enqueueWorkspaceUpload(', '\n\nasync function uploadChangedLocalFiles(', 'enqueueWorkspaceUpload');
-const listSource = strip(slice(String.fromCharCode(34) + 'transfers.list' + String.fromCharCode(34) + ': async () => {',
-  ',\n    ' + String.fromCharCode(34) + 'transfers.reconcile', 'transfers.list handler')
-  .replace(new RegExp('^' + String.fromCharCode(34) + 'transfers\\.list' + String.fromCharCode(34) + ': '), ''), 'transfers.list handler');
+const listSource = slice('async function transferListSnapshot(', '\n\nasync function showTransfers(', 'transferListSnapshot');
+
 
 function productionGuard(env) {
   const collections = Object.assign({ activeTransfers: new Map(), activeUploadOperations: new Map(), uploadQueues: new Map(),
@@ -42,7 +41,7 @@ function productionGuard(env) {
     guardSource + '\nreturn cleanupActivityGuard;')(currentTransferBusySnapshot, fail, { getStore: () => null });
   const activity = new Function('cleanupActivityGuard', 'return ' + activitySource)(cleanupActivityGuard);
   const transfersList = new Function('listTransferOperationState', 'listActiveTransfers', 'currentTransferBusySnapshot',
-    'return ' + listSource)(async () => ({ instanceId: '50924:test-instance', operations: [], settledOperations: [] }), () => [], currentTransferBusySnapshot);
+    listSource + '\nreturn transferListSnapshot;')(async () => ({ instanceId: '50924:test-instance', operations: [], settledOperations: [] }), () => [], currentTransferBusySnapshot);
   return Object.assign(collections, { activity, transfersList, currentTransferBusySnapshot });
 }
 // 0.2.102 上线时的原始守卫表达式：作为逐值等价基线，不是被测实现。
@@ -203,7 +202,7 @@ test('真实 CleanupFileApi 守卫经真实 API 封套抵达调用方，零租�
       req.on('error', reject); req.end(body);
     });
     const refused = await request({ jsonrpc: '2.0', id: 1, method: 'files.cleanup.preview',
-      params: { consumerRoot: require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'consumer-root-')), node: { kind: 'remote', root: '/mnt/nwpu3/zlk/MultiModal', host: 'h', port: 22, user: 'u' }, action: 'isolate',
+      params: { consumerRoot: require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'consumer-root-')), node: { kind: 'remote', root: '/mnt/nwpu3/zlk/MultiModal', host: 'h', port: 22, user: 'u', sshBinding: {hostname:'h',user:'u',port:22} }, action: 'move',
         targets: [{ relativePath: 'work/job0', type: 'directory', destination: 'clean_dir/work/job0' }] } });
     assert.equal(refused.error.data.code, 'ACTIVE_TRANSFER');
     assert.equal(refused.error.code, 2010);
