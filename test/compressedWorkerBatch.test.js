@@ -7,6 +7,13 @@ const { spawnSync } = require("node:child_process");
 const zlib = require("node:zlib");
 const originalLoad = Module._load;
 Module._load = function (request, ...args) {
+  // Keep the production transfer ledger and guard, with disk leases in memory.
+  if (request === "./host-operation-lease.js") return { ...originalLoad.call(this, request, ...args),
+    HostOperationLeaseManager: class {
+      async run(_input, work) { return work(); }
+      async runPendingTransfer(_key, _input, work, admit) { admit(); return { value: await work() }; }
+      async resolvePendingTransfer() {}
+    } };
   return request === "vscode" ? {
     TreeItem: class {}, ProgressLocation: { Notification: 1 },
     window: { withProgress: (_options, work) => work({ report() {} }) },
@@ -18,18 +25,24 @@ Module._load = originalLoad;
 test.afterEach(() => __test.setRemoteBatchTransport(null));
 
 test("cross-Plan paths use one gzip archive and preserve verification", async () => {
+  __test.setTransferSettlementTestContext({ instanceId: "compressed-batch" });
   const files = Array.from({ length: 120 }, (_, index) => `work_dirs/${index % 2 ? "ebmc" : "cpsc"}/attempts/current/${index}.log`);
   let copies = 0;
   // Force different destination hashes on the initial inspection only.
   let inspections = 0;
-  const handler = async (target, command, requested) => {
+  const handler = async (target, command, requested, _timeout, { stdinData }) => {
     if (/tar --null -T - -cvf -/.test(command)) {
-      copies++; assert.match(command, /gzip -dc/); assert.match(command, /pigz -p 2 -6 -c/);
+      const end = 16 + parseInt(stdinData.subarray(0, 16).toString("ascii"), 16);
+      const [root, paths, operation, instance, receiver] = JSON.parse(stdinData.subarray(16, end).toString("utf8"));
+      assert.equal(root, "/project"); assert.deepEqual(paths, requested);
+      assert.ok(operation); assert.equal(instance, "compressed-batch");
+      assert.equal(stdinData.subarray(end).toString("utf8"), requested.join("\0") + "\0");
+      copies++; assert.match(receiver, /gzip -dc/); assert.match(command, /pigz -p 2 -6 -c/);
       assert.deepEqual(requested, files.slice().sort()); return "";
     }
     inspections++;
     return JSON.stringify({ files: Object.fromEntries(requested.map(file => [file,
-      target.host === "destination" && inspections <= 2 ? "b".repeat(64) : "a".repeat(64)])) });
+      { sha256: target.host === "destination" && inspections <= 2 ? "b".repeat(64) : "a".repeat(64), size: 64 }])) });
   };
   __test.setRemoteBatchTransport(handler);
   const result = await __test.syncServerToServerFpsyncCore({

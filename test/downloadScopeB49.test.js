@@ -45,6 +45,20 @@ test('multiple scope edits save together and cancellation preserves the old scop
   assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{},target,false,true).extensions), ['.json']);
 });
 
+test('download scope editing acquires only the download scope settings file', async () => {
+  const {box}=fixture(), local='C:\\project';
+  box.withHostOperationLease=async (action,label,root,work,resources)=>{
+    assert.equal(action,'configure-download-scope');
+    assert.equal(root,local);
+    assert.equal(resources.length,1);
+    assert.equal(resources[0].server,'local');
+    assert.equal(resources[0].project,local);
+    assert.equal(resources[0].target,path.join(local,'simple_cluster','scope.json'));
+    return work();
+  };
+  assert.equal((await box.configureDownloadScope()).cancelled,true);
+});
+
 test('filters saved before a path survive file selection and reach the remote archive script unchanged', async () => {
   const {box,state}=fixture();
   state.picks.push({id:'extensions'}, {id:'save'}); state.inputs.push('.csv'); await box.configureDownloadScopeCore({});

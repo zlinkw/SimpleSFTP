@@ -24,11 +24,20 @@ const identityOf = root => ({ path: root, device: "7", inode: "2" + root.length,
 const nodeOf = root => ({ kind: "local", root });
 const sentRequests = [];
 const transport = async request => { sentRequests.push(request); return ({ ok: true, observationId: request.observationId, rootIdentity: identityOf(request.root),
-  target: { absolutePath: request.root + "/" + (request.target?.relativePath || request.entries?.[0]?.relativePath || ""),
+  target: { type: request.target?.type, absolutePath: request.root + "/" + (request.target?.relativePath || request.entries?.[0]?.relativePath || ""),
     fingerprint: "fp", device: "7", inode: "2out/d0" },
   ...(request.action === "batch-observe" ? { observations: (request.entries || []).map(e =>
     ({ key: e.key, status: "gone", target: { missing: true, type: e.type, absolutePath: request.root + "/" + e.relativePath }, executors: [], executorsChecked: true })) } : {}) }); };
-const mkApi = storageRoot => new CleanupFileApi({ storageRoot, transport, activity: async () => {}, lease: async (n, t, work) => work() });
+const mkApi = storageRoot => new CleanupFileApi({
+  storageRoot, transport, activity: async () => {}, lease: async (n, t, work) => work(),
+  observePendingLocalCleanups: async items => items.map(() => false),
+  ledgerLease: async (root, file) => {
+    const parent = path.dirname(file);
+    assert.equal(parent, path.dirname(projectFile(root, "lease")));
+    let held = true;
+    return { assertHeld: async () => assert.equal(held, true), release: async () => { held = false; } };
+  },
+});
 
 async function confirmedMove(api, consumerRoot, relative) {
   const p = await api.preview({ consumerRoot, node: nodeOf("/srv/target"), targets: [{ relativePath: relative, type: "file", destination: "clean_dir/" + relative }] });
@@ -105,8 +114,14 @@ test("legacy import needs the exact frozen digest; unknown ownership never migra
   assert.equal(imported.digest, row.digest);
   assert.equal(fs.readFileSync(projectFile(ROOT_A, token), "utf8"), legacyBytes);
   assert.equal(fs.readFileSync(path.join(legacy, token + ".json"), "utf8"), legacyBytes);
-  // no migration temp survives the import
-  assert.deepEqual(fs.readdirSync(path.dirname(projectFile(ROOT_A, token))).filter(name => name.includes("migrating")), []);
+  // As in the native migration contract, publication links the exact immutable
+  // bytes without removing the staging entry or replacing an existing record.
+  const parent = path.dirname(projectFile(ROOT_A, token));
+  const retained = fs.readdirSync(parent).filter(name => name.startsWith(".migrating-"));
+  assert.equal(retained.length, 1);
+  const original = path.join(parent, retained[0]);
+  assert.equal(fs.readFileSync(original, "utf8"), legacyBytes);
+  assert.equal(fs.statSync(original).ino, fs.statSync(projectFile(ROOT_A, token)).ino);
   // a newer project record wins even when the caller still carries the OLD frozen digest
   const newer = { ...JSON.parse(legacyBytes), digest: "cd".repeat(32) };
   const token2 = "cd".repeat(24);
@@ -405,6 +420,26 @@ test("session write refuses a linked managed tree (simple_cluster symlink/juncti
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "session-outside-"));
   fs.symlinkSync(outside, path.join(root, "simple_cluster"), process.platform === "win32" ? "junction" : "dir");
   assert.throws(() => writeLocalSessionRecord(root, { device: "x", at: "2026-01-01T00:00:00.000Z" }), /链接或非目录/);
+});
+
+test("a saved upload timestamp cannot skip changed files on a different target", () => {
+  const { getUploadBaselineMs, readUploadState, writeUploadState } = loadExtension().__test;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "baseline-target-"));
+  const target = { host: "one", username: "first", remotePath: "/test", port: 22 };
+  const initial = getUploadBaselineMs(root, target);
+  const state = readUploadState(root);
+  assert.equal(getUploadBaselineMs(root, { ...target, host: "ONE" }), initial);
+  for (const patch of [{ username: "second" }, { remotePath: "/different" }, { port: 2022 }, { host: "two" }])
+    assert.throws(() => getUploadBaselineMs(root, { ...target, ...patch }), /其他目标/);
+  assert.deepEqual(readUploadState(root), state);
+  writeUploadState(root, { lastUploadedAt: state.lastUploadedAt, remotePath: "/former" });
+  assert.throws(() => getUploadBaselineMs(root, target), /其他目标/);
+  writeUploadState(root, { lastUploadedAt: state.lastUploadedAt, remotePath: target.remotePath });
+  assert.throws(() => getUploadBaselineMs(root, target), /账号信息/);
+  writeUploadState(root, state);
+  assert.throws(() => getUploadBaselineMs(root, { ...target, username: "", remotePath: "/test|account:first" }), /其他目标/);
+  assert.equal(getUploadBaselineMs(root, { ...target, host: "first@ONE", username: "" }), initial);
+  assert.throws(() => getUploadBaselineMs(root, { ...target, host: "First@ONE", username: "" }), /其他目标/);
 });
 
 test("getUploadBaselineMs priority is unchanged: upload-state → session → initial", () => {

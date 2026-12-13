@@ -18,7 +18,7 @@ test('recursive metadata inventory counts nested file facts without opening cont
 });
 test('recursive metadata queue bypasses bulk inventory and leaves immediate browsing available',async()=>{
  const source={host:'metadata-summary.invalid',username:'u',remotePath:'/fixture'};let release;
- __test.setTransferSettlementTestContext({instanceId:'metadata',globalState:{get:(_,v)=>v,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'metadata'});
  __test.setRemoteBatchTransport(async(_s,command)=>command.includes('METADATA_ENTRY_LIMIT')?JSON.stringify({files:{}}):new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}}))));
  __test.setProjectTreeTransport(async()=>JSON.stringify({exists:true,entries:[]}));
  const methods=__test.createLocalApiMethods(),bulk=methods['sync.projectInventory']({source,scopePaths:['work_dirs']});await new Promise(setImmediate);
@@ -53,7 +53,7 @@ test('recursive empty tree proof preserves immediate emptiness and rejects files
 });
 test('tree state only returns recursive evidence for complete allowed subtrees',async()=>{
  const source={host:'tree-fixture.invalid',username:'u',remotePath:'/fixture'};let state={exists:true,empty:false,recursiveEmpty:true,directories:['work_dirs/a/nested']};
- __test.setTransferSettlementTestContext({instanceId:'tree-proof',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'tree-proof'});
  __test.setProjectTreeTransport(async()=>JSON.stringify(state));
  try{
   const call=()=>__test.createLocalApiMethods()['sync.projectTreeState']({source,relativePath:'work_dirs/a',recursiveEmpty:true});
@@ -84,7 +84,7 @@ test('new inventory reads do not wait for or replace old uncertain read receipts
 });
 test('empty tree and existence queries do not queue behind large inventory or file-transfer work',async()=>{
  const source={host:'empty-fixture.invalid',username:'u',remotePath:'/fixture'};let release,entered=false;
- __test.setTransferSettlementTestContext({instanceId:'new',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'new'});
  __test.setRemoteBatchTransport(async()=>{entered=true;return await new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}})));});
  __test.setProjectTreeTransport(async()=>JSON.stringify({exists:true,empty:true,entries:[]}));
  const methods=__test.createLocalApiMethods(),inventory=methods['sync.projectInventory']({source,scopePaths:['work_dirs']});await new Promise(setImmediate);assert.equal(entered,true);
@@ -97,13 +97,13 @@ test('cleanup progress is request-scoped and does not consult or persist transfe
  __test.setTransferSettlementTestContext({instanceId:'cleanup-instance',globalState:{get:()=>assert.fail('cleanup cannot read old transfer records'),update:()=>assert.fail('cleanup cannot persist transfer records')},
   cleanupApi:{preview:async()=>{const active=__test.listActiveTransfers();assert.ok(active.some(row=>row.operation==='files.cleanup.preview'&&row.operationId==='cleanup-progress'));observed=true;return {ok:true};}}});
  try {const result=await __test.createLocalApiMethods()['files.cleanup.preview']({_operationId:'cleanup-progress',_requestKey:'a'.repeat(64)});assert.equal(result.ok,true);assert.equal(observed,true);assert.equal(__test.listActiveTransfers().length,0);}
- finally {__test.setTransferSettlementTestContext({cleanupApi:null,globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});}
+ finally {__test.setTransferSettlementTestContext({cleanupApi:null});}
 });
 
 test('cleanup review remains available while bulk file inventory occupies its server',async()=>{
  const source={host:'review-lane.invalid',username:'u',remotePath:'/fixture'};
  let release,reviewed=false;
- __test.setTransferSettlementTestContext({instanceId:'review-lane',globalState:{get:(_,fallback)=>fallback,update:async()=>{}},
+ __test.setTransferSettlementTestContext({instanceId:'review-lane',
   cleanupApi:{preview:async()=>{reviewed=true;return {ok:true};}}});
  __test.setRemoteBatchTransport(async()=>new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}}))));
  const methods=__test.createLocalApiMethods(),bulk=methods['sync.projectInventory']({source,scopePaths:['work_dirs']});
@@ -112,13 +112,13 @@ test('cleanup review remains available while bulk file inventory occupies its se
  try {
   await new Promise(setImmediate);assert.equal(reviewed,true,'review must not wait for bulk hashing');
   assert.equal((await preview).ok,true);
- } finally {release();await Promise.allSettled([bulk,preview]);__test.setRemoteBatchTransport(null);__test.setTransferSettlementTestContext({cleanupApi:null,globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});}
+ } finally {release();await Promise.allSettled([bulk,preview]);__test.setRemoteBatchTransport(null);__test.setTransferSettlementTestContext({cleanupApi:null});}
 });
 
 test('bounded code inventory lane bypasses a bulk read on the same server and reports capacity timing',async()=>{
  const source={host:'slow-inventory.invalid',username:'u',remotePath:'/fixture'};
  let release,codeStarted=false;
- __test.setTransferSettlementTestContext({instanceId:'lanes',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'lanes'});
  __test.setRemoteBatchTransport(async(_source,_command,paths)=>{
   if(paths.includes('src/train.py')){codeStarted=true;return JSON.stringify({files:{}});}
   return new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}})));
@@ -143,7 +143,7 @@ test('bounded code inventory lane bypasses a bulk read on the same server and re
 test('code inventory lane still serializes the same server and releases its next ticket after a failure',async()=>{
  const source={host:'bounded-code.invalid',username:'u',remotePath:'/fixture'};
  let failFirst,starts=0;
- __test.setTransferSettlementTestContext({instanceId:'bounded',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'bounded'});
  __test.setRemoteBatchTransport(async()=>{
   if(++starts===1)return new Promise((_resolve,reject)=>failFirst=()=>reject(Error('real read failure')));
   return JSON.stringify({files:{}});
@@ -164,7 +164,7 @@ test('code inventory lane still serializes the same server and releases its next
 test('bounded memory result reads bypass bulk inventory on the same host and release failed tickets',async()=>{
  const source={host:'memory-lane.invalid',username:'u',remotePath:'/fixture'},root=fs.mkdtempSync(path.join(os.tmpdir(),'sftp-memory-lane-'));
  let release,started=0,notify;const began=new Promise(resolve=>notify=resolve);
- __test.setTransferSettlementTestContext({instanceId:'memory-lane',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+ __test.setTransferSettlementTestContext({instanceId:'memory-lane'});
  __test.setRemoteBatchTransport(async()=>new Promise(resolve=>release=()=>resolve(JSON.stringify({files:{}}))));
  __test.setMappedDownloadTransport(async()=>{started++;notify();throw Object.assign(Error('memory source changed'),{apiData:{notStarted:true}});});
  const methods=__test.createLocalApiMethods(),bulk=methods['sync.projectInventory']({source,scopePaths:['work_dirs'],_operationId:'bulk-memory'});

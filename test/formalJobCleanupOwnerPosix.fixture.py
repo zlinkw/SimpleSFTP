@@ -42,6 +42,19 @@ def main():
     def decode(stream):
         return stream.decode("utf-8", "replace")
 
+    isolated = "SIMPLE_EXPERIMENT_ISOLATED_PROJECT"
+    prior = os.environ.get(isolated)
+    try:
+        os.environ[isolated] = os.path.join(root, "state")
+        rejected = run([sys.executable, "-B", "-X", "utf8", script], payload)
+        assert rejected.returncode == 1 and json.loads(rejected.stdout)["error"]["code"] == "CLEANUP_ISOLATED_PROJECT_INVALID"
+        assert not os.path.lexists(os.path.join(root, "clean_dir"))
+    finally:
+        if prior is None:
+            os.environ.pop(isolated, None)
+        else:
+            os.environ[isolated] = prior
+
     # The SSH transport writes NUL-terminated stdin chunks; the installer must
     # tolerate the exact production framing.
     first = run([sys.executable, "-B", "-X", "utf8", script], payload + "\0")
@@ -50,6 +63,9 @@ def main():
     again = run([sys.executable, "-B", "-X", "utf8", script], payload + "\0")
     assert again.returncode == 0, decode(again.stderr) or decode(again.stdout)
     again_state = json.loads(again.stdout)["state"]
+    accepted = subprocess.run([sys.executable, "-B", "-X", "utf8", script], input=payload.encode("utf-8"),
+                              capture_output=True, timeout=10, env={**os.environ, isolated: root})
+    assert accepted.returncode == 0 and json.loads(accepted.stdout)["state"] == "verified"
 
     pinned = os.path.join(root, program_rel)
 

@@ -21,7 +21,7 @@ const { fail, busyEvidence, transferBusySnapshot } = require("../cleanup-file-ap
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const harness = (cleanupApi = {}) => {
-  __test.setTransferSettlementTestContext({ cleanupApi, globalState: { get: (_k, d) => d, update: async () => {} }, instanceId: "read-observer-test" });
+  __test.setTransferSettlementTestContext({ cleanupApi, instanceId: "read-observer-test" });
   return __test.createLocalApiMethods();
 };
 // 观测统一走只读 transfers.list 路由：它与清理守卫共用同一份投影（本文件最后一项断言证明这点），
@@ -79,11 +79,11 @@ test("真实写入仍然互斥：上传、清理 execute、未证明身份的传
   assert.equal((await busyNow()).busy, true, "上传写入必须计忙");
   assert.deepEqual(flags(await busyNow()), ["upload.workspace:write"]);
   upload.finish && upload.finish("completed");
-  __test.setTransferSettlementTestContext({ cleanupApi: {}, globalState: { get: (_k, d) => d, update: async () => {} }, instanceId: "read-observer-test" });
+  __test.setTransferSettlementTestContext({ cleanupApi: {}, instanceId: "read-observer-test" });
   const exec = __test.createTransferController({ id: "files.cleanup.execute#1", operation: "files.cleanup.execute", localPath: "/f", remotePath: "/r", host: "h" });
   assert.equal((await busyNow()).busy, true, "清理执行会删文件，绝不能按名字放行");
   exec.finish && exec.finish("completed");
-  __test.setTransferSettlementTestContext({ cleanupApi: {}, globalState: { get: (_k, d) => d, update: async () => {} }, instanceId: "read-observer-test" });
+  __test.setTransferSettlementTestContext({ cleanupApi: {}, instanceId: "read-observer-test" });
   const lying = __test.createTransferController({ id: "upload.files#2", operation: "upload.files", localPath: "/f", remotePath: "/r", host: "h", readObserver: true, remoteMutation: true });
   assert.equal((await busyNow()).busy, true, "远端变更不得自称只读");
   lying.finish && lying.finish("completed");

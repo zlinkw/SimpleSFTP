@@ -10,6 +10,8 @@ const slice = (from, to) => {
   return source.slice(start, end);
 };
 const code = slice('function resolveDownloadSftp(', 'async function markHandoffReady(')
+  + slice('function transferPathConfirmationKey(', 'function refreshConnectTimeoutFromConfig(')
+  + slice('function normalizeSshPort(', 'function upsertAgentsFile(')
   + slice('function targetScopeKey(', 'const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES')
   + slice('function loadTargetDownloadScopes(', 'function writeTargetDownloadScope(');
 
@@ -60,6 +62,19 @@ test('reviewed download scope changes stop before remote observation', async () 
   f.state.afterConfirm=()=>{f.state.contents=JSON.stringify({a:{...scope,paths:['other']}})};
   await assert.rejects(f.syncFromRemoteCore({...params,expectedDownloadScope:scope}),/范围发生变化/);
   assert.deepEqual(f.state.calls,['confirm']);
+});
+
+test('standalone and Worker aliases reuse only the same server, account and remote root scope', async () => {
+  const selected = { host:'worker-a', username:'alice', port:22, remotePath:'/project', paths:['config.yaml'], extensions:['.yaml'], maxFileSizeMB:1 };
+  const f = fixture(JSON.stringify({ 'worker-id': selected }));
+  const scope = f.readTargetDownloadScope('/project', {}, { host:'WORKER-A', username:'alice', port:22, remotePath:'/project/', name:'project-name' }, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(scope)), { paths:['config.yaml'], extensions:['.yaml'], maxFileSizeMB:1 });
+  assert.throws(() => f.readTargetDownloadScope('/project', {targetId:'worker-id'}, {host:'worker-a',username:'alice',port:22,remotePath:'/other'}, true), /不一致/);
+  assert.throws(() => f.readTargetDownloadScope('/project', {}, {host:'worker-a',username:'bob',port:22,remotePath:'/project',name:'other'}, true), /已保存下载范围/);
+  const conflicting = fixture(JSON.stringify({ first:selected, second:{...selected,paths:['other']} }));
+  assert.throws(() => conflicting.readTargetDownloadScope('/project', {}, {host:'worker-a',username:'alice',port:22,remotePath:'/project',name:'standalone'}, true), /多个不同下载范围/);
+  const legacyConflict = fixture(JSON.stringify({ 'worker-id':selected, standalone:{paths:['different']} }));
+  assert.throws(() => legacyConflict.readTargetDownloadScope('/project', {targetId:'standalone'}, selected, true), /范围不一致/);
 });
 
 test('ordinary UI and API default or explicit path behavior is retained', async () => {
@@ -144,4 +159,15 @@ test('saving download scope preserves other targets and refuses invalid existing
   const sftp={host:'host',remotePath:'/p'};fn('/project',{targetId:'a'},sftp,{paths:['out']});
   assert.deepEqual(JSON.parse(state.contents).other.paths,['results']);const count=state.writes;
   for(const contents of ['{',JSON.stringify({other:{paths:'bad'}}),Object.assign(Error('denied'),{code:'EACCES'})]){state.contents=contents;assert.throws(()=>fn('/project',{targetId:'a'},sftp,{paths:['out']}));assert.equal(state.writes,count)}
+});
+
+test('saving a reviewed scope keeps equivalent target aliases consistent', () => {
+  const target = { host:'worker-a', username:'alice', port:22, remotePath:'/project' };
+  const old = { ...target, paths:['old.yaml'], extensions:['.yaml'], maxFileSizeMB:1 };
+  const state = { contents:JSON.stringify({ worker:old, project:{...old} }) };
+  const fakeFs = { readFileSync:()=>state.contents, mkdirSync:()=>{}, writeFileSync:(_f,text)=>{state.contents=text;} };
+  const box={fs:fakeFs,path,TARGET_DOWNLOAD_SCOPE_STATE:'scope.json',DEFAULT_DOWNLOAD_EXTENSIONS:['*'],DEFAULT_DOWNLOAD_MAX_FILE_SIZE_MB:1024,toPosixPath:v=>v.replace(/\\/g,'/')};
+  const api=vm.runInNewContext(slice('function targetScopeKey(', 'const MAPPED_DOWNLOAD_DEFAULT_MAX_FILE_BYTES')+slice('function loadTargetDownloadScopes(', 'function relativeRemoteScopePath(')+'\n({readTargetDownloadScope,writeTargetDownloadScope})',box);
+  api.writeTargetDownloadScope('/project',{targetId:'worker'},target,{paths:['new.yaml'],extensions:['.yaml'],maxFileSizeMB:1});
+  for (const targetId of ['worker','project']) assert.deepEqual(JSON.parse(JSON.stringify(api.readTargetDownloadScope('/project',{targetId},target,true))),{paths:['new.yaml'],extensions:['.yaml'],maxFileSizeMB:1});
 });

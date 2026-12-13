@@ -23,6 +23,17 @@ RECEIVER_HASH = hashlib.sha256(RECEIVER_CODE).hexdigest()
 
 
 class ProbeSafety(unittest.TestCase):
+    def test_isolated_upload_observes_the_account_lock_domain(self):
+        account = types.SimpleNamespace(getpwuid=lambda uid: types.SimpleNamespace(pw_dir="/account"))
+        with patch.dict(sys.modules, pwd=account), patch.dict(os.environ, SIMPLE_EXPERIMENT_ISOLATED_PROJECT="/project"), \
+                patch.object(probe.os, "getuid", return_value=7, create=True), patch.object(probe.os.path, "realpath", side_effect=lambda p: p), \
+                patch.object(probe.os, "listdir", side_effect=PermissionError) as listing:
+            with self.assertRaises(PermissionError):
+                probe.inspect_upload_slots()
+            listing.assert_called_once_with(os.path.join("/account", ".simple-cluster", "worker-state", "transfer-admission"))
+            with self.assertRaisesRegex(RuntimeError, "TRANSFER_ISOLATED_PROJECT_INVALID"):
+                probe.verify_idle("/other", protocol="upload-tar-v1")
+
     def locks(self, busy=False, unsafe=False):
         def opened(name, flags):
             self.assertFalse(flags & os.O_CREAT)
@@ -82,6 +93,29 @@ class ProbeSafety(unittest.TestCase):
         for command in (b"python3\0-c\0exec(compile(code,'simple_sftp_staged_receive','exec'))\0", b"bash\0-c\0tar --null -T -\0", b"ssh\0dest\0"):
             with self.assertRaisesRegex(RuntimeError, "REMOTE_TRANSFER_STILL_ACTIVE"):
                 self.census(command=command)
+
+    def test_upload_admission_and_pre_extract_shell_are_not_idle(self):
+        for name, command in (("python3", b"python3\0-c\0raise ValueError('TRANSFER_ADMISSION_INPUT_INVALID')"),
+                              ("bash", b"bash\0-o\0pipefail\0-c\0mkdir -p /p && tar -xvf - -C /p")):
+            with self.assertRaisesRegex(RuntimeError, "REMOTE_TRANSFER_STILL_ACTIVE"):
+                self.scoped_census(command, name=name, protocol="upload-tar-v1")
+
+    def test_upload_slot_lock_conflicts_even_after_process_scan(self):
+        import io
+        info = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1000, st_nlink=1, st_dev=1, st_ino=321)
+        with patch.object(probe.os.path, "realpath", side_effect=lambda p: p), \
+                patch.object(probe.os, "getuid", return_value=1000, create=True), \
+                patch.object(probe.os, "listdir", return_value=["slot.json"]), \
+                patch.object(probe.os, "lstat", return_value=info), \
+                patch.object(probe.os, "major", return_value=8, create=True), \
+                patch.object(probe.os, "minor", return_value=10, create=True):
+            for inode in (321, 322):
+                with patch("builtins.open", return_value=io.StringIO(f"1: FLOCK ADVISORY WRITE 451 08:0a:{inode} 0 EOF\n")):
+                    if inode == 321:
+                        with self.assertRaisesRegex(RuntimeError, "REMOTE_TRANSFER_SLOT_BUSY"):
+                            probe.inspect_upload_slots()
+                    else:
+                        self.assertEqual(probe.inspect_upload_slots(), 1)
 
     def test_permission_failure_not_empty_evidence(self):
         with self.assertRaises(PermissionError):

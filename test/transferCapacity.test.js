@@ -1,6 +1,24 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { TransferCapacity } = require("../transfer-capacity");
+const { AsyncLocalStorage } = require("node:async_hooks");
+test("queued inventory keeps its request and transfer identity after another upload releases capacity", async () => {
+  const pool = new TransferCapacity(), owner = new AsyncLocalStorage();
+  let release;
+  const upload = owner.run("upload", () => pool.run(["worker"], undefined,
+    () => new Promise(resolve => { release = resolve; })));
+  const inventory = owner.run("inventory", () => pool.run(["worker"], undefined, async () => {
+    await Promise.resolve();
+    assert.equal(owner.getStore(), "inventory");
+    assert.equal(pool.context.getStore(), true);
+    return pool.run(["worker"], undefined, () => owner.getStore());
+  }));
+  assert.equal(pool.pending.length, 1);
+  release();
+  await upload;
+  assert.equal(await inventory, "inventory");
+  assert.equal(pool.active, 0);
+});
 const turn = () => new Promise(resolve => setImmediate(resolve));
 test("two global streams and one per Worker preserve independent progress", async () => {
   const pool = new TransferCapacity(), releases = [], started = [];

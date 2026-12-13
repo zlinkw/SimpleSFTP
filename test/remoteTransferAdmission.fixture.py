@@ -12,6 +12,30 @@ from types import SimpleNamespace
 source = Path(__file__).resolve().parents[1].joinpath("remote-transfer-admission.js").read_text(encoding="utf-8")
 script = source.split("const script = String.raw`", 1)[1].split("`;", 1)[0]
 tree = ast.parse(script)
+
+def isolated_admission():
+    from unittest.mock import patch
+    base = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "admission_base")
+    info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=7, st_nlink=1)
+    fake = SimpleNamespace(environ={}, getuid=lambda: 7, lstat=lambda path: info,
+        path=SimpleNamespace(join=posixpath.join, isabs=posixpath.isabs, realpath=lambda path: path, expanduser=lambda _: "/private"))
+    env = {"os": fake, "stat": stat}
+    exec(compile(ast.Module(body=[base], type_ignores=[]), "isolated-admission", "exec"), env)
+    resolve = env["admission_base"]
+    assert resolve("/project") == "/private/.simple-cluster/worker-state"
+    with patch.dict(sys.modules, pwd=SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir="/account"))):
+        fake.environ["SIMPLE_EXPERIMENT_ISOLATED_PROJECT"] = "/project"
+        assert resolve("/project") == "/account/.simple-cluster/worker-state"
+        for root, links, owner in (("/different", 1, 7), ("/project", 2, 7), ("/project", 1, 8)):
+            info.st_nlink, info.st_uid = links, owner
+            try:
+                resolve(root)
+            except ValueError as error:
+                assert "TRANSFER_ISOLATED_" in str(error)
+            else:
+                raise AssertionError("isolated admission accepted a mismatched target")
+
+isolated_admission()
 functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {"tmux", "overlap", "check_tasks", "check_live_transfer"}]
 fake_os = lambda path: SimpleNamespace(path=path, stat=lambda value: SimpleNamespace(st_mode=stat.S_IFDIR | 0o700))
 scope = {"os": fake_os(posixpath), "stat": stat, "re": re, "json": json, "base64": base64,
@@ -319,7 +343,7 @@ def finalizer_case(child_holds_slot):
     fake_subprocess = SimpleNamespace(run=lambda *args, **kwargs: SimpleNamespace(returncode=0))
     def exit_process(status):
         raise SystemExit(status)
-    environment = {"os": fake_os, "stat": stat, "fcntl": fake_fcntl, "subprocess": fake_subprocess,
+    environment = {"os": fake_os, "lock_flags": 7, "stat": stat, "fcntl": fake_fcntl, "subprocess": fake_subprocess,
                    "sys": SimpleNamespace(exit=exit_process), "command": "tar"}
     exec(compile(ast.Module(body=[finalizer], type_ignores=[]), "transfer-finalizer", "exec"), environment)
     try:

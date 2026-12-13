@@ -85,7 +85,8 @@ test("related unknown local association requires both native review pages", asyn
     return { rootIdentity: row.rootIdentity, targets: structuredClone(row.targets) };
   };
   let receive, panel; const posts = [];
-  const vscode = { ViewColumn: { Active: 1 }, window: { createWebviewPanel() {
+  const vscode = { ViewColumn: { Active: 1 }, window: { createWebviewPanel(_kind, _title, _column, options) {
+    assert.equal(options.retainContextWhenHidden, true);
     panel = { webview: { html: "", onDidReceiveMessage(fn) { receive = fn; return { dispose() {} }; },
       async postMessage(value) { posts.push(value); } }, onDidDispose() {}, dispose() {} };
     return panel;
@@ -94,15 +95,60 @@ test("related unknown local association requires both native review pages", asyn
   const nativeRequire = name => { if (name === "node:util") return require(name); throw Error("unexpected require: " + name); };
   const review = vm.runInNewContext("(" + source.slice(start, end) + ")", { vscode, crypto, require: nativeRequire, cleanupFileApi: api,
     cleanupFail, currentApiRequestContext: () => undefined });
-  const request = review({ requests: [{ token: row.token, digest: row.digest, consumerRoot: root }] });
+  const params = { requests: [{ token: row.token, digest: row.digest, consumerRoot: root }] };
+  const cancelled = review(params);
+  await new Promise(resolve => setImmediate(resolve));
+  await receive({ type: "confirm", phase: 1 });
+  assert.equal(row.confirmations, 1);
+  await receive({ type: "cancel" });
+  assert.equal((await cancelled).cancelled, true);
+  assert.equal(row.confirmations, 0);
+  await assert.rejects(api.assertHumanReviewGroup(row), { code: "HUMAN_REVIEW_REQUIRED" });
+  const request = review(params);
   void request.catch(() => {});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(panel.webview.html, /分支关联未核实/);
+  const ui = { confirm: {}, cancel: {}, message: {}, title: {} };
+  const events = {}, outgoing = [];
+  const document = { hidden: false, getElementById: id => ui[id],
+    addEventListener: (name, fn) => { events[name] = fn; } };
+  const window = { addEventListener: (name, fn) => { events[name] = fn; }, scrollTo() {} };
+  const script = panel.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(script, { window, document, acquireVsCodeApi: () => ({ postMessage: value => outgoing.push(value) }) });
+  const previousPosts = posts.length;
+  assert.equal(outgoing.length, 1);
+  assert.equal(outgoing[0].type, "resume");
+  await receive(outgoing.shift());
+  assert.equal(posts.length, previousPosts);
+  assert.equal(row.confirmations, 0);
   await assert.rejects(api.assertHumanReviewGroup(row), { code: "HUMAN_REVIEW_REQUIRED" });
-  await receive({ type: "confirm", phase: 1 });
+  ui.confirm.onclick();
+  assert.equal(ui.confirm.disabled, true);
+  document.hidden = true;
+  events.visibilitychange();
+  assert.equal(outgoing.length, 1);
+  await receive(outgoing.shift());
   assert.equal(posts.at(-1).type, "next"); assert.match(panel.webview.html, /分支关联未核实/); assert.equal(row.confirmations, 1);
+  // The hidden page missed the first reply. Showing it again requests the same page.
+  document.hidden = false;
+  events.visibilitychange();
+  assert.equal(outgoing[0].type, "resume");
+  await receive(outgoing.shift());
+  assert.equal(posts.length, previousPosts + 2);
+  assert.equal(posts.at(-1).type, "next");
+  events.message({ data: posts.at(-1) });
+  assert.equal(ui.confirm.disabled, false);
+  assert.equal(ui.confirm.textContent, "确认永久删除");
+  assert.doesNotMatch(ui.message.textContent, /未核实节点/);
+  document.hidden = true;
+  events.visibilitychange();
+  document.hidden = false;
+  events.visibilitychange();
+  assert.equal(outgoing.length, 0);
+  assert.equal(row.confirmations, 1);
   await assert.rejects(api.assertHumanReviewGroup(row), { code: "HUMAN_REVIEW_REQUIRED" });
-  await receive({ type: "confirm", phase: 2 });
+  ui.confirm.onclick();
+  await receive(outgoing.shift());
   assert.equal((await request).ok, true); assert.equal(row.confirmations, 2);
   await api.assertHumanReviewGroup(row);
   await api.preflightHumanReviewBackend(row);
@@ -350,6 +396,61 @@ test("ordinary local deletion freezes an independent control root", async () => 
   assert.deepEqual(observed.targets, [target]);
   assert.equal(observed.focus, root);
   assert.equal(row.localControlSpec.observed.root, "control");
+});
+
+test("local branch output isolation binds the current workspace, exact destinations and native review", async () => {
+  const path = require("node:path"), root = process.cwd(), batch = "job-" + "b".repeat(48);
+  const relativePath = "work_dirs/sample", absolutePath = path.join(root, relativePath), destination = "clean_dir/" + batch + "/" + relativePath;
+  const { api, row } = fixture(0);
+  Object.assign(row, { node: { kind: "local", root }, rootIdentity: { path: root }, consumerRoot: root, action: "isolate",
+    registryReview: { kind: "branch", roots: [root] }, observationMode: "filesystem", safety: { backgroundIsolatedDelete: 0 },
+    localControlSpec: { focus: root, observed: { root: "control" } }, expiresAt: Date.now() + 60000,
+    targets: [{ type: "directory", absolutePath, relativePath, destination, archiveBatch: batch }] });
+  delete row.authorizationMode;
+  api.getWorkspaceRoot = () => root;
+  delete row.localControlSpec;
+  api.previews.set(row.token, structuredClone(row));
+  api.read = async () => { const value = structuredClone(row); api.ledgerBaselines.set(value, row.observations ? structuredClone(row) : null); return value; };
+  api.save = async value => Object.assign(row, structuredClone(value));
+  const params = { token: row.token, digest: row.digest, consumerRoot: root, phase: 1, confirm: true, exactTargets: [absolutePath], index: 0 };
+  api.inspectLocalControl = async () => ({ root: "control" });
+  const bound = await api.bindLocalBranchControl(params);
+  params.digest = bound.digest;
+  Object.assign(row, api.previews.get(row.token), { observations: [{ state: "pending" }] });
+  let approve = false;
+  api.reviewLocalIsolation = async paths => {
+    assert.deepEqual(paths, [{ source: absolutePath, destination: path.join(root, destination) }]);
+    return approve;
+  };
+  await assert.rejects(api.confirm(params), { code: "HUMAN_REVIEW_REQUIRED" });
+  assert.equal(row.confirmations, 0);
+  approve = true;
+  await api.confirm(params);
+  assert.equal(row.confirmations, 1);
+  const blocked = { code: "BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED" };
+  for (const change of [{ action: "move" }, { action: "restore" }, { localControlSpec: undefined }, { branchRelated: true },
+    { consumerRoot: path.dirname(root) }, { registryReview: { kind: "branch", roots: [root, path.dirname(root)] } },
+    { targets: [{ ...row.targets[0], destination: "clean_dir/unreviewed" }] }]) {
+    assert.throws(() => api.localIsolationBinding({ ...row, ...change }), blocked);
+  }
+  api.getWorkspaceRoot = () => path.dirname(root);
+  await assert.rejects(api.execute(params), blocked);
+  api.getWorkspaceRoot = () => root;
+  row.targets[0].inode = 123;
+  await assert.rejects(api.execute(params), { code: "HUMAN_REVIEW_REQUIRED" });
+  delete row.targets[0].inode;
+  api.prepareLocalControl = async () => ({ path: "control" });
+  api.activity = async () => {};
+  const actions = [];
+  api.transport = async request => {
+    actions.push(request.action);
+    assert.deepEqual(request.controlRootIdentity, { path: "control" });
+    return { ok: true, state: request.action === "managed-observe" ? "pending" : "completed" };
+  };
+  assert.equal((await api.execute(params)).state, "completed");
+  assert.deepEqual(actions, ["managed-observe", "isolate"]);
+  api.localIsolationReviews.clear();
+  await assert.rejects(api.execute(params), { code: "HUMAN_REVIEW_REQUIRED" });
 });
 
 test("branch execution requires confirmed paths, a control root and the live review", async () => {

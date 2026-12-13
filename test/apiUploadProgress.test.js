@@ -72,14 +72,16 @@ test('disconnected read removes its capacity ticket without touching the active 
   release(); await active; assert.equal(pool.active, 0);
 });
 
-test("SSH spawn errors settle uploads even if killing the child throws", async () => {
+function runTestUpload(onSpawn, writeTarEntriesToStream = () => new Promise(() => {})) {
   const uploadStart = source.indexOf("function runLocalTarUpload(");
   const uploadEnd = source.indexOf("function createRemoteExtractCommand(", uploadStart);
   assert.ok(uploadStart >= 0 && uploadEnd > uploadStart);
   let disposed = false, child;
+  const row = { operationId: "upload", operationInstanceId: "instance" };
   const sandbox = {
     Date,
     Promise,
+    path,
     clearTimeout,
     setTimeout,
     crypto: require("node:crypto"),
@@ -87,41 +89,74 @@ test("SSH spawn errors settle uploads even if killing the child throws", async (
     hashUploadPlanChunks: () => ({ algorithm: "sha256", chunks: [] }),
     tarEntryPath: (value) => value,
     remoteResourceServer: () => "worker:22",
-    withFileResourceLease: (_operation, _project, _paths, _server, work) => work(),
+    fileResourceInput: (operation, root, paths) => ({ operation, root, paths }),
+    withFileResourceLeases: (_inputs, work) => work(),
+    currentRemoteTransferGuard: () => ({ command: "test-upload", header: Buffer.alloc(0) }),
+    currentApiRequestContext: () => undefined,
     withTransferCapacity: (_options, work) => work(),
     createTransferController: () => ({ onCancel() {}, dispose() { disposed = true; } }),
     trackTransferResource: () => {},
-    transferContext: { getStore: () => undefined },
-    startRemoteFileProgress: () => ({ child: new EventEmitter(), ready: Promise.resolve(), stop() {} }),
+    transferContext: { getStore: () => ({ operationId: row.operationId, onCancel() {} }) },
+    transferOperationLedger: new Map([[row.operationId, row]]),
+    recordTaskObservation: line => line.startsWith("SIMPLE_TASK_OBSERVATION "),
+    startRemoteFileProgress: () => ({ child: new EventEmitter(), ready: Promise.resolve(), exited: Promise.resolve(), stop() {} }),
     shellQuote: String,
     nextTransferId: () => "test-upload",
     getSshArgs: () => [],
     transferTimeoutMs: () => 200,
-    classifyTransportFailure: (error) => error,
-    appendProcessOutput: () => "",
-    writeTarEntriesToStream: () => new Promise(() => {}),
+    classifySftpFailure: error => error,
+    formatProcessFailure: ({ sshCode }) => "SSH exited " + sshCode,
+    appendProcessOutput: (prev, chunk) => prev + String(chunk),
+    writeTarEntriesToStream,
     spawn: () => {
       child = new EventEmitter();
       child.stdin = new EventEmitter();
+      child.stdin.write = () => true;
       child.stdin.end = () => {};
       child.stderr = new EventEmitter();
       child.kill = () => { throw new Error("kill failed"); };
-      queueMicrotask(() => child.emit("error", new Error("ssh unavailable")));
+      queueMicrotask(() => onSpawn(child));
       return child;
     },
   };
   vm.createContext(sandbox);
   vm.runInContext(`${source.slice(uploadStart, uploadEnd)}\nthis.upload = runLocalTarUpload;`, sandbox);
-  await assert.rejects(sandbox.upload({
+  const upload = sandbox.upload({
     localPath: "C:/project",
     sftp: { remotePath: "/project" },
     uploadPlan: { files: [], fileCount: 0, byteCount: 0 },
     operation: "test",
     timeoutMs: 200,
-  }), /ssh unavailable/);
-  assert.equal(disposed, false);
-  child.emit("close", null, "SIGTERM");
-  assert.equal(disposed, true);
+  });
+  return { upload, get child() { return child; }, get disposed() { return disposed; } };
+}
+
+test("SSH spawn errors settle uploads even if killing the child throws", async () => {
+  const run = runTestUpload(child => child.emit("error", new Error("ssh unavailable")));
+  await assert.rejects(run.upload, /ssh unavailable/);
+  assert.equal(run.disposed, false);
+  run.child.emit("close", null, "SIGTERM");
+  assert.equal(run.disposed, true);
+});
+
+test("a closed upload pipe settles as not started only with its own pre-admission refusal and exit code", async () => {
+  const code = "TRANSFER_TASK_SCOPE_UNKNOWN";
+  for (const [instanceId, exit, admitted, expected] of [
+    ["instance", 65, false, true], ["other", 65, false, false],
+    ["instance", 1, false, false], ["instance", 65, true, false],
+  ]) {
+    const run = runTestUpload(child => {
+      if (admitted) child.stderr.emit("data", Buffer.from("SIMPLE_TASK_OBSERVATION {}\n"));
+      const receipt = JSON.stringify({ operationId: "upload", instanceId, code });
+      child.stderr.emit("data", Buffer.from("SIMPLE_TASK_ADMISSION_REFUSED " + receipt + "\n"));
+      setImmediate(() => child.emit("close", exit));
+    }, async () => { throw Object.assign(new Error("write EOF"), { code: "EOF" }); });
+    await assert.rejects(run.upload, error => {
+      assert.equal(error.apiData?.notStarted === true, expected);
+      if (expected) assert.equal(error.apiData.code, code);
+      return true;
+    });
+  }
 });
 
 test("nested upload retains the original operation's scoped takeover and observation requirements", async () => {

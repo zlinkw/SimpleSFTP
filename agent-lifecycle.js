@@ -12,6 +12,24 @@ function validateAgentRequest(params) {
   if (params.mode !== 'worker_telemetry' || !params.workerId) throw new Error('AGENT_IDENTITY_REQUIRED');
   if (!Number.isInteger(params.port) || params.port < 1 || params.port > 65535) throw new Error('AGENT_BIND_INVALID');
   if (params.tmuxSession && !/^[a-z0-9][a-z0-9._-]{0,127}-agent$/.test(params.tmuxSession) || params.tmuxWindow && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(params.tmuxWindow)) throw new Error('AGENT_TMUX_TARGET_INVALID');
+  if (params.isolatedTmuxSocket !== undefined) {
+    const root = params.projectDir;
+    if (!['inspect','migrate'].includes(params.action) || !params.tmuxSession || !params.tmuxWindow ||
+        typeof params.isolatedTmuxSocket !== 'string' || !params.isolatedTmuxSocket ||
+        path.posix.basename(params.isolatedTmuxSocket) === 'default') throw new Error('AGENT_ISOLATION_INVALID');
+    const host = String(params.host || '').replace(/^\[(::1)\]$/, '$1');
+    if (!(host === '::1' || (require('node:net').isIPv4(host) && host.startsWith('127.')))) throw new Error('AGENT_BIND_INVALID');
+    for (const value of [root, params.isolatedTmuxSocket, params.installDir, params.stateDir, params.workerStateDir]) {
+      if (value === undefined || value === '') continue;
+      if (/[\r\n\0*?]/.test(value) || value.endsWith('/') || path.posix.normalize(value) !== value ||
+          (value !== root && !value.startsWith(root + '/'))) throw new Error('AGENT_PATH_INVALID');
+    }
+    if ([params.isolatedTmuxSocket, params.installDir, params.stateDir, params.workerStateDir].includes(root))
+      throw new Error('AGENT_PATH_INVALID');
+  }
+  if (params.isolatedClosedWindow !== undefined && (!params.isolatedTmuxSocket || !/^[a-f0-9]{64}$/.test(params.migrationDigest || '') ||
+      !params.isolatedClosedWindow || params.isolatedClosedWindow.socket !== params.isolatedTmuxSocket))
+    throw new Error('AGENT_ISOLATION_INVALID');
   if (params.action === 'migrate' && !/^[a-f0-9]{64}$/.test(params.migrationDigest||'')) throw new Error('AGENT_MIGRATION_CONFIRM_REQUIRED');
   if (params.expectedWindow && (!['stop','restart'].includes(params.action) || !/^@[0-9]+$/.test(params.expectedWindow.windowId || '') ||
       !/^[0-9]+$/.test(params.expectedWindow.server || '') || !/^[a-z0-9][a-z0-9._-]{0,127}-agent$/.test(params.expectedWindow.session || '') ||
@@ -23,10 +41,10 @@ function validateAgentRequest(params) {
 function agentPayload(params) {
   validateAgentRequest(params);
   // Fixed allowlist: no caller-supplied program, command, cwd, signal or environment.
-  return Object.fromEntries(['action','projectDir','installDir','stateDir','workerStateDir','mode','workerId','host','port','condaEnv','expectedVersion','files','sessionPrefix','tmuxSession','tmuxWindow','agentToken','migrationDigest','expectedWindow','expectWindowAbsent'].map(key=>[key,params[key]]));
+  return Object.fromEntries(['action','projectDir','installDir','stateDir','workerStateDir','mode','workerId','host','port','condaEnv','expectedVersion','files','sessionPrefix','tmuxSession','tmuxWindow','isolatedTmuxSocket','isolatedClosedWindow','agentToken','migrationDigest','expectedWindow','expectWindowAbsent'].map(key=>[key,params[key]]));
 }
 
-function agentRemoteCommand() {
+function agentRemoteCommand(payload = {}) {
   const code = fs.readFileSync(path.join(__dirname,'agent-lifecycle.py'));
   const packed = zlib.deflateSync(code).toString('base64');
   // A non-interactive ssh shell may not have an initialized PATH, so resolve the
@@ -53,6 +71,14 @@ function agentRemoteCommand() {
   // AGENT_PYTHON_VERSION_UNSUPPORTED (a candidate existed but none was Python 3)
   // and AGENT_PYTHON_NOT_RESOLVED (no candidate at all).
   const bootstrap = 'import base64,zlib;exec(compile(zlib.decompress(base64.b64decode("'+packed+'")),"simple_sftp_agent_lifecycle","exec"))';
+  if (payload.isolatedTmuxSocket !== undefined) {
+    // Disable automatic main dispatch until the loaded Python controller proves it
+    // understands the request. Never run a login profile or write bytecode here.
+    const required = payload.isolatedClosedWindow === undefined ? 'AGENT_ISOLATED_TMUX_PROTOCOL' : 'AGENT_ISOLATED_CLOSED_WINDOW_PROTOCOL';
+    const isolated = '__name__="simple_sftp_agent_lifecycle";' + bootstrap +
+      ';sys.exit(lifecycle_main() if globals().get("' + required + '")==1 else "AGENT_ISOLATION_UNSUPPORTED")';
+    return "exec python3 -I -B -S -c '" + isolated + "'";
+  }
   const probe = "\'import sys; sys.exit(0 if sys.version_info[0]>=3 else 1)\'";
   const loginProbe = "q=$(command -v python3); r=$(command -v python); case \"$q\" in /*) printf \"@@agentpy:%s\" \"$q\";; esac; case \"$r\" in /*) printf \"@@agentpy2:%s\" \"$r\";; esac; printf \"@@agentpath:%s\" \"$PATH\"";
   // A login candidate (for example a pyenv-style shim with an `env` shebang) is

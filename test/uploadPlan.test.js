@@ -60,6 +60,11 @@ test("workspace upload plan excludes ignore rules and nested Git repositories", 
     fs.mkdirSync(path.join(localPath, "nested/repo"), { recursive: true });
     fs.mkdirSync(path.join(localPath, "nested/repo/.git"), { recursive: true });
     fs.writeFileSync(path.join(localPath, "nested/repo/file.py"), "x");
+    for (const name of ["simple_cluster/state/simple-experiment/queues/row.json", "simple_cluster/ui/local_operations.json",
+      "simple_cluster/results/keep.yaml", "src/ui/index.js"]) {
+      fs.mkdirSync(path.dirname(path.join(localPath, name)), { recursive: true });
+      fs.writeFileSync(path.join(localPath, name), "fixture", "utf8");
+    }
 
     const sandbox = createPlanSandbox(localPath);
     sandbox.rootPath = localPath;
@@ -74,10 +79,10 @@ test("workspace upload plan excludes ignore rules and nested Git repositories", 
     ].join("\n"), sandbox);
 
     const plan = sandbox.createPlan(localPath, { ignore: [".git", "node_modules", "comparison_methods/_repos"] });
-    assert.deepEqual(plan.files.map((file) => file.relativePath).join(","), "keep.py");
-    assert.equal(plan.fileCount, 1);
+    assert.deepEqual(plan.files.map((file) => file.relativePath).join(","), "keep.py,simple_cluster/results/keep.yaml,src/ui/index.js");
+    assert.equal(plan.fileCount, 3);
     assert.ok(plan.byteCount > 0);
-    assert.ok(plan.excludedRuleHits >= 2);
+    assert.ok(plan.excludedRuleHits >= 4);
     assert.equal(plan.excludedNestedGitRepos, 1);
     assert.deepEqual([...plan.nestedGitRoots], ["nested/repo"]);
   } finally {
@@ -200,7 +205,7 @@ test("managed state uses simple_cluster and reports legacy directories for manua
 
 test("managed manifest trusts caller-selected data files while retaining path safety", () => {
   const localPath = fs.mkdtempSync(path.join(os.tmpdir(), "simple-sftp-data-manifest-"));
-  const sandbox = { fs, path, vscode: { window: { showWarningMessage() {} } }, toPosixPath: (value) => String(value).replace(/\\/g, "/") };
+  const sandbox = { fs, path, Buffer, vscode: { window: { showWarningMessage() {} } }, toPosixPath: (value) => String(value).replace(/\\/g, "/") };
   vm.createContext(sandbox);
   vm.runInContext([
     source.slice(source.indexOf("function getManagedManifest("), source.indexOf("function getMissingManagedFiles(")),

@@ -36,11 +36,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ResourceOperationLeaseManager = void 0;
 exports.normalizeResourceTarget = normalizeResourceTarget;
 exports.resourceTargetsConflict = resourceTargetsConflict;
+exports.isManagedCodeInventory = isManagedCodeInventory;
 const fs = __importStar(require("fs/promises"));
 const path = __importStar(require("path"));
 const crypto = __importStar(require("crypto"));
 const os = __importStar(require("os"));
 const fs_1 = require("fs");
+const { isDeepStrictEqual } = require("node:util");
 const async_hooks_1 = require("async_hooks");
 const child_process_1 = require("child_process");
 const StateStore_1 = require("./state-store");
@@ -49,6 +51,7 @@ const contextKey = Symbol.for("simple-local.resource-lease-context.v2");
 const globals = globalThis;
 const contexts = globals[contextKey] ||= new async_hooks_1.AsyncLocalStorage();
 const pools = globals[poolKey] ||= new Map();
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ownerProbeScript = `
 $ErrorActionPreference = 'Stop'
 $id = [int]$env:SIMPLE_LEDGER_OWNER_PID
@@ -209,6 +212,39 @@ function allowsTransferConflict(input, lease) {
         item.operationId === owner.operationId && item.instanceId === owner.instanceId));
 }
 
+// Early code-manifest reads missed the readOnly action list. Only this exact
+// pair of read resources can recover that flag, never a broader inventory.
+function isManagedCodeInventory(receipt) {
+    const { origin, recoveryContext, transferScope: scope } = receipt;
+    const params = recoveryContext?.params, source = params?.source, target = origin?.targets?.[0];
+    const root = source?.remotePath, port = Number(source?.port);
+    if (receipt.status !== "outcomeUnknown" || receipt.remoteMutation !== false || receipt.recovery
+        || origin?.method !== "sync.projectInventory" || recoveryContext?.method !== origin.method
+        || !Array.isArray(receipt.resourceLeaseKeys) || receipt.resourceLeaseKeys.length !== 1
+        || !origin.consumerRoot || origin.consumerRoot !== params?.consumerRoot || !path.win32.isAbsolute(origin.consumerRoot)
+        || !Array.isArray(origin.targets) || origin.targets.length !== 1
+        || !source?.id || source.id !== target?.id || !source.host || source.host !== target.host
+        || !target.username || (source.username ?? source.user) !== target.username
+        || (source.user !== undefined && source.user !== target.username)
+        || !Number.isInteger(port) || port < 1 || port > 65535 || port !== Number(target.port)
+        || !root || root !== target.remotePath || !path.posix.isAbsolute(root) || root === "/" || path.posix.normalize(root) !== root
+        || source.projectBoundTarget !== target.projectBoundTarget || !isDeepStrictEqual(source.sshBinding, target.sshBinding)
+        || (source.projectBoundTarget === true ? !source.sshBinding || source.taskObservationRoot !== root
+            : source.sshBinding || params.projectBinding || source.taskObservationRoot)
+        || typeof scope?.readOnly !== "boolean") return false;
+    const server = String(source.sshBinding?.hostname || source.host).toLowerCase() + ":" + port;
+    const resources = ["simple_cluster", "zlk_cluster"].map(dir => ({
+        server, path: root + "/" + dir + "/code_sync_manifest.json", access: "read",
+    }));
+    return isDeepStrictEqual(scope, { stage: ["file-operation", root, receipt.operationId], resources, readOnly: scope.readOnly });
+}
+
+async function writePendingTransferRelease(file, row) {
+    const text = JSON.stringify({ ...row, leases: [] });
+    await (0, StateStore_1.atomicWriteText)(file + ".ownership", text);
+    await (0, StateStore_1.atomicWriteText)(file, text);
+}
+
 class ResourceOperationLeaseManager {
     options;
     leasePath;
@@ -288,7 +324,7 @@ class ResourceOperationLeaseManager {
             catch { /* Contested, damaged or unknown records are never reclaimed. */ }
         }
     }
-    async readRegistry(file) {
+    async readRegistry(file, withSnapshot = false) {
         const handle = await fs.open(file, fs_1.constants.O_RDONLY | (fs_1.constants.O_NOFOLLOW || 0));
         try {
             const before = await handle.stat();
@@ -311,7 +347,7 @@ class ResourceOperationLeaseManager {
             const row = JSON.parse(bytes.toString("utf8"));
             if (row.schemaVersion !== 2 || !Array.isArray(row.leases) || !row.windowId || row.leases.some((lease) => !Array.isArray(lease.resources) || !lease.resources.length))
                 throw new Error("资源锁记录损坏。");
-            return row;
+            return withSnapshot ? { row, bytes, stat: after } : row;
         }
         finally {
             await handle.close();
@@ -545,7 +581,171 @@ class ResourceOperationLeaseManager {
     validPendingTransferKey(operationId, key) {
         const prefix = "transfer:" + String(operationId || "") + ":";
         return Boolean(operationId && typeof key === "string" && key.startsWith(prefix)
-            && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key.slice(prefix.length)));
+            && uuidV4.test(key.slice(prefix.length)));
+    }
+    // Only the original ledger can bind a transfer UUID to its request. This
+    // proves release of that reservation, not process exit or transfer success.
+    async assertPendingTransferReleased(key, receipt) {
+        await this.readPendingTransferPair(key, receipt, false);
+        return true;
+    }
+    async readPendingTransferPair(key, receipt, acceptReservation, checkUnregistered = false) {
+        if (typeof receipt?.operationId !== "string" || !this.validPendingTransferKey(receipt.operationId, key)
+            || !Array.isArray(receipt.resourceLeaseKeys)
+            || receipt.resourceLeaseKeys.length !== 1 || receipt.resourceLeaseKeys[0] !== key)
+            throw new Error("传输资源登记与原操作不匹配。");
+        const instance = /^([1-9][0-9]{0,9}):(.+)$/.exec(receipt.operationInstanceId);
+        const pid = Number(instance?.[1]), instanceStart = Date.parse(instance?.[2]), started = Date.parse(receipt.startedAt);
+        if (typeof receipt.operationInstanceId !== "string" || !Number.isFinite(instanceStart) || !Number.isFinite(started) || started < instanceStart
+            || new Date(instanceStart).toISOString() !== instance[2] || new Date(started).toISOString() !== receipt.startedAt)
+            throw new Error("原传输实例或启动时间无法核实。");
+        const file = path.join(this.directory, crypto.createHash("sha256").update("cleanup:" + key).digest("hex") + ".json");
+        const slots = [file, file + ".ownership"];
+        const checkDrafts = async () => {
+            for (const slot of slots) {
+                try { await fs.lstat(slot + ".writing"); }
+                catch (error) { if (error.code === "ENOENT") continue; throw error; }
+                throw new Error("传输资源登记存在未完成的写入。");
+            }
+        };
+        const directory = await fs.lstat(this.directory);
+        if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("传输资源登记目录无效。");
+        await checkDrafts();
+        if (checkUnregistered) {
+            // The old inventory persisted its proposed key before admission.
+            // Absence of both slots is distinct from a committed release.
+            const state = await Promise.all(slots.map(slot => fs.lstat(slot).catch(error => {
+                if (error.code !== "ENOENT") throw error;
+                return null;
+            })));
+            if (state.every(stat => stat === null)) {
+                await checkDrafts();
+                const current = await fs.lstat(this.directory);
+                if (directory.dev !== current.dev || directory.ino !== current.ino || current.isSymbolicLink())
+                    throw new Error("传输资源登记目录核实期间发生变化。");
+                return { file, row: null };
+            }
+            if (state.some(stat => stat === null)) throw new Error("原清单读取登记缺少副本，保留原范围。");
+        }
+        const copies = await Promise.all(slots.map(slot => this.readRegistry(slot, true)));
+        const { windowId } = copies[0].row, prefix = os.hostname() + ":" + pid + ":";
+        if (typeof windowId !== "string" || !windowId.startsWith(prefix) || !uuidV4.test(windowId.slice(prefix.length)))
+            throw new Error("原传输资源持有窗口无法核实。");
+        // Reservation always writes a nonempty lease. Release commits the
+        // empty ownership slot first, then the main slot. Never use fallback.
+        const expected = Buffer.from(JSON.stringify({ schemaVersion: 2, windowId, processId: pid,
+            pendingCleanupKey: key, ticket: 0, choosing: false, admissionExpiresAt: 0,
+            leases: acceptReservation ? copies[0].row.leases : [] }), "utf8");
+        for (const [index, { bytes, stat }] of copies.entries()) {
+            if (!bytes.equals(expected) || stat.mtimeMs < started)
+                throw new Error("原传输资源登记缺少一致的释放记录。");
+            const current = await fs.lstat(slots[index]);
+            if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.dev !== stat.dev
+                || current.ino !== stat.ino || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs)
+                throw new Error("传输资源登记核实期间发生变化。");
+        }
+        await checkDrafts();
+        const currentDirectory = await fs.lstat(this.directory);
+        if (!currentDirectory.isDirectory() || currentDirectory.isSymbolicLink()
+            || currentDirectory.dev !== directory.dev || currentDirectory.ino !== directory.ino)
+            throw new Error("传输资源登记目录核实期间发生变化。");
+        return { file, row: copies[0].row, started, earliestWrite: Math.min(...copies.map(copy => copy.stat.mtimeMs)) };
+    }
+    async settleExitedInventory(key, receipt, assertExited, assertKeyAvailable) {
+        // Process inspection must not hold up unrelated registry admissions.
+        if (await assertExited() === false) throw new Error("未证实原清单读取已退出。");
+        return this.admission(async rows => {
+            const origin = receipt.origin, scope = receipt.transferScope;
+            const target = origin?.targets?.[0], project = target?.remotePath, port = Number(target?.port);
+            // Older queued inventories could inherit an already settled upload's
+            // operation ID. Its write scope is never the read reservation.
+            const inherited = origin?.method === "upload.files" && receipt.status === "settled"
+                && receipt.remoteMutation === true && !receipt.recovery;
+            const source = receipt.recoveryContext?.params?.source;
+            const remoteOnly = origin?.consumerRoot === undefined && !origin?.localPath
+                && receipt.recoveryContext?.method === "sync.projectInventory" && source && !receipt.recoveryContext.params.localPath
+                && receipt.recoveryContext.params.consumerRoot === undefined && !receipt.recoveryContext.params.projectBinding
+                && source?.projectBoundTarget === true && target?.projectBoundTarget === true
+                && source.taskObservationRoot === project && source.remotePath === project && source.id === target.id
+                && source.host === target.host && (source.username || source.user) === target.username && Number(source.port) === port
+                && !!target.sshBinding && isDeepStrictEqual(target.sshBinding, source.sshBinding);
+            const discover = key === undefined && remoteOnly && Array.isArray(receipt.resourceLeaseKeys) && !receipt.resourceLeaseKeys.length;
+            const recheck = discover && receipt.status === "settled" && receipt.recovery?.kind === "verified-read-transfer-exit"
+                && receipt.recovery.originalOutcome === "outcomeUnknown" && isDeepStrictEqual(receipt.recovery.proofs, []);
+            const managedCode = isManagedCodeInventory(receipt);
+            if ((!inherited && ((!recheck && receipt.status !== "outcomeUnknown") || receipt.remoteMutation !== false
+                    || origin?.method !== "sync.projectInventory" || (scope?.readOnly !== true && !managedCode)
+                    || !isDeepStrictEqual(scope.stage, ["file-operation", project, receipt.operationId])))
+                || !Array.isArray(origin.targets) || origin.targets.length !== 1
+                || (!remoteOnly && (!origin.consumerRoot || !path.win32.isAbsolute(origin.consumerRoot)))
+                || (origin.localPath && normalizedPath(origin.localPath) !== normalizedPath(origin.consumerRoot))
+                || !target?.id || !target.host || !Number.isInteger(port) || port < 1 || port > 65535
+                || !project || !path.posix.isAbsolute(project) || project === "/" || normalizedPath(project) !== project
+                || !Array.isArray(scope?.resources) || !scope.resources.length)
+                throw new Error("原项目清单读取身份不匹配。");
+            // A crash can leave a committed reservation without its pointer in
+            // the transfer ledger. Only consider a unique exact operation UUID.
+            const owners = rows.flatMap(other => other.leases.filter(item => this.validPendingTransferKey(receipt.operationId, item.leaseId)));
+            if (discover) {
+                if (!owners.length) return "no-key";
+                if (owners.length !== 1 || owners[0].pendingTransfer !== true || assertKeyAvailable(owners[0].leaseId) !== true)
+                    throw new Error("读取登记不能唯一绑定到原请求。");
+                key = owners[0].leaseId;
+            }
+            if (owners.some(item => item.leaseId !== key) || owners.length > 1)
+                throw new Error("传输资源登记身份不匹配。");
+            const binding = discover ? { ...receipt, resourceLeaseKeys: [key] } : receipt;
+            const { file, row, started, earliestWrite } = await this.readPendingTransferPair(key, binding, true, remoteOnly && !discover);
+            if (rows.filter(other => other.pendingCleanupKey === key).length !== (row ? 1 : 0))
+                throw new Error("传输资源登记身份不匹配。");
+            const lease = row?.leases[0];
+            const server = String(target.sshBinding?.hostname || target.host).toLowerCase() + ":" + port;
+            // Older inventory reservations predate endpointResolved. For one
+            // endpoint that marker must be consistent across the entire list.
+            const resolved = target.sshBinding && lease?.resources[0]?.endpointResolved === true;
+            const exactTarget = p => p && normalizedPath(p) === p && within(project, p);
+            let reads = scope.resources;
+            if (inherited) {
+                const settled = Date.parse(receipt.settledAt);
+                if (!lease || !target.username || !require("node:net").isIP(target.host) || target.sshBinding
+                    || !Number.isFinite(settled) || settled < started || settled >= Date.parse(lease.heartbeatAt)
+                    || !lease.resources?.length || !scope.resources.every(file => exactTarget(file.path) && file.path !== project
+                        && isDeepStrictEqual(file, { server, path: file.path })))
+                    throw new Error("无法核对上传结束后独立登记的清单读取。");
+                const files = [...new Set(scope.resources.map(file => path.posix.relative(project, file.path)))].sort();
+                const batch = "upload-files:" + crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex");
+                if (!isDeepStrictEqual(scope.stage, [server, project, batch]) || scope.readOnly
+                    || lease.resources.some(read => !exactTarget(read.target)
+                        || scope.resources.some(file => within(read.target, file.path) || within(file.path, read.target))))
+                    throw new Error("上传与后续读取范围无法区分。");
+                reads = lease.resources.map(read => ({ server: read.server, path: read.target, access: read.access }));
+            }
+            const resources = reads.map(resource => {
+                const filePath = resource?.path;
+                if (!exactTarget(filePath)
+                    || !isDeepStrictEqual(resource, { server, path: filePath, access: "read" }))
+                    throw new Error("原清单读取范围与服务器不匹配。");
+                return { server, project, target: filePath, access: "read", ...(resolved ? { endpointResolved: true } : {}) };
+            });
+            if (!row) return "no-registration";
+            if (!lease && !owners.length) return true;
+            if (!lease || owners.length !== 1 || !isDeepStrictEqual(owners[0], lease))
+                throw new Error("读取登记在核实期间发生变化。");
+            const heartbeat = Date.parse(lease.heartbeatAt);
+            if (row.leases.length !== 1 || row.windowId === this.windowId || !Number.isFinite(heartbeat)
+                || new Date(heartbeat).toISOString() !== lease.heartbeatAt || heartbeat < started || heartbeat > Math.ceil(earliestWrite))
+                throw new Error("原项目清单读取身份或登记时间不匹配。");
+            const actionType = managedCode && (!scope.readOnly || !source.projectBoundTarget || lease.actionType === "读取代码同步清单")
+                ? "读取代码同步清单" : "读取项目清单";
+            if (!isDeepStrictEqual(lease, { pluginId: "simple-local.simple-sftp", workspaceUri: "file://" + project,
+                hostProjectPath: project, actionType, actionLabel: actionType, resources,
+                ...(!remoteOnly ? { consumerRoot: origin.consumerRoot } : {}), leaseId: key, resourceFile: file, pendingTransfer: true,
+                windowId: row.windowId, processId: row.processId, heartbeatAt: lease.heartbeatAt, expiresAt: "9999-12-31T23:59:59.999Z" }))
+                throw new Error("原清单读取登记与目标范围不匹配。");
+            await writePendingTransferRelease(file, row);
+            await this.assertPendingTransferReleased(key, binding);
+            return discover ? { releasedReadKey: key } : true;
+        });
     }
     async resolvePendingTransfer(key, operationId) {
         if (!this.validPendingTransferKey(operationId, key)) throw new Error("传输资源登记身份不匹配。");
@@ -558,10 +758,7 @@ class ResourceOperationLeaseManager {
                 lease.leaseId !== key || lease.pendingTransfer !== true || lease.pendingCleanup === true))
                 throw new Error("传输资源登记类型或身份不匹配。");
             if (!row.leases.length) return;
-            row.leases = [];
-            const text = JSON.stringify(row);
-            await (0, StateStore_1.atomicWriteText)(file + ".ownership", text);
-            await (0, StateStore_1.atomicWriteText)(file, text);
+            await writePendingTransferRelease(file, row);
         });
     }
     async acquire(input) {

@@ -136,4 +136,7 @@ test('file uploads reject duplicate destinations before starting and retain dire
  const listed=await methods['transfers.list']();assert.equal(listed.operations[0].origin.id,'w2');
  await box.uploadFiles({...good,server:{host:'worker',username:'bob',remotePath:'/b'}});assert.equal(state.origins.at(-1).id,undefined);
  await methods['upload.files'](good);assert.equal(state.fileUploads,3);assert.equal(state.origins.at(-1).targets[0].id,'w2');
+ assert.equal(state.origins.at(-1).resolvedUploadTarget,true);
+ assert.equal(state.origins.at(-1).targets[0].username,'bob');
+ assert.equal(state.origins.at(-1).targets[0].port,22);
 });

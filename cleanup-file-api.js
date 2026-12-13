@@ -75,6 +75,14 @@ const isolatedExitKnown = (lifecycle, node) => lifecycle?.executorFailure ? fail
     : lifecycle?.notStarted === true || lifecycle?.executorExitCode === 0
       || lifecycle?.receipt?.operationId === lifecycle?.operationId && lifecycle?.receipt?.phase === "completed"
         && lifecycle.receipt.action === "delete-fast" && lifecycle.receipt.exitCode === 0;
+// A delayed settlement of a previous review must never release a new review's reservation.
+// Existing ledgers used one maintenance key per isolation token.
+const isolatedReservationKey = (token, lifecycle) => token + ":maintenance"
+  + (lifecycle?.reservationByReview === true ? ":" + lifecycle.parentCleanupToken : "");
+const isolatedReviewFailed = (row, lifecycle) => Boolean(row.operationId && lifecycle?.operationId === row.operationId
+  && lifecycle.parentCleanupToken && isolatedExitKnown(lifecycle, row.node)
+  && (lifecycle.phase === "failed" && (lifecycle.error?.notStarted === true || lifecycle.error?.mutationStarted === false)
+      || lifecycle.phase === "unknown" && lifecycle.executorStopped === true));
 // The only remote deletion chain runs a content-addressed engine program that
 // was pinned into the protected managed program area; requests never carry a
 // copy of the source through argv. Commands stay far below the Windows argv
@@ -142,6 +150,12 @@ const RUNTIME_PREPARE_BOOTSTRAP = [
   "root=req.get('root')",
   "if not isinstance(root,str) or not os.path.isabs(root) or chr(0) in root or '..' in root.replace(chr(92),'/').split('/'):out('UNSAFE_ROOT')",
   "anchor=req.get('controlAnchor')",
+  "isolated=os.environ.get('SIMPLE_EXPERIMENT_ISOLATED_PROJECT')",
+  "if isolated is not None:",
+  "    if not os.path.isabs(isolated) or isolated=='/' or os.path.realpath(isolated)!=isolated:out('CLEANUP_ISOLATED_PROJECT_INVALID')",
+  "    if anchor is None:",
+  "        if root!=isolated:out('CLEANUP_ISOLATED_PROJECT_INVALID')",
+  "    elif not isinstance(anchor,dict) or not isinstance(anchor.get('path'),str) or not (anchor['path']==isolated or anchor['path'].startswith(isolated+'/')) or not root.startswith(isolated+'/'):out('CONTROL_ROOT_INVALID')",
   "if anchor is not None:",
   "    if not isinstance(anchor,dict) or not isinstance(anchor.get('path'),str) or not os.path.isabs(anchor['path']) or os.path.normpath(anchor['path'])!=anchor['path'] or os.path.normpath(root)!=root or not (root==anchor['path'] or root.startswith(anchor['path'].rstrip('/')+'/')):out('CONTROL_ROOT_INVALID')",
   "    for capability in ('O_RDONLY','O_NOFOLLOW','O_DIRECTORY'):",
@@ -498,7 +512,7 @@ class CleanupFileApi {
    * must not be split into per-project instances. storageRoot is the
    * LEGACY global folder, kept ONLY as the read-only byte source for exact digest-verified
    * imports; every new record lives under the consuming project's managed tree. */
-  constructor({ storageRoot, transport, activity, lease, ledgerLease, reservePending, resolvePending, observePendingLocalCleanups, inspectPendingCleanupKeys, prepareControl, inspectControl, inspectLocalControl, prepareLocalControl, classifyBranchCleanup, inspectBranchPeers, logExecutionFailure, verifyRecoverySshBinding, resolveRecoverySshBinding }) {
+  constructor({ storageRoot, transport, activity, lease, ledgerLease, reservePending, resolvePending, observePendingLocalCleanups, inspectPendingCleanupKeys, prepareControl, inspectControl, inspectLocalControl, prepareLocalControl, classifyBranchCleanup, inspectBranchPeers, logExecutionFailure, verifyRecoverySshBinding, resolveRecoverySshBinding, getWorkspaceRoot, reviewLocalIsolation }) {
     if (Boolean(reservePending) !== Boolean(resolvePending)) throw Error("清理目标预约与结算必须同时配置。");
     this.storageRoot = storageRoot; this.transport = transport; this.activity = activity; this.lease = lease;
     this.ledgerLease = ledgerLease;
@@ -510,6 +524,9 @@ class CleanupFileApi {
     this.inspectControl = inspectControl;
     this.inspectLocalControl = inspectLocalControl;
     this.prepareLocalControl = prepareLocalControl;
+    this.getWorkspaceRoot = getWorkspaceRoot;
+    this.reviewLocalIsolation = reviewLocalIsolation;
+    this.localIsolationReviews = new Map();
     this.classifyBranchCleanup = classifyBranchCleanup;
     this.inspectBranchPeers = inspectBranchPeers;
     this.logExecutionFailure = logExecutionFailure;
@@ -729,6 +746,7 @@ class CleanupFileApi {
     } finally { await handle.release(); }
     if (isFastDeleteRow(row) && row.finalized === true || row.isolatedFinalized === true || row.isolationParentsCompleted === true) {
       this.previews.delete(row.token);
+      this.localIsolationReviews.delete(row.token);
       if (row.isolationParentsCompleted === true && terminalSnapshotToken) this.previews.delete(terminalSnapshotToken);
     }
     else this.previews.set(row.token, copy(row));
@@ -805,6 +823,7 @@ class CleanupFileApi {
           isolatedFinalized: true, isolatedDelete: { phase: "completed", operationId: fresh.isolatedDelete.operationId,
             verifiedBy: fresh.isolatedDelete.verifiedBy, ...(fresh.isolatedDelete.parentCleanupToken
               ? { parentCleanupToken: fresh.isolatedDelete.parentCleanupToken } : {}),
+            ...(expectedLifecycle?.reservationByReview ? { reservationByReview: true } : {}),
             ...(fresh.isolatedDelete.notStarted === true ? { notStarted: true } : {}),
             ...(Number.isInteger(fresh.isolatedDelete.executorExitCode) ? { executorExitCode: fresh.isolatedDelete.executorExitCode } : {}),
             ...(fresh.isolatedDelete.priorFailures?.length ? { priorFailures: copy(fresh.isolatedDelete.priorFailures) } : {}),
@@ -824,7 +843,10 @@ class CleanupFileApi {
       if (parent?.artifactSnapshotToken && this.hasLiveHumanReview(parent)) liveSnapshots.add(parent.artifactSnapshotToken);
     }
     for (const [token, preview] of this.previews) if (Date.now() > preview.expiresAt
-        && !this.hasLiveHumanReview(preview) && !liveSnapshots.has(token)) this.previews.delete(token);
+        && !this.hasLiveHumanReview(preview) && !liveSnapshots.has(token)) {
+      this.previews.delete(token);
+      this.localIsolationReviews.delete(token);
+    }
     if (this.previews.size >= 4096) fail("CLEANUP_PREVIEW_CAPACITY_EXCEEDED");
     const { node, action = "move", targets } = params;
     if (params.authorizationMode !== undefined && params.authorizationMode !== "confirmed_paths") fail("INVALID_AUTHORIZATION_MODE");
@@ -1189,6 +1211,9 @@ class CleanupFileApi {
       if (latest.digest !== row.digest || latest.confirmations !== 0 || this.ledgerBaselines.get(latest) !== null)
         fail("CLEANUP_LEDGER_CHANGED", "该预览已开始审核，请重新预览。");
       this.previews.set(frozen.token, copy(frozen));
+      if (frozen.action === "isolate" && !frozen.branchRelated && frozen.registryReview?.kind === "branch") {
+        this.localIsolationReviews.set(frozen.token, { binding: this.localIsolationBinding(frozen), approved: false });
+      }
       return { ok: true, token: frozen.token, digest: frozen.digest, control: copy(observed), safety: copy(frozen.safety) };
   }
   localCleanupExecutors(node, relativePath, excludeBusyToken) {
@@ -1630,7 +1655,7 @@ class CleanupFileApi {
       return proof;
     }
     return this.checkedForRow(row, { node: row.node, root: row.node.root, rootIdentity: row.rootIdentity, target: row.targets[index],
-      action: "check", deleted: row.action === "delete", receiptCompleted: row.states[index] === "completed",
+      action: "check", settledAction: row.action, deleted: row.action === "delete", receiptCompleted: row.states[index] === "completed",
       ...(row.controlRootIdentity ? { controlRootIdentity: row.controlRootIdentity } : {}) });
   }
   async previewIsolationParents(params) {
@@ -1967,7 +1992,27 @@ class CleanupFileApi {
         fail("CLEANUP_TARGET_CHANGED", "目标绑定或受保护路径已变化，请重新预览。");
     } else if (hash(current) !== hash(row.registryReview)) fail("CLEANUP_TARGET_CHANGED", "分支登记或目标归属已变化，请重新预览。");
   }
-  async confirm(params, humanReview = false, recheck = false, preparedControl = undefined) {
+  localIsolationBinding(row) {
+    const review = row.registryReview;
+    if (row.action === "delete" || !(review?.kind === "branch" || review?.related || row.branchRootReadOnly
+        || row.branchWorktreeBinding || row.branchRelated)) return;
+    const workspace = this.getWorkspaceRoot?.();
+    const same = value => workspace && path.isAbsolute(workspace) && typeof value === "string"
+      && path.isAbsolute(value) && path.relative(workspace, value) === "";
+    if (row.action !== "isolate" || row.node.kind !== "local" || row.observationMode !== "filesystem"
+        || row.branchRelated || row.branchRootReadOnly || row.branchWorktreeBinding || row.stagedJournal
+        || review?.kind !== "branch" || review.roots?.length !== 1 || !same(review.roots[0])
+        || review.protectedAncestors?.length || review.protectedCommonDirs?.length || review.presentOtherRoots?.length
+        || !same(row.consumerRoot) || !same(row.node.root) || !same(row.rootIdentity?.path)
+        || !same(row.localControlSpec?.focus) || !row.localControlSpec.observed || row.safety?.backgroundIsolatedDelete !== 0
+        || !row.targets.every(t => /^(?:work_dirs?|tmp\/result)\/[^/]/.test(t.relativePath)
+          && !t.relativePath.split("/").some(part => !part || part === "." || part === ".." || part.includes("\\"))
+          && /^job-[a-f0-9]{48}$/.test(t.archiveBatch) && t.destination === "clean_dir/" + t.archiveBatch + "/" + t.relativePath
+          && path.relative(row.node.root, t.absolutePath) === t.relativePath.split("/").join(path.sep)))
+      fail("BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED", "仅支持在当前已绑定控制根的分支工作区审核隔离本机任务输出，未处理目标。");
+    return JSON.stringify([row.digest, row.operationId, row.node, row.rootIdentity, row.localControlSpec, review, row.targets]);
+  }
+  async confirm(params, humanReview = false, recheck = false, preparedControl = undefined, nativeReviewId) {
     const row = await this.read(params.token, params.consumerRoot, typeof params.digest === "string" ? params.digest : undefined);
     if (row.reviewInvalidated) fail("PREVIEW_CHANGED", "原审核已失效，请重新预览并确认。");
     try {
@@ -1980,6 +2025,18 @@ class CleanupFileApi {
     if (params.confirm !== true || params.digest !== row.digest || hash(params.exactTargets) !== hash(exact)) fail("CONFIRM_REQUIRED");
     if (recheck ? !humanReview || row.action !== "delete" || row.confirmations !== 2 || params.phase !== 2
       : params.phase !== row.confirmations + 1 || params.phase > (row.action === "delete" ? 2 : 1)) fail("CONFIRM_REQUIRED");
+    const isolation = this.localIsolationBinding(row);
+    if (isolation) {
+      // Status can persist observations before confirmation. Bind only to the
+      // live preview's paths, identities and control, never to ledger absence.
+      if (this.localIsolationReviews.get(row.token)?.binding !== isolation)
+        fail("PREVIEW_CHANGED", "请在当前工作区重新预览本机隔离路径。");
+      const paths = row.targets.filter(t => !t.missing).map(t => ({ source: t.absolutePath, destination: path.join(row.node.root, t.destination) }));
+      if (!paths.length || await this.reviewLocalIsolation?.(paths) !== true)
+        fail("HUMAN_REVIEW_REQUIRED", "本机分支输出隔离未获本人确认。");
+      if (Date.now() > row.expiresAt) fail("PREVIEW_EXPIRED");
+      this.localIsolationBinding(row);
+    }
     let currentPeerEvidence;
     if ((row.controlSpec || row.branchRelated || row.humanReviewRequired || humanReview && isFastDeleteRow(row)) && row.action === "delete" || row.branchRootReadOnly || row.branchWorktreeBinding) {
       if (row.humanReviewRequired && !isFastDeleteRow(row)) fail("HUMAN_REVIEW_REQUIRED", "请用确认路径模式重新预览。");
@@ -2045,7 +2102,15 @@ class CleanupFileApi {
     }
     // The inspection above can outlive a project configuration change.
     await this.assertRegistryReview(row);
-    if (!recheck) { row.confirmations = params.phase; await this.save(row); }
+    if (!recheck) {
+      if (nativeReviewId) {
+        if (params.phase === 2 && row.pendingReviewId !== nativeReviewId) fail("HUMAN_REVIEW_IDENTITY_UNVERIFIED");
+        row.pendingReviewId = nativeReviewId;
+      }
+      row.confirmations = params.phase;
+      await this.save(row);
+      if (isolation) this.localIsolationReviews.set(row.token, { binding: isolation, approved: true });
+    }
     return { ok: true, token: row.token, digest: row.digest, confirmations: row.confirmations,
       ...(currentPeerEvidence?.aliases ? { aliases: copy(currentPeerEvidence.aliases) } : {}) };
     } catch (error) {
@@ -2072,6 +2137,8 @@ class CleanupFileApi {
     for (const item of group) await this.withLedgerWrite(item.token, async () => {
       const row = await this.read(item.token, item.consumerRoot, item.digest);
       if (row.digest !== item.digest || row.confirmations !== 2 || row.reviewInvalidated) fail("CONFIRM_REQUIRED");
+      if (row.pendingReviewId && row.pendingReviewId !== reviewId) fail("HUMAN_REVIEW_IDENTITY_UNVERIFIED");
+      delete row.pendingReviewId;
       row.humanReviewGroup = { id: reviewId, members: copy(group) };
       await this.save(row, { skipFailureLog: true });
     });
@@ -2095,6 +2162,18 @@ class CleanupFileApi {
     await this.assertRegistryReview(row);
     await this.assertHumanReviewGroup(row);
     return { ok: true, token: row.token, digest: row.digest, aliases: copy(peers.aliases || []) };
+  }
+  async discardUnfinishedReview(requests, reviewId) {
+    this.invalidateHumanReview(reviewId);
+    for (const item of requests) await this.withLedgerWrite(item.token, async () => {
+      const row = await this.read(item.token, item.consumerRoot, item.digest);
+      if (row.pendingReviewId !== reviewId && row.humanReviewGroup?.id !== reviewId || row.finalized || row.batchExecuting) return;
+      if (row.humanReviewGroup && row.humanReviewGroup.id !== reviewId) return;
+      delete row.pendingReviewId;
+      delete row.humanReviewGroup;
+      row.confirmations = 0;
+      await this.save(row);
+    });
   }
   invalidateHumanReview(reviewId) { this.humanReviews.delete(reviewId); }
   invalidateStaleHumanReviews() {
@@ -2274,10 +2353,10 @@ class CleanupFileApi {
     if (row.action === "delete" && (row.targets || []).some(target => !target.missing)
         && (row.node.kind === "local" ? !row.localControlSpec : !row.controlSpec))
       fail("CONTROL_ROOT_UNVERIFIED", "缺少本节点的独立控制根，未发送清理请求。");
-    const branchScoped = row.registryReview?.kind === "branch" || row.registryReview?.related === true
-      || row.branchRootReadOnly || row.branchWorktreeBinding || row.branchRelated;
-    if (branchScoped && row.action !== "delete")
-      fail("BRANCH_CLEANUP_CONTROL_ROOT_REQUIRED", "分支移走或恢复尚未开放；未处理目标。");
+    const isolation = this.localIsolationBinding(row);
+    const reviewed = this.localIsolationReviews.get(row.token);
+    if (isolation && (!reviewed?.approved || reviewed.binding !== isolation || Date.now() > row.expiresAt))
+      fail("HUMAN_REVIEW_REQUIRED", "请重新审核当前分支的本机输出隔离。");
     if (row.action === "delete") {
       if (!isFastDeleteRow(row)) fail("HUMAN_REVIEW_REQUIRED", "请用确认路径模式重新预览。");
       try { await this.assertHumanReviewGroup(row); }
@@ -2552,6 +2631,7 @@ class CleanupFileApi {
       }
       try {
         await this.assertRegistryReview(row);
+        if (isolation && this.localIsolationBinding(row) !== isolation) fail("CLEANUP_INPUT_CHANGED");
         if (row.action === "delete" && (row.humanReviewRequired || row.branchRootReadOnly || row.branchWorktreeBinding || row.branchRelated || row.controlSpec || row.localControlSpec))
           await this.assertHumanReviewGroup(row);
       } catch (error) { await this.resolvePending?.(key); throw error; }
@@ -2777,6 +2857,9 @@ class CleanupFileApi {
   }
   async status(params) {
     const row = await this.read(params.token, params.consumerRoot, typeof params.backendDigest === "string" ? params.backendDigest : undefined);
+    if (params.settleIsolatedDelete === true && params.parentCleanupToken !== undefined
+        && (!params.parentCleanupToken || params.parentCleanupToken !== row.isolatedDelete?.parentCleanupToken
+          || !row.operationId || row.operationId !== row.isolatedDelete.operationId)) fail("HUMAN_REVIEW_IDENTITY_UNVERIFIED");
     const originalBinding = row.node?.sshBinding || row.recoverySshBinding;
     if (row.node?.kind === "remote" && !originalBinding && (isFastDeleteRow(row) && row.batchExecuting
         || ["accepted", "executing", "unknown"].includes(row.isolatedDelete?.phase)
@@ -2798,12 +2881,13 @@ class CleanupFileApi {
       if (this.busy.has(row.token)) return { ...row, statusQueryError: "CLEANUP_SETTLEMENT_IN_PROGRESS", settlementPending: true };
       if (!row.operationId || row.isolatedDelete?.phase !== "completed" || row.isolatedDelete.operationId !== row.operationId
           || row.isolatedDelete.verifiedBy !== "active_absence" || !isolatedExitKnown(row.isolatedDelete, row.node)) return { ...row, statusQueryError: "CLEANUP_NOT_VERIFIED" };
-      try { await this.resolvePending?.(row.token + ":maintenance"); }
+      try { await this.resolvePending?.(isolatedReservationKey(row.token, row.isolatedDelete)); }
       catch (error) { return { ...row, statusQueryError: String(error?.code || error?.message || error) }; }
       return row.isolatedDelete?.executorFailure ? { ...row, executorFailure: row.isolatedDelete.executorFailure } : row;
     }
     if (params.settleIsolatedDelete === true) {
       const lifecycle = row.isolatedDelete;
+      const refused = lifecycle?.phase === "failed" && isolatedReviewFailed(row, lifecycle);
       const stopped = lifecycle?.phase === "unknown" && (lifecycle.executorStopped === true || lifecycle.error?.notStarted === true)
         && isolatedExitKnown(lifecycle, row.node);
       const receipt = lifecycle?.receipt;
@@ -2811,11 +2895,25 @@ class CleanupFileApi {
         || receipt?.operationId === row.operationId && receipt.action === "delete-fast" && receipt.phase === "completed");
       const managedObservation = Boolean((row.controlSpec || row.localControlSpec) && ["accepted", "executing", "unknown"].includes(lifecycle?.phase)
         && Array.isArray(lifecycle.managedEntries) && lifecycle.managedEntries.length);
-      if (row.action !== "isolate" || params.backendDigest !== row.digest || !(stopped || completed || managedObservation))
+      if (row.action !== "isolate" || params.backendDigest !== row.digest || !(refused || stopped || completed || managedObservation))
         fail("CLEANUP_NOT_VERIFIED");
-      const settled = await this.isolatedMaintenanceDelete({ token: row.token, consumerRoot: row.consumerRoot, digest: row.digest }, undefined, true);
+      if (this.busy.has(row.token)) return { ...row, statusQueryError: "CLEANUP_SETTLEMENT_IN_PROGRESS", settlementPending: true };
+      let settled;
+      if (refused) {
+        // A crash can leave the reservation held after the refusal was persisted.
+        if (params.parentCleanupToken !== lifecycle.parentCleanupToken) fail("HUMAN_REVIEW_IDENTITY_UNVERIFIED");
+        await this.resolvePending?.(isolatedReservationKey(row.token, lifecycle));
+        settled = { state: "failed" };
+      } else {
+        settled = await this.isolatedMaintenanceDelete({ token: row.token, consumerRoot: row.consumerRoot, digest: row.digest,
+          parentCleanupToken: lifecycle.parentCleanupToken }, undefined, true);
+      }
       const current = await this.read(row.token, row.consumerRoot, row.digest);
+      if (current.digest !== row.digest || current.operationId !== row.operationId
+          || current.isolatedDelete?.parentCleanupToken !== lifecycle.parentCleanupToken) fail("CLEANUP_INPUT_CHANGED");
       return { ...current, ...(settled.executorFailure ? { executorFailure: settled.executorFailure } : {}),
+        ...(settled.state === "failed" && isolatedReviewFailed(current, current.isolatedDelete)
+          && params.parentCleanupToken === lifecycle.parentCleanupToken ? { isolatedReviewReleased: true } : {}),
         ...(settled.settlementPending === true ? { settlementPending: true } : {}),
         ...(settled.state === "unknown" ? { statusQueryError: settled.queryError?.code || settled.reason || "CLEANUP_NOT_VERIFIED" } : {}),
         ...(settled.failureLogError ? { failureLogError: settled.failureLogError } : {}) };
@@ -3495,11 +3593,13 @@ class CleanupFileApi {
     }
     if (typeof params.digest !== "string" || params.digest !== row.digest) fail("CONFIRM_REQUIRED", undefined, { reason: "后台删除必须绑定该隔离 token 的冻结摘要" });
     if (row.action !== "isolate") fail("NOT_ISOLATION_TOKEN", "后台删除入口只接受已登记的隔离 token，永久删除的通用确认链不变");
+    if (observationOnly && params.parentCleanupToken !== undefined && params.parentCleanupToken !== row.isolatedDelete?.parentCleanupToken)
+      fail("HUMAN_REVIEW_IDENTITY_UNVERIFIED");
     if (row.isolatedFinalized === true && row.operationId && row.isolatedDelete?.phase === "completed"
         && row.isolatedDelete.operationId === row.operationId && row.isolatedDelete.verifiedBy === "active_absence"
         && isolatedExitKnown(row.isolatedDelete, row.node)) {
       if (this.busy.has(row.token)) fail("OPERATION_BUSY");
-      await this.resolvePending?.(row.token + ":maintenance");
+      await this.resolvePending?.(isolatedReservationKey(row.token, row.isolatedDelete));
       if (!observationOnly) this.queueConfirmedIsolationParents(row.isolatedDelete.parentCleanupToken, row.consumerRoot);
       if (row.isolatedDelete.executorFailure)
         return { ok: true, state: "failed", currentPathUnverified: true, operationId: row.operationId,
@@ -3512,11 +3612,9 @@ class CleanupFileApi {
     // Existing accepted requests may only be observed below. A new delete
     // requires a real, twice-confirmed review of the same isolated targets.
     const lifecycle = row.isolatedDelete;
-    const stoppedForNewReview = lifecycle?.phase === "failed" && lifecycle.error?.notStarted === true
-      || lifecycle?.phase === "unknown" && lifecycle.executorStopped === true;
-    const reviewableFailure = Boolean(stoppedForNewReview && params.parentCleanupToken
+    const reviewableFailure = Boolean(!observationOnly && isolatedReviewFailed(row, lifecycle) && params.parentCleanupToken
       && params.parentCleanupToken !== lifecycle.parentCleanupToken
-      && isolatedExitKnown(lifecycle, row.node));
+      && !lifecycle.priorFailures?.some(previous => previous.parentCleanupToken === params.parentCleanupToken));
     if (lifecycle?.phase === "failed" && !reviewableFailure)
       fail("CONFIRM_REQUIRED", "原审核的隔离目标未通过执行前检查；请重新预览并完成两次确认。");
     const priorFailures = reviewableFailure ? [...(lifecycle.priorFailures || []),
@@ -3578,11 +3676,11 @@ class CleanupFileApi {
       derived.push({ index, target });
     }
     if (!derived.length) fail("NOT_AN_EXECUTABLE_TARGET", "该隔离 token 没有已登记的可删除目标");
-    const inspectSet = async () => {
+    const inspectSet = async (currentPaths = false) => {
       const inspected = await this.checkedForRow(row, { node: row.node, root: row.node.root, rootIdentity: row.rootIdentity, action: "batch-inspect", authorizationMode: "confirmed_paths",
         operationId: row.operationId, ...(row.controlRootIdentity ? { controlRootIdentity: row.controlRootIdentity } : {}),
         targets: derived.map(({ target }) => ({ relativePath: target.destination, type: target.type,
-          ...(!reviewableFailure ? { device: target.device, inode: target.inode } : {}) })) });
+          ...(!reviewableFailure && !currentPaths ? { device: target.device, inode: target.inode } : {}) })) });
       if (hash(inspected.rootIdentity) !== hash(row.rootIdentity) || !Array.isArray(inspected.targets)
           || inspected.targets.length !== derived.length) fail("OBSERVATION_MISSING");
       return inspected;
@@ -3622,7 +3720,7 @@ class CleanupFileApi {
               ...(fresh.failureLogError ? { failureLogError: true } : {}) }
           : { ok: true, state: "already_accepted", operationId: row.operationId, isolatedDelete: copy(fresh.isolatedDelete) };
       });
-      await this.resolvePending?.(row.token + ":maintenance");
+      await this.resolvePending?.(isolatedReservationKey(row.token, lifecycle));
       if (!observationOnly) this.queueConfirmedIsolationParents(params.parentCleanupToken || lifecycle.parentCleanupToken, row.consumerRoot);
       return result;
     }
@@ -3683,7 +3781,7 @@ class CleanupFileApi {
               else this.stopHumanReviewBackend(parent);
             }
           }
-          await this.resolvePending?.(row.token + ":maintenance");
+          await this.resolvePending?.(isolatedReservationKey(row.token, lifecycle));
           if (!observationOnly && completed && (!observeManagedBranch || reviewedParent && this.hasLiveHumanReview(reviewedParent)))
             this.queueConfirmedIsolationParents(lifecycle.parentCleanupToken, row.consumerRoot);
           return { ok: true, state: completed ? "already_accepted" : "failed", operationId: row.operationId };
@@ -3695,15 +3793,23 @@ class CleanupFileApi {
       if (lifecycle.phase === "unknown" && lifecycle.executorStopped === true && isolatedExitKnown(lifecycle, row.node)) {
         // The proven stopped executor may still own its durable reservation after a crash.
         // Release only this request, then hold the same exact range during fresh verification.
-        await this.resolvePending?.(row.token + ":maintenance");
+        await this.resolvePending?.(isolatedReservationKey(row.token, lifecycle));
         const recovered = await this.lease(row.node, derived.map(({ target }) => ({ relativePath: target.destination })), async () => {
           const fresh = await this.read(row.token, row.consumerRoot, row.digest);
           if (fresh.isolatedDelete?.phase !== "unknown" || fresh.isolatedDelete.executorStopped !== true
-              || fresh.isolatedDelete.operationId !== row.operationId || fresh.isolatedDelete.endProof !== lifecycle.endProof) fail("CLEANUP_NOT_VERIFIED");
-          const inspected = await inspectSet(), answers = answersByKey(inspected);
+              || fresh.isolatedDelete.operationId !== row.operationId || fresh.isolatedDelete.endProof !== lifecycle.endProof
+              || fresh.isolatedDelete.parentCleanupToken !== lifecycle.parentCleanupToken) fail("CLEANUP_NOT_VERIFIED");
+          // A replaced destination must go through another frozen preview, not the old identity guard.
+          const inspected = await inspectSet(true), answers = answersByKey(inspected);
           if (hash(inspected.rootIdentity) !== hash(row.rootIdentity)) fail("CLEANUP_NOT_VERIFIED");
           const absent = derived.filter(({ target }) => answers.get(target.destination + " " + target.type)?.missing === true);
-          if (!absent.length) fail("CLEANUP_NOT_VERIFIED");
+          if (!derived.every(({ target }) => {
+            const answer = answers.get(target.destination + " " + target.type);
+            return answer?.missing === true || answer?.archived === true && answer.device !== undefined && answer.inode !== undefined;
+          })) fail("CLEANUP_NOT_VERIFIED");
+          if (!absent.length) {
+            return { ok: true, state: "failed", operationId: fresh.operationId, isolatedDelete: copy(fresh.isolatedDelete) };
+          }
           const failureLogError = fresh.failureLogError ? "清理执行器原始失败记录未写入操作日志。"
             : fresh.failureReported ? undefined : await this.preserveExecutionFailure(fresh, lifecycle.error);
           const complete = absent.length === derived.length;
@@ -3740,9 +3846,13 @@ class CleanupFileApi {
     }
     if (observationOnly) fail("CLEANUP_NOT_VERIFIED", "状态查询不能启动新的删除。");
     this.busy.add(row.token);
-    const key = row.token + ":maintenance"; let reserved = false, sent = false, reviewClaimed = false;
+    const reviewBinding = { parentCleanupToken: params.parentCleanupToken, reservationByReview: true };
+    const identity = { token: row.token, digest: row.digest, operationId: row.operationId, parentCleanupToken: params.parentCleanupToken };
+    const key = isolatedReservationKey(row.token, reviewBinding);
+    let reserved = false, sent = false, reviewClaimed = false, checkingTargets = false;
     try {
       const run = async () => {
+        checkingTargets = true;
         if (row.controlSpec) {
           if (typeof this.prepareControl !== "function") fail("CONTROL_ROOT_UNVERIFIED");
           row.controlRootIdentity = await this.prepareControl(row.controlSpec.boundNode || row.node, row.controlSpec, row.rootIdentity, row.controlRootIdentity);
@@ -3812,9 +3922,10 @@ class CleanupFileApi {
           reviewClaimed = true;
           await this.preflightHumanReviewBackend(reviewAnchor, true);
         }
+        checkingTargets = false;
         row.isolatedDelete = { capability: "isolationBackgroundDelete", protocol: 1, phase: "accepted", operationId: row.operationId,
           acceptedAt: new Date().toISOString(), alreadyDeleted: alreadyDone,
-          parentCleanupToken: params.parentCleanupToken,
+          ...reviewBinding,
           reviewInstance: params.parentCleanupToken,
           ...(priorFailures.length ? { priorFailures } : {}),
           ...(row.reclaimAuthorizationSource ? { reclaimAuthorizationSource: row.reclaimAuthorizationSource } : {}),
@@ -3840,7 +3951,7 @@ class CleanupFileApi {
           // same single confirmed-path executor as the manual chain.
           try { if (reviewAnchor?.humanReviewGroup && !this.hasLiveHumanReview(reviewAnchor)) fail("HUMAN_REVIEW_REQUIRED"); }
           catch (error) { error.cleanupNotStarted = true; if (error.apiData) error.apiData.notStarted = true; throw error; }
-          onAccepted?.({ok:true,state:"accepted",operationId:row.operationId,token:row.token});
+          onAccepted?.({ ok: true, state: "accepted", ...identity });
           sent = true;
           result = await this.checkedForRow(row, { node: row.node, root: row.node.root, rootIdentity: row.rootIdentity, action: row.controlSpec ? "managed-fast-start" : "delete-fast",
             authorizationMode: "confirmed_paths", operationId: row.operationId, entries,
@@ -3916,27 +4027,44 @@ class CleanupFileApi {
                 || matches[0].executorsChecked !== true || !Array.isArray(matches[0].executors) || matches[0].executors.length || matches[0].error;
             })) fail("CLEANUP_EXECUTOR_UNKNOWN", "隔离目标的当前清理执行器尚未核实，请重新查询。");
       }
-      if (!this.reservePending) {
-        const result = await this.lease(row.node, row.targets, run);
-        if (row.isolatedDelete?.phase === "completed") this.queueConfirmedIsolationParents(params.parentCleanupToken, row.consumerRoot);
-        return result;
+      let result;
+      if (!this.reservePending) result = await this.lease(row.node, row.targets, run);
+      else {
+        await this.reservePending(key, row.node, derived.map(({ target }) => ({ relativePath: target.destination })));
+        reserved = true;
+        result = await run();
+        if (result.state !== "unknown" || result.isolatedDelete?.executorStopped === true && isolatedExitKnown(result.isolatedDelete, row.node)) {
+          reserved = false;
+          await this.resolvePending(key);
+        }
       }
-      await this.reservePending(key, row.node, derived.map(({ target }) => ({ relativePath: target.destination })));
-      reserved = true;
-      const result = await run();
-      if (result.state !== "unknown" || result.isolatedDelete?.executorStopped === true && isolatedExitKnown(result.isolatedDelete, row.node)) { await this.resolvePending(key); reserved = false; }
       if (row.isolatedDelete?.phase === "completed") this.queueConfirmedIsolationParents(params.parentCleanupToken, row.consumerRoot);
-      return result;
+      return { ...result, ...identity, ...(result.state === "failed" && result.isolatedDelete?.error?.notStarted === true
+        ? { notStarted: true } : {}) };
     } catch (error) {
       if (reviewAnchor?.humanReviewGroup && !sent && error?.code !== "CLEANUP_BATCH_IN_FLIGHT") this.stopHumanReviewBackend(reviewAnchor);
-      if (!sent && error?.code === "PREVIEW_CHANGED") {
+      // Only an owned preflight before acceptance can attest to this precise attempt.
+      // Busy, reservation and ledger failures do not establish a durable refusal.
+      const refused = checkingTargets && !sent && ["PREVIEW_CHANGED", "CLEANUP_TARGET_CHANGED", "ENTRY_IDENTITY_CHANGED",
+        "TYPE_CHANGED", "MISSING_TARGET", "HUMAN_REVIEW_REQUIRED"].includes(error?.code);
+      if (refused) {
         row.isolatedDelete = { capability: "isolationBackgroundDelete", protocol: 1, phase: "failed",
-          operationId: row.operationId, parentCleanupToken: params.parentCleanupToken,
+          operationId: row.operationId, ...reviewBinding,
           ...(priorFailures.length ? { priorFailures } : {}),
-          error: { code: "PREVIEW_CHANGED", message: String(error.message || error), notStarted: true } };
-        await this.saveIsolatedDelete(row, lifecycle ?? null);
+          error: { code: error.code, message: String(error.message || error), notStarted: true } };
+        try { await this.saveIsolatedDelete(row, lifecycle ?? null); }
+        catch (saveError) {
+          if (reserved) {
+            try { await this.resolvePending(key); }
+            catch (releaseError) {
+              throw new AggregateError([saveError, releaseError], String(saveError.message) + "；解除预约失败：" + String(releaseError.message));
+            }
+          }
+          throw saveError;
+        }
       }
       if (reserved && !sent) await this.resolvePending(key);
+      if (refused) error.apiData = { ...error.apiData, ...identity, notStarted: true };
       throw error;
     } finally { this.busy.delete(row.token); }
   }
@@ -3958,7 +4086,7 @@ class CleanupFileApi {
       return proof;
     }
     if (!target || row.states[params.index] !== "completed") fail("RECEIPT_UNVERIFIED");
-    return this.checkedForRow(row, { node: row.node, root: row.node.root, rootIdentity: row.rootIdentity, target, action: "verify", deleted: row.action === "delete" });
+    return this.checkedForRow(row, { node: row.node, root: row.node.root, rootIdentity: row.rootIdentity, target, action: "verify", settledAction: row.action, deleted: row.action === "delete" });
   }
 }
 module.exports = { CleanupFileApi, fail, hash, transferBusySnapshot, busyEvidence, TERMINAL_TRANSFER_STATUSES, runtimePrepareRequest, runtimeProgramRelativePath, RUNTIME_PREPARE_BOOTSTRAP, remoteRuntimePrepareCommand, remoteRuntimeCommand, REMOTE_COMMAND_BUDGET };

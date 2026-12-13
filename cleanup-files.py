@@ -1210,6 +1210,21 @@ def verify_staged_journal_binding(root, target, binding):
         deny("STAGED_JOURNAL_MISMATCH", rel, reason)
 
 
+def archive_prefix_for(target):
+    batch = target.get("archiveBatch")
+    if batch is not None and (not isinstance(batch, str) or not re.fullmatch(r"job-[a-f0-9]{48}", batch)):
+        deny("UNSAFE_ARCHIVE_BATCH")
+    return "clean_dir/" + (batch + "/" if batch else "")
+
+
+def validate_restore_pair(target):
+    source, destination = relative(target["relativePath"]), relative(target["destination"])
+    if source != archive_prefix_for(target) + destination:
+        deny("UNSAFE_DESTINATION")
+    if source == "clean_dir/MANIFEST.md" or source.startswith("clean_dir/.operations/") or "clean_dir" in destination.lower().split("/"):
+        deny("PROTECTED_PATH")
+
+
 def archived_control_rel(target):
     """Exact confirmed-path deletion target for one registered isolated subtree."""
     rel = target.get("relativePath")
@@ -2539,8 +2554,41 @@ def acquire_target_locks(root, rels, target_root=None):
     return opened
 
 
+def check_isolated_cleanup(request):
+    """Validate the host-selected project before any lock, runtime or audit write."""
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+        return
+    import pwd
+    root, _ = root_guard(request["root"])
+    uid = os.getuid()
+    state = os.path.join(root, ".simple-agent-state")
+    home, tmp = os.path.join(state, "home"), os.path.join(state, "tmp")
+    if (root != request["root"] or root != os.environ["SIMPLE_EXPERIMENT_ISOLATED_PROJECT"]
+            or root == pwd.getpwuid(uid).pw_dir or os.environ.get("HOME") != home or os.environ.get("TMPDIR") != tmp):
+        deny("CLEANUP_ISOLATED_PROJECT_INVALID")
+    if not os.path.exists("/proc/self/mountinfo") or any(path == root or below(root, path) for path in mount_points()):
+        deny("MOUNT_ESCAPE", root)
+    for directory in (root, state, home, tmp):
+        info = os.lstat(directory)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700
+                or os.path.realpath(directory) != directory):
+            deny("CLEANUP_ISOLATED_DIRECTORY_INVALID", directory)
+    if request.get("managedInner"):
+        action = request["action"]
+        key = (managed_fast_key({**request, "managedAction": action}) if action in ("delete-fast", "prune-isolation-parents")
+               else managed_key({**request, "cleanupAction": action}))
+        check_isolated_pane(root, os.environ.get("TMUX_PANE", ""), key)
+
+
 def cleanup_control_root(request, target_root, rels):
     """Validate the separate state root without widening the target scope."""
+    isolated = "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" in os.environ
+    if isolated:
+        if target_root != os.environ["SIMPLE_EXPERIMENT_ISOLATED_PROJECT"]:
+            deny("CLEANUP_ISOLATED_PROJECT_INVALID")
+        for rel in rels:
+            if relative(rel).split("/")[0] in (".simple-agent-state", ".simple-agent", ".simple-worker-state"):
+                deny("PROTECTED_PATH", os.path.join(target_root, rel))
     binding = request.get("controlRootIdentity")
     if binding is None:
         return target_root, None
@@ -2551,6 +2599,8 @@ def cleanup_control_root(request, target_root, rels):
     control, identity = root_guard(binding.get("path", ""))
     if identity != binding:
         deny("CONTROL_ROOT_CHANGED")
+    if isolated and not below(target_root, control):
+        deny("CONTROL_ROOT_INVALID", control)
     for rel in rels:
         target = os.path.join(target_root, *relative(rel).split("/"))
         control_key, target_key = os.path.normcase(control), os.path.normcase(target)
@@ -2587,6 +2637,7 @@ def finalize_managed_window(root, request, completion=None):
         fields = managed_tmux(["display-message", "-p", "-t", pane, "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@sftp_cleanup}\t#{remain-on-exit}"]).split("\t")
         if len(fields) != 5 or fields[3] != key or fields[2] != "0" or fields[4] not in ("1", "on"):
             return {"finalized": False, "receiptWritten": True}
+        check_isolated_pane(root, pane, key)
         managed_tmux(["set-option", "-w", "-t", fields[0], "remain-on-exit", "off"])
         managed_tmux(["kill-pane", "-t", fields[1]])
         return {"finalized": True, "receiptWritten": True}
@@ -2604,6 +2655,57 @@ def managed_tmux(args):
             return ""
         deny("CLEANUP_TMUX_QUERY_FAILED", error[-1000:])
     return result.stdout.rstrip("\r\n")
+
+
+def isolated_cleanup_session(root):
+    return "sftp-iso-clean-" + digest(root)[:16]
+
+
+def check_isolated_pane(root, pane, key=None):
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+        return
+    if not re.fullmatch(r"%\d+", pane):
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+    fmt = "#{session_name}\t#{pane_id}\t#{@sftp_isolated_root}"
+    expected = [isolated_cleanup_session(root), pane, root]
+    if key is not None:
+        fmt += "\t#{@sftp_cleanup}"
+        expected.append(key)
+    if managed_tmux(["display-message", "-p", "-t", pane, fmt]).split("\t") != expected:
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+
+
+def cleanup_pane_command(root, launch=None):
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+        return ["bash", "-c", launch]
+    # tmux inherits its server's environment, not the requesting SSH process.
+    # Keep the actual pane identity and the project marker for the account lock.
+    tmp = os.environ["TMPDIR"]
+    argv = ["HOME=" + os.environ["HOME"], "TMPDIR=" + tmp, "TMP=" + tmp, "TEMP=" + tmp,
+            "SIMPLE_EXPERIMENT_ISOLATED_PROJECT=" + root, "PATH=/usr/bin:/bin", "SHELL=/bin/bash",
+            "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1", "/bin/bash", "--noprofile", "--norc"]
+    if launch is not None:
+        argv.extend(["-c", launch])
+    return ["/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV", "/bin/sh", "-c",
+            'exec /usr/bin/env -i TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" ' + shlex.join(argv)]
+
+
+def cleanup_session(root, ordinary):
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+        if subprocess.run(["tmux", "has-session", "-t", ordinary], capture_output=True, timeout=3).returncode:
+            managed_tmux(["new-session", "-d", "-s", ordinary])
+        return ordinary
+    session = isolated_cleanup_session(root)
+    # tmux 3.0a needs the separator for option targets, even with an exact session name.
+    target = "=" + session + ":"
+    if os.path.basename(managed_tmux(["display-message", "-p", "#{socket_path}"])) != "default":
+        deny("CLEANUP_TMUX_QUERY_FAILED")
+    if subprocess.run(["tmux", "has-session", "-t", "=" + session], capture_output=True, timeout=3).returncode:
+        managed_tmux(["new-session", "-d", "-s", session, "-c", root, *cleanup_pane_command(root)])
+        managed_tmux(["set-option", "-t", target, "@sftp_isolated_root", root])
+    if managed_tmux(["show-options", "-v", "-t", target, "@sftp_isolated_root"]) != root:
+        deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+    return target
 
 
 def managed_key(request):
@@ -2756,6 +2858,7 @@ def managed_observe(request):
         if len(fields) != 5:
             deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
         if fields[4] == key:
+            check_isolated_pane(root, fields[1], key)
             if fields[2] not in ("0", "1"):
                 deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
             if executor is not None:
@@ -2919,9 +3022,7 @@ def managed_start(request):
     else:
         with open(full, "xb") as handle:
             handle.write(data)
-    session = prefix + "-clean-" + digest(root)[:16]
-    if subprocess.run(["tmux", "has-session", "-t", session], capture_output=True, timeout=3).returncode:
-        managed_tmux(["new-session", "-d", "-s", session])
+    session = cleanup_session(root, prefix + "-clean-" + digest(root)[:16])
     # The window must never reach completion before the parent publishes its
     # options: a pane that finished under remain-on-exit=off and was flagged
     # on afterwards lingers dead forever. The wrapper waits (bounded) for the
@@ -2953,11 +3054,13 @@ def managed_start(request):
                                "#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@sftp_cleanup}"])
         if actual.split("\t") != [previous["windowId"], pane, "1", key]:
             deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
+        check_isolated_pane(root, pane, key)
         managed_tmux(["set-option", "-uw", "-t", pane, "@sftp_ready"])
-        managed_tmux(["respawn-pane", "-t", pane, "-c", root, "--", "bash", "-c", launch])
+        managed_tmux(["respawn-pane", "-t", pane, "-c", root, "--", *cleanup_pane_command(root, launch)])
     else:
         pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
-                             "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
+                             "-P", "-F", "#{pane_id}", "--", *cleanup_pane_command(root, launch)])
+    check_isolated_pane(root, pane)
     managed_tmux(["set-option", "-w", "-t", pane, "remain-on-exit", "on"])
     managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup", key])
     binding = {"root": root, "operationId": request["operationId"], "relativePath": request["target"]["relativePath"],
@@ -3010,6 +3113,7 @@ def managed_fast_observe(request):
         if len(fields) != 5:
             deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
         if fields[4] == key:
+            check_isolated_pane(root, fields[1], key)
             if fields[2] not in ("0", "1"):
                 deny("CLEANUP_WINDOW_BINDING_UNVERIFIED")
             if executor is not None:
@@ -3119,7 +3223,11 @@ def managed_fast_start(request):
     if not isinstance(admission, str) or hashlib.sha256(admission.encode("utf-8")).hexdigest() != admission_sha \
             or not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
         deny("TRANSFER_ADMISSION_INPUT_INVALID")
-    admission_root = os.path.realpath(os.path.join(os.path.expanduser("~"), ".simple-cluster", "worker-state"))
+    account_home = os.path.expanduser("~")
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" in os.environ:
+        import pwd
+        account_home = pwd.getpwuid(os.getuid()).pw_dir
+    admission_root = os.path.realpath(os.path.join(account_home, ".simple-cluster", "worker-state"))
     # The account admission state is protected against the actual confirmed
     # paths. A broader project root may contain that state without being a
     # deletion target itself.
@@ -3138,9 +3246,7 @@ def managed_fast_start(request):
     data = format(len(header), "016x").encode("ascii") + header + json.dumps(command, ensure_ascii=False, sort_keys=True).encode("utf-8")
     encoded = base64.b64encode(data).decode("ascii")
     chunks = [encoded[index:index + 8192] for index in range(0, len(encoded), 8192)]
-    session = prefix + "-clean-" + digest(control)[:16]
-    if subprocess.run(["tmux", "has-session", "-t", session], capture_output=True, timeout=3).returncode:
-        managed_tmux(["new-session", "-d", "-s", session])
+    session = cleanup_session(root, prefix + "-clean-" + digest(control)[:16])
     expected_key = shlex.quote(key)
     decoder = "import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read().replace(bytes([10]),b''),validate=True))"
     launch = ("n=" + str(len(chunks)) + "; finish(){ rc=$?; trap - EXIT; for ((i=0;i<n;i++)); do "
@@ -3151,7 +3257,8 @@ def managed_fast_start(request):
               + shlex.join([sys.executable, "-B", "-X", "utf8", "-c", decoder]) + " | "
               + shlex.join([sys.executable, "-B", "-X", "utf8", admission_path]))
     pane = managed_tmux(["new-window", "-d", "-t", session, "-n", "cleanup-" + key[:12], "-c", root,
-                         "-P", "-F", "#{pane_id}", "--", "bash", "-c", launch])
+                         "-P", "-F", "#{pane_id}", "--", *cleanup_pane_command(root, launch)])
+    check_isolated_pane(root, pane)
     try:
         managed_tmux(["set-option", "-w", "-t", pane, "remain-on-exit", "on"])
         managed_tmux(["set-option", "-w", "-t", pane, "@sftp_cleanup", key])
@@ -3289,8 +3396,11 @@ def main(request):
         if archived_rel is not None:
             archived_state = isolation_state(control, archived_rel)
             already_deleted = bool(archived_state and archived_state.get("state") == "deleted")
-        source = path_guard(root, target["relativePath"], archived_rel is not None, True)
-        destination = path_guard(root, target["destination"], True, True)
+        restoring = request.get("settledAction") == "restore" and not request.get("deleted")
+        if restoring:
+            validate_restore_pair(target)
+        source = path_guard(root, target["relativePath"], restoring or archived_rel is not None, True)
+        destination = path_guard(root, target["destination"], not restoring, True)
         if already_deleted:
             # Historical state cannot prove the current path or executor.
             return {"ok": True, "state": "unknown", "code": "CLEANUP_REQUERY_REQUIRED", "rootIdentity": identity}
@@ -3312,7 +3422,7 @@ def main(request):
                     if target.get("fingerprintMode") == "top_level":
                         value = isolate_inspect(root, target, request.get("operationId"))
                     else:
-                        value = inspect(root, target) if target.get("authorizationMode") == "confirmed_paths" or (target.get("expectedOwner") or {}).get("resultPathPolicy") == "declared" else contents(root, source, target["type"])
+                        value = inspect(root, target, restoring) if target.get("authorizationMode") == "confirmed_paths" or (target.get("expectedOwner") or {}).get("resultPathPolicy") == "declared" else contents(root, source, target["type"])
                     if value["fingerprint"] != target["fingerprint"]:
                         deny("SOURCE_RECREATED_OR_CHANGED")
                     if observed_path_exists(destination):
@@ -3473,17 +3583,14 @@ def main(request):
         return {"ok": True, "rootIdentity": identity, "target": value}
     if identity != request["rootIdentity"] or value["fingerprint"] != target["fingerprint"]:
         deny("PREVIEW_CHANGED")
-    batch = target.get("archiveBatch")
-    if batch is not None and (not isinstance(batch, str) or not re.fullmatch(r"job-[a-f0-9]{48}", batch)):
-        deny("UNSAFE_ARCHIVE_BATCH")
-    archive_prefix = "clean_dir/" + (batch + "/" if batch else "")
     if archived_control is not None and action == "delete":
+        archive_prefix_for(target)
         if target["destination"] != archived_control:
             deny("UNSAFE_DESTINATION")
-    elif action in ("move", "delete") and target["destination"] != archive_prefix + target["relativePath"]:
+    elif action in ("move", "delete") and target["destination"] != archive_prefix_for(target) + target["relativePath"]:
         deny("UNSAFE_DESTINATION")
-    if action == "restore" and (not target["relativePath"].startswith(archive_prefix) or target["destination"] != target["relativePath"][len(archive_prefix):]):
-        deny("UNSAFE_DESTINATION")
+    if action == "restore":
+        validate_restore_pair(target)
     record = {"operationId": request["operationId"], "action": action, "source": value["absolutePath"], "destination": value["destination"], "type": target["type"], "fingerprint": value["fingerprint"], "contentFingerprint": value["contentFingerprint"], "inventory": value["inventory"], "time": time.time()}
     if target.get("authorizationMode") != "confirmed_paths":
         audit(control, {**record, "phase": "intent"})
@@ -3548,6 +3655,7 @@ if __name__ == "__main__":
                     deny("RUNTIME_CODE_MISMATCH", program)
         raw = sys.stdin.buffer.read(MAX_CLEANUP_REQUEST_BYTES + 1).rstrip(b"\x00")
         request = decode_request(raw)
+        check_isolated_cleanup(request)
         action = request.get("action")
         if action in ("move", "delete", "restore", "settle", "isolate", "managed-start", "managed-fast-start", "delete-fast", "prune-isolation-parents"):
             checked_root, _ = root_guard(request["root"])

@@ -15,6 +15,8 @@ import urllib.request
 import uuid
 
 AGENT_ACTIVITY_MAX_BYTES = 16 * 1024 * 1024
+AGENT_ISOLATED_TMUX_PROTOCOL = 1
+AGENT_ISOLATED_CLOSED_WINDOW_PROTOCOL = 1
 AGENT_TERMINAL_TASK_STATES = frozenset(("completed", "failed", "cancelled", "canceled", "stopped", "unavailable"))
 
 
@@ -96,15 +98,54 @@ def lifecycle_contract(params):
     port = int(params["port"])
     if not 1 <= port <= 65535:
         raise AgentLifecycleError("AGENT_BIND_INVALID")
-    return {"schemaVersion": 1, "workerId": worker, "mode": mode, "projectDir": root,
+    contract = {"schemaVersion": 1, "workerId": worker, "mode": mode, "projectDir": root,
             "installDir": install, "stateDir": state, "condaEnv": str(params.get("condaEnv") or ""),
             "machine": lifecycle_machine(), "uid": os.getuid(), "host": host, "port": port,
             "tokenConfigured": bool(params.get("agentToken"))}
+    if "isolatedTmuxSocket" in params:
+        contract["isolatedTmuxSocket"] = lifecycle_isolated_scope(params, contract)
+    return contract
+
+
+def lifecycle_isolated_scope(params, contract):
+    import ipaddress
+    root = contract["projectDir"]
+    sock = params["isolatedTmuxSocket"]
+    if (params.get("action") not in ("inspect", "migrate") or not params.get("tmuxSession") or not params.get("tmuxWindow")
+            or not isinstance(sock, str) or not sock or params["projectDir"] != root):
+        raise AgentLifecycleError("AGENT_ISOLATION_INVALID")
+    lifecycle_tmux_config(params)
+    try:
+        if not ipaddress.ip_address(contract["host"]).is_loopback:
+            raise ValueError()
+    except ValueError:
+        raise AgentLifecycleError("AGENT_BIND_INVALID")
+    # A bind mount can lead outside the project without changing st_dev.
+    with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+        mounted = {re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]) for line in mounts}
+    for mount in mounted:
+        if mount.startswith((contract["installDir"] + "/", contract["stateDir"] + "/")):
+            raise AgentLifecycleError("AGENT_PATH_INVALID", mount)
+    paths = [params["installDir"], params.get("stateDir") or contract["stateDir"], sock]
+    if params.get("workerStateDir"):
+        paths.append(params["workerStateDir"])
+    for path in paths:
+        if (not isinstance(path, str) or not path.startswith(root + "/") or lifecycle_canonical(path, exists=False) != path
+                or any(path == mount or path.startswith(mount + "/") for mount in mounted if mount.startswith(root + "/"))):
+            raise AgentLifecycleError("AGENT_PATH_INVALID", path)
+    for directory in (root, contract["installDir"], contract["stateDir"], os.path.dirname(sock)):
+        if not os.path.isdir(directory) or os.stat(directory).st_uid != contract["uid"]:
+            raise AgentLifecycleError("AGENT_ISOLATION_INVALID", directory)
+    if os.stat(os.path.dirname(sock)).st_mode & 0o077 or os.path.basename(sock) == "default":
+        raise AgentLifecycleError("AGENT_TMUX_SOCKET_INVALID", sock)
+    return sock
 
 
 def lifecycle_check_owner(contract, stopping=False):
     owner = lifecycle_json(os.path.join(contract["stateDir"], "agent.owner.json"))
     if owner:
+        if owner.get("isolatedTmuxSocket") != contract.get("isolatedTmuxSocket"):
+            raise AgentLifecycleError("AGENT_STATE_OWNER_CONFLICT", "isolatedTmuxSocket")
         mutable = ("condaEnv", "host", "port", "tokenConfigured")
         fields = [key for key in contract if key not in mutable and owner.get(key) != contract[key]]
         if fields:
@@ -169,14 +210,18 @@ def lifecycle_tmux_config(params):
     return {"session": session, "window": window}
 
 
-def lifecycle_tmux_run(args, allow_absent=False):
+def lifecycle_tmux_run(args, allow_absent=False, isolated_socket=None):
     env = dict(os.environ)
     env.pop("TMUX", None)
-    # Even a read-only tmux client creates its default socket directory when it
-    # is absent. Avoid invoking that client during a zero-write inspection.
-    socket_root = os.path.join(env.get("TMUX_TMPDIR") or "/tmp", "tmux-" + str(os.getuid()))
-    if allow_absent and not os.path.exists(os.path.join(socket_root, "default")):
-        return ""
+    if isolated_socket is not None:
+        if not isolated_socket or args[0] not in ("list-panes", "kill-window"):
+            raise AgentLifecycleError("AGENT_ISOLATION_INVALID")
+        args = ["-S", isolated_socket, *args]
+    else:
+        # Even a read-only tmux client can create a missing default socket directory.
+        socket_root = os.path.join(env.get("TMUX_TMPDIR") or "/tmp", "tmux-" + str(os.getuid()))
+        if allow_absent and not os.path.exists(os.path.join(socket_root, "default")):
+            return ""
     try:
         result = subprocess.run(["tmux", *args], capture_output=True, text=True, encoding="utf-8", env=env, timeout=3)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -188,6 +233,28 @@ def lifecycle_tmux_run(args, allow_absent=False):
     if len(result.stdout) > 65536:
         raise AgentLifecycleError("AGENT_TMUX_OUTPUT_LIMIT")
     return result.stdout.strip()
+
+
+def lifecycle_isolated_window(params, contract):
+    import stat
+    sock = lifecycle_isolated_scope(params, contract)
+    identity = os.lstat(sock)
+    if not stat.S_ISSOCK(identity.st_mode) or identity.st_uid != contract["uid"] or identity.st_nlink != 1:
+        raise AgentLifecycleError("AGENT_TMUX_SOCKET_INVALID", sock)
+    target = lifecycle_tmux_config(params)
+    fields = ("server", "session", "windowId", "windowName", "paneId", "cwd", "socket")
+    fmt = "#{pid}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{pane_current_path}\t#{socket_path}"
+    raw = lifecycle_tmux_run(["list-panes", "-a", "-F", fmt], isolated_socket=sock)
+    if len(raw.splitlines()) != 1 or len(raw.split("\t")) != len(fields):
+        raise AgentLifecycleError("AGENT_TMUX_WINDOW_AMBIGUOUS", target["session"])
+    window = dict(zip(fields, raw.split("\t")))
+    if (window["socket"] != sock or window["session"] != target["session"] or window["windowName"] != target["window"]
+            or not re.fullmatch(r"[0-9]+", window["server"]) or not re.fullmatch(r"@[0-9]+", window["windowId"])
+            or not re.fullmatch(r"%[0-9]+", window["paneId"]) or window["cwd"] != contract["projectDir"]
+            or not os.path.samestat(identity, os.lstat(sock))):
+        raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+    window["socketIdentity"] = [identity.st_dev, identity.st_ino]
+    return window
 
 
 def lifecycle_tmux_window(params, legacy=False):
@@ -243,9 +310,51 @@ def lifecycle_tmux_exact(expected):
     return {}
 
 
+def lifecycle_isolated_stopped(contract, expected=None, require_socket=False):
+    """A stopped tmux 3.0a server can leave its Unix socket in place."""
+    import errno, stat
+    sock = contract["isolatedTmuxSocket"]
+    try:
+        info = os.lstat(sock)
+    except FileNotFoundError:
+        if require_socket:
+            raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+    else:
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != contract["uid"] or info.st_nlink != 1:
+            raise AgentLifecycleError("AGENT_TMUX_SOCKET_INVALID", sock)
+        if expected and [info.st_dev, info.st_ino] != expected["socketIdentity"]:
+            raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            if client.connect_ex(sock) != errno.ECONNREFUSED:
+                return False
+        try:
+            if not os.path.samestat(info, os.lstat(sock)):
+                raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+        except FileNotFoundError:
+            if require_socket:
+                raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+    family = socket.AF_INET6 if ":" in contract["host"] else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as client:
+        client.settimeout(1)
+        return client.connect_ex((contract["host"], contract["port"])) == errno.ECONNREFUSED
+
+
 def lifecycle_close_tmux(params, expected):
     if not expected:
         return {}
+    if "isolatedTmuxSocket" in params:
+        contract = lifecycle_contract(params)
+        if lifecycle_isolated_window(params, contract) != expected:
+            raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+        sock = contract["isolatedTmuxSocket"]
+        lifecycle_tmux_run(["kill-window", "-t", expected["windowId"]], isolated_socket=sock)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if lifecycle_isolated_stopped(contract, expected):
+                return expected
+            time.sleep(.1)
+        raise AgentLifecycleError("AGENT_TMUX_STOP_UNCONFIRMED")
     current = lifecycle_tmux_exact(expected)
     if not current:
         raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
@@ -260,7 +369,7 @@ def lifecycle_close_tmux(params, expected):
     raise AgentLifecycleError("AGENT_TMUX_STOP_UNCONFIRMED", "assigned window still exists")
 
 
-def lifecycle_legacy_proof(contract, params):
+def lifecycle_legacy_proof(contract, params, after_close=None):
     """Observe legacy ownership without adopting it, signalling or writing."""
     state = contract["stateDir"]
     session = lifecycle_json(os.path.join(state, "agent.session.json"))
@@ -314,8 +423,23 @@ def lifecycle_legacy_proof(contract, params):
                 active.append(str(row.get("commandId") or "unprocessed-command"))
         except (OSError, ValueError, AttributeError, AgentLifecycleError):
             active.append("unverified-activity:" + queue.name)
-    health = lifecycle_health(contract, params.get("agentToken") or "")
-    window = lifecycle_tmux_window(params, legacy=bool(health))
+    if "isolatedTmuxSocket" in contract:
+        previous = params.get("isolatedClosedWindow")
+        if previous is not None or after_close is not None:
+            window = previous if previous is not None else after_close
+            if not lifecycle_isolated_stopped(contract, window, require_socket=previous is not None):
+                raise AgentLifecycleError("AGENT_TMUX_STOP_UNCONFIRMED")
+            health = {}
+        else:
+            window = lifecycle_isolated_window(params, contract)
+            health = lifecycle_health(contract, params.get("agentToken") or "")
+            if not health:
+                raise AgentLifecycleError("AGENT_LEGACY_HEALTH_CONFLICT")
+        if not session.get("agentVersion") or not session.get("startedAt"):
+            raise AgentLifecycleError("AGENT_LEGACY_HEALTH_CONFLICT")
+    else:
+        health = lifecycle_health(contract, params.get("agentToken") or "")
+        window = lifecycle_tmux_window(params, legacy=bool(health))
     if health:
         if not window:
             raise AgentLifecycleError("AGENT_TMUX_WINDOW_MISSING", lifecycle_tmux_config(params)["session"])
@@ -334,6 +458,8 @@ def lifecycle_legacy_proof(contract, params):
         raise AgentLifecycleError("AGENT_LEGACY_IDENTITY_UNVERIFIED")
     proof = {"contract": contract, "session": session, "tmuxWindow": window,
              "stateIdentity": [state_stat.st_dev, state_stat.st_ino, state_stat.st_uid], "runtimeFiles": lifecycle_files(contract, {})}
+    if "isolatedTmuxSocket" in contract and not all(proof["runtimeFiles"].values()):
+        raise AgentLifecycleError("AGENT_RUNTIME_PROOF_REQUIRED")
     digest = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     stable = dict(proof, tmuxWindow={})
     stable_digest = hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -341,22 +467,46 @@ def lifecycle_legacy_proof(contract, params):
             "tmuxWindow": window, "contract": contract, "stableDigest": stable_digest}
 
 
+def lifecycle_reviewed_window(contract, params):
+    previous = params.get("isolatedClosedWindow")
+    if previous is not None:
+        # Finish only the previously reviewed migration. This path never calls tmux.
+        target = lifecycle_tmux_config(params)
+        if ("isolatedTmuxSocket" not in contract or not isinstance(previous, dict)
+                or previous.get("session") != target["session"] or previous.get("windowName") != target["window"]
+                or previous.get("socket") != contract["isolatedTmuxSocket"] or previous.get("cwd") != contract["projectDir"]
+                or not re.fullmatch(r"@[0-9]+", str(previous.get("windowId")))
+                or not re.fullmatch(r"%[0-9]+", str(previous.get("paneId")))
+                or not re.fullmatch(r"[0-9]+", str(previous.get("server"))) or not previous.get("socketIdentity")):
+            raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
+        lock_path = os.path.join(contract["installDir"], "agent-control.lock")
+        if (not os.path.isfile(lock_path) or os.path.islink(lock_path) or os.stat(lock_path).st_nlink != 1
+                or os.stat(lock_path).st_uid != contract["uid"]):
+            raise AgentLifecycleError("AGENT_MIGRATION_PREVIEW_CHANGED")
+    return previous
+
+
 def lifecycle_migrate(params):
     import fcntl
     contract = lifecycle_contract(params)
+    previous = lifecycle_reviewed_window(contract, params)
     proof = lifecycle_legacy_proof(contract, params)
     if not params.get("migrationDigest") or params["migrationDigest"] != proof["digest"]:
         raise AgentLifecycleError("AGENT_MIGRATION_CONFIRM_REQUIRED")
     if lifecycle_json(os.path.join(contract["stateDir"], "agent.owner.json")):
         raise AgentLifecycleError("AGENT_MIGRATION_ALREADY_CHANGED")
-    lock_fd = os.open(os.path.join(contract["installDir"], "agent-control.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock_path = os.path.join(contract["installDir"], "agent-control.lock")
+    if "isolatedTmuxSocket" in contract and os.path.lexists(lock_path):
+        if not os.path.isfile(lock_path) or os.path.islink(lock_path) or os.stat(lock_path).st_nlink != 1:
+            raise AgentLifecycleError("AGENT_ISOLATION_INVALID", lock_path)
+    lock_fd = os.open(lock_path, os.O_RDWR | (0 if previous else os.O_CREAT) | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = lifecycle_legacy_proof(contract, params)
         if current["digest"] != proof["digest"]:
             raise AgentLifecycleError("AGENT_MIGRATION_PREVIEW_CHANGED")
-        closed = lifecycle_close_tmux(params, current["tmuxWindow"])
-        if lifecycle_contract(params) != contract or lifecycle_legacy_proof(contract, params)["stableDigest"] != current["stableDigest"]:
+        closed = previous if previous else lifecycle_close_tmux(params, current["tmuxWindow"])
+        if lifecycle_contract(params) != contract or lifecycle_legacy_proof(contract, params, after_close=closed)["stableDigest"] != current["stableDigest"]:
             raise AgentLifecycleError("AGENT_MIGRATION_PREVIEW_CHANGED")
         owner = os.path.join(contract["stateDir"], "agent.owner.json")
         fd = os.open(owner, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -364,7 +514,8 @@ def lifecycle_migrate(params):
             json.dump(contract, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
-    return {"ok": True, "status": "migrated", "closedTmuxWindow": closed, "contract": contract}
+    return {"ok": True, "status": "migrated", "closedTmuxWindow": closed, "contract": contract,
+            **({"resumedAfterClose": True} if previous else {})}
 
 
 def lifecycle_health(contract, token=""):
@@ -374,7 +525,13 @@ def lifecycle_health(contract, token=""):
     try:
         # Ignore login shell proxy variables for the configured Agent endpoint.
         request = urllib.request.Request(url, headers={"X-Simple-Agent-Token": token} if token else {})
-        response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=1)
+        handlers = [urllib.request.ProxyHandler({})]
+        if "isolatedTmuxSocket" in contract:
+            class LocalOnly(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args):
+                    raise AgentLifecycleError("AGENT_HEALTH_INVALID", "unexpected redirect")
+            handlers.append(LocalOnly())
+        response = urllib.request.build_opener(*handlers).open(request, timeout=1)
         data = response.read(65537)
         if len(data) > 65536:
             raise AgentLifecycleError("AGENT_HEALTH_INVALID")
@@ -487,9 +644,13 @@ def lifecycle_inspect(params):
                 raise AgentLifecycleError("AGENT_OWNER_INVALID", filename)
             metadata.append({"path": filename, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
                              "values": {key: value[key] for key in allowed if key in value}})
-        health = lifecycle_health(contract, params.get("agentToken") or "")
+        # Isolated probes must establish the private socket and pane before any HTTP request.
+        health = {} if "isolatedTmuxSocket" in contract else lifecycle_health(contract, params.get("agentToken") or "")
         try:
+            previous = lifecycle_reviewed_window(contract, params)
             migration = lifecycle_legacy_proof(contract, params)
+            if previous and migration["digest"] != params.get("migrationDigest"):
+                raise AgentLifecycleError("AGENT_MIGRATION_CONFIRM_REQUIRED")
         except Exception as failure:
             migration = {"blocked": getattr(failure, "code", "AGENT_LEGACY_PROOF_FAILED"), "errorType": type(failure).__name__}
         return {"ok": False, "code": error.code, "error": str(error), "evidence": {
@@ -497,8 +658,12 @@ def lifecycle_inspect(params):
             "migration": migration,
             "health": {key: health[key] for key in ("projectRoot", "agentStateDir", "agentInstallDir", "runtimeVersion", "mode", "startedAt") if key in health}}}
     files = lifecycle_files(contract, {**params, "files": {}})
-    health = lifecycle_health(contract, params.get("agentToken") or "")
-    window = lifecycle_tmux_window(params)
+    if "isolatedTmuxSocket" in contract:
+        window = {} if lifecycle_isolated_stopped(contract) else lifecycle_isolated_window(params, contract)
+        health = lifecycle_health(contract, params.get("agentToken") or "") if window else {}
+    else:
+        health = lifecycle_health(contract, params.get("agentToken") or "")
+        window = lifecycle_tmux_window(params)
     if health:
         other_project = (health.get("agentIdentity") or {}).get("projectDir")
         if other_project and other_project != contract["projectDir"]:
@@ -518,6 +683,9 @@ def lifecycle_control(params):
     if "agentToken" not in params and os.environ.get("SIMPLE_EXPERIMENT_AGENT_TOKEN"):
         params = dict(params, agentToken=os.environ["SIMPLE_EXPERIMENT_AGENT_TOKEN"])
     action = params.get("action", "inspect")
+    if "isolatedClosedWindow" in params and (action not in ("inspect", "migrate") or not params["isolatedClosedWindow"]
+                                             or not params.get("isolatedTmuxSocket")):
+        raise AgentLifecycleError("AGENT_TMUX_WINDOW_CHANGED")
     if action == "inspectWindow":
         contract = lifecycle_contract(params)
         return {"ok": True, "contract": contract, **lifecycle_window_evidence(params, contract)}

@@ -445,7 +445,8 @@ test("SimpleSFTP uploads have connect timeout, progress inactivity, cancellation
   assert.match(description, /实际文件.*用户可取消/);
   assert.match(extensionSource, /cancellable: uploadProgressCancellable/);
   assert.match(extensionSource, /transfer\.cancel\(/);
-  assert.match(extensionSource, /"transfers\.list": async/);
+  assert.match(extensionSource, /async function transferListSnapshot\(params = \{\}\)/);
+  assert.match(extensionSource, /"transfers\.list": params => transferListSnapshot\(params\)/);
   assert.match(extensionSource, /"transfers\.cancel": async/);
 });
 
@@ -480,6 +481,7 @@ test("SimpleSFTP exposes the planned public API methods", () => {
   for (const method of methods) {
     const pattern = method === "status"
       ? /status: async/
+      : method === "transfers.list" ? /"transfers\.list": params => transferListSnapshot\(params\)/
       : new RegExp(`"${method.replace(/\./g, "\\.")}": async`);
     assert.match(extensionSource, pattern, `missing API method ${method}`);
   }

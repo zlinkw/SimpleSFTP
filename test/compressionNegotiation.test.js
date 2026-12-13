@@ -2,37 +2,78 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
 const original = Module._load;
-Module._load = function (name, ...args) { return name === "vscode" ? { TreeItem: class {}, ProgressLocation: { Notification: 1 }, window: { withProgress: (_o, f) => f({ report() {} }) }, workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) } } : original.call(this, name, ...args); };
+Module._load = function (name, ...args) {
+  if (name === "child_process") {
+    const reject = () => assert.fail("unexpected external process in simulated transfer");
+    return { ...original.call(this, name, ...args), spawn: reject, execFile: reject };
+  }
+  if (name === "./host-operation-lease.js") return { ...original.call(this, name, ...args),
+    HostOperationLeaseManager: class {
+      async run(_input, work) { return work(); }
+      async runPendingTransfer(_key, _input, work, admit) { admit(); return { value: await work() }; }
+      async resolvePendingTransfer() {}
+    } };
+  return name === "vscode" ? { TreeItem: class {}, ProgressLocation: { Notification: 1 }, window: { withProgress: (_o, f) => f({ report() {} }) }, workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) } } : original.call(this, name, ...args);
+};
 const { __test: api } = require("../extension");
 Module._load = original;
 const source = { host: "source", username: "user", port: 22, remotePath: "/project" };
 const target = { ...source, host: "target" };
 const sample = { sampleBytes: 65536, sampleMs: 10, gzip: { bytes: 1000, cpuMs: 0.3, wallMs: 0.3 }, zstd: { bytes: 700, cpuMs: 0.1, wallMs: 0.1 } };
+test.beforeEach(() => api.setTransferSettlementTestContext({ instanceId: "compression-negotiation" }));
 test.afterEach(() => { api.setCompressionProbeTransport(null); api.setRemoteBatchTransport(null); api.compressionHistory.rows.clear(); });
 
+function readGuard({ stdinData }, expectedPaths, suffix = "") {
+  const size = stdinData.subarray(0, 16).toString("ascii");
+  assert.match(size, /^[a-f0-9]{16}$/);
+  const end = 16 + parseInt(size, 16);
+  const [root, paths, operation, instance, receiver, , , , checkTasks] = JSON.parse(stdinData.subarray(16, end).toString("utf8"));
+  assert.equal(root, target.remotePath);
+  assert.deepEqual(paths, expectedPaths);
+  assert.ok(operation);
+  assert.equal(instance, "compression-negotiation");
+  assert.equal(checkTasks, true);
+  assert.equal(stdinData.subarray(end).toString("utf8"), suffix);
+  assert.match(receiver, /simple_sftp_staged_receive/);
+  assert.doesNotMatch(receiver, /rm -rf|os\.rmdir\(|os\.unlink\(/);
+  return { operation, receiver };
+}
+
+function transferLargeFile(name, size = 513 * 1024 ** 2) {
+  return api.transferPartitionedTar(source, target, [name], 5000, undefined, {
+    compression: "gzip", fileSizes: { [name]: size }, expectedFiles: { [name]: { size, sha256: "a".repeat(64) } },
+  });
+}
+
 test("large files resume a verified block using one compressed stream with bounded frames", async () => {
-  let statusCalls = 0, streams = 0;
+  let statusCalls = 0, streams = 0, checkpointOperation;
   api.setRemoteBatchTransport(async (endpoint, command, paths, _timeout, options) => {
     assert.deepEqual(paths, []);
     assert.doesNotMatch(command, /tar --null|rm -rf|os\.unlink\(/);
+    const { operation, receiver } = readGuard(options, [name]);
     if (endpoint.host === target.host) {
+      checkpointOperation = operation;
       assert.equal(options.remoteMutation, true);
       assert.equal(options.stage, "核验分块检查点");
       statusCalls++; return JSON.stringify({ offset: 8 * 1024 * 1024, chunkBytes: 8 * 1024 * 1024 });
     }
     streams++;
+    assert.equal(endpoint.host, source.host);
+    assert.equal(operation, checkpointOperation);
     assert.match(command, /gzip -6 -c/);
-    assert.match(command, /gzip -dc/);
+    assert.match(receiver, /gzip -dc/);
     assert.match(command, /simple_sftp_staged_receive/);
     assert.equal(options.stage, "压缩分块传输");
     assert.ok(Buffer.byteLength(command, "utf8") < 24000);
     return JSON.stringify({ completed: true });
   });
   const name = "work/latest/model.pth";
-  await api.transferChunkedServerFile(source, target, name, 5000, { compression: "gzip", expectedFiles: { [name]: { size: 256 * 1024 * 1024, sha256: "a".repeat(64) } } });
+  await transferLargeFile(name);
   assert.equal(statusCalls, 1);
   assert.equal(streams, 1);
-  await assert.rejects(api.transferChunkedServerFile(source, target, name, 5000, { expectedFiles: { [name]: { size: 65 * 1024 ** 3, sha256: "a".repeat(64) } } }), /64GiB/);
+  await assert.rejects(transferLargeFile(name, 65 * 1024 ** 3), /64GiB/);
+  assert.equal(statusCalls, 1);
+  assert.equal(streams, 1);
 });
 
 test("auto negotiates zstd only with destination support and real sample benefit", async () => {
@@ -46,13 +87,13 @@ test("auto negotiates zstd only with destination support and real sample benefit
 test("large-file failure preserves checkpoint rejection, exit code and exact endpoint/file identity", async () => {
   let streams = 0;
   const name = "work/latest/model.pth";
-  api.setRemoteBatchTransport(async (endpoint) => {
+  api.setRemoteBatchTransport(async (endpoint, _command, _paths, _timeout, options) => {
+    readGuard(options, [name]);
     if (endpoint.host === target.host) return JSON.stringify({ offset: 8 * 1024 * 1024, chunkBytes: 8 * 1024 * 1024 });
     streams++;
     throw Object.assign(new Error("ValueError: stale or invalid chunk offset"), { exitCode: 1, stage: "压缩分块传输" });
   });
-  await assert.rejects(api.transferChunkedServerFile(source, target, name, 5000,
-    { compression: "gzip", expectedFiles: { [name]: { size: 256 * 1024 * 1024, sha256: "a".repeat(64) } } }), error => {
+  await assert.rejects(transferLargeFile(name), error => {
       assert.equal(error.exitCode, 1);
       assert.equal(error.stage, "压缩分块传输");
       assert.match(error.message, /work\/latest\/model\.pth.*source → target.*stale or invalid chunk offset/);
@@ -85,13 +126,13 @@ test("full cross-Plan pipeline uses the sampled encoder and keeps hash authority
   const files = ["work/a/one.csv", "work/b/two.csv"];
   let inspections = 0, packed = 0;
   api.setCompressionProbeTransport(async (_endpoint, command) => command.startsWith("command -v") ? "supported" : JSON.stringify(sample));
-  api.setRemoteBatchTransport(async (endpoint, command, paths) => {
+  api.setRemoteBatchTransport(async (endpoint, command, paths, _timeout, options) => {
     if (command.includes("tar --null")) {
       packed++;
+      const { receiver } = readGuard(options, files, files.join("\0") + "\0");
       assert.match(command, /zstd -T2 -6 -c/);
-      assert.match(command, /zstd -dc/);
+      assert.match(receiver, /zstd -dc/);
       assert.match(command, /SIMPLE_COMPRESSION_WIRE/);
-      assert.match(command, /simple_sftp_staged_receive/);
       assert.doesNotMatch(command, /rm -rf|os\.rmdir\(|os\.unlink\(/);
       assert.deepEqual(paths, files);
       return "";
@@ -117,8 +158,9 @@ test("manifest argument bytes remain bounded even when file contents are tiny", 
 test("LAN archives group up to 512 MiB without allocating entire file contents", async () => {
   const files = Array.from({ length: 6 }, (_, index) => `work/current/weight-${index}.pth`);
   const packed = [], progress = [];
-  api.setRemoteBatchTransport(async (_endpoint, command, paths) => {
+  api.setRemoteBatchTransport(async (_endpoint, command, paths, _timeout, options) => {
     assert.match(command, /tar --null/);
+    readGuard(options, paths, paths.join("\0") + "\0");
     packed.push([...paths]);
     if (paths.length > 1) await new Promise(setImmediate);
     return "";

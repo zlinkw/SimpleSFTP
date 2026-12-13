@@ -4,6 +4,35 @@ const { spawnSync } = require('node:child_process');
 const source = fs.readFileSync(path.join(__dirname, '../extension.js'), 'utf8');
 function slice(a,b) { const i=source.indexOf(a), j=source.indexOf(b,i); assert.ok(i>=0 && j>i,a); return source.slice(i,j); }
 
+test('config.set returns the effective value from a fresh VS Code configuration snapshot', async () => {
+  let current = true, event;
+  const box = { SIMPLE_SFTP_CONFIG_KEYS: new Set(['simpleSftp.test']), API_CONFIG_NAMESPACE: 'simpleSftp',
+    simpleSftpConfigSuffix: () => 'test', validateSimpleSftpConfigValue: () => {}, requireApiConfirmation: () => {},
+    simpleSftpConfigValue: config => config.get(), publishLocalApiEvent: (_type, payload) => { event = payload; },
+    vscode: { ConfigurationTarget: { Global: 1 }, workspace: { getConfiguration: () => {
+      const snapshot = current; return { get: () => snapshot, update: async (_key, value) => { current = value; } };
+    } } } };
+  const method = slice('    "config.set": async ', '    "config.reset": async ').trim().replace(/,\s*$/, '');
+  const set = vm.runInNewContext(`({${method}})["config.set"]`, box);
+  const result = await set({ key: 'simpleSftp.test', value: false });
+  assert.equal(result.value, false); assert.equal(event.value, false);
+});
+
+test('the upload command selects files in the chosen workspace and preserves cancellation', async () => {
+  const folder = { uri: { toString: () => 'workspace' } }, file = { folder }, outside = { folder: { uri: { toString: () => 'other' } } };
+  let selection = [file], uploaded, picker;
+  const box = { resolveLocalWorkspacePath: () => 'project', getWorkspaceRoot: () => 'project',
+    vscode: { workspace: { workspaceFolders: [folder], getWorkspaceFolder: item => item.folder },
+      window: { showOpenDialog: async options => { picker = options; return selection; } } },
+    uploadFiles: async options => ({ options }), uploadExplorerSelection: async (uri, uris) => { uploaded = { uri, uris }; return { ok: true }; } };
+  vm.createContext(box); vm.runInContext(slice('async function uploadFilesFromCommand(', 'function projectUploadServer('), box);
+  assert.equal((await box.uploadFilesFromCommand({})).ok, true); assert.equal(uploaded.uri, file);
+  assert.equal(picker.defaultUri, folder.uri); assert.equal(picker.canSelectMany, true); assert.equal(picker.canSelectFolders, false);
+  uploaded = undefined; selection = undefined; assert.equal((await box.uploadFilesFromCommand({})).cancelled, true); assert.equal(uploaded, undefined);
+  selection = [outside]; await assert.rejects(box.uploadFilesFromCommand({}), /所选工作区/);
+  const explicit = { files: ['provided'] }; assert.equal((await box.uploadFilesFromCommand(explicit)).options, explicit);
+});
+
 test('Explorer uploads preserve the selected project and relative destinations', async () => {
   const a={uri:{toString:()=> 'a'}}, b={uri:{toString:()=> 'b'}};
   const x={root:b,host:'D:\\projects\\b\\sub\\x.txt'}, y={root:b,host:'D:\\projects\\b\\other\\y.txt'};

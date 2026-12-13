@@ -244,6 +244,9 @@ def process_census(root, receiver_hash="", protocol="", observations=None):
         interpreter = name in ("bash", "sh", "dash") or executable in ("bash", "sh", "dash") or python_name(name) or python_name(executable)
         marked = interpreter and "-c" in args and any(marker in command for marker in (
             b"simple_sftp_staged_receive", b"SIMPLE_COMPRESSION_WIRE", b"tar --null", b"fpsync"))
+        # A direct upload can still be waiting for admission, before tar exists.
+        if protocol == "upload-tar-v1" and interpreter and "-c" in args:
+            marked = marked or b"TRANSFER_ADMISSION_INPUT" in command or b"tar -xvf" in command
         if name not in TRANSFER_NAMES and executable not in TRANSFER_NAMES and not marked:
             continue
         if executable == "ssh" and ssh_forward_only(args):
@@ -256,7 +259,7 @@ def process_census(root, receiver_hash="", protocol="", observations=None):
                 # OpenSSH can disable ptrace access even for the same UID.
                 # Do not turn an unobserved external session into an old tar
                 # writer. Other protocols and ambiguous programs fail closed.
-                if protocol != "staged-tar-v1" or len(receiver_hash) != 64 or not protected_system_sftp(args):
+                if protocol not in ("staged-tar-v1", "upload-tar-v1") or len(receiver_hash) != 64 or not protected_system_sftp(args):
                     raise
                 if read_bounded(directory + "/cmdline", MAX_COMMAND) != command:
                     raise RuntimeError("PROCESS_IDENTITY_CHANGED")
@@ -279,11 +282,47 @@ def process_census(root, receiver_hash="", protocol="", observations=None):
     return inspected
 
 
+def inspect_upload_slots():
+    # The upload guard passes its locked descriptor to the extractor. Check
+    # after the census as well, in case it forked while /proc was enumerated.
+    home = os.path.expanduser("~")
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" in os.environ:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    directory = os.path.join(home, ".simple-cluster", "worker-state", "transfer-admission")
+    if os.path.realpath(directory) != directory:
+        raise RuntimeError("UNSAFE_TRANSFER_SLOT")
+    slots = set()
+    for name in os.listdir(directory):
+        if not name.endswith(".json"):
+            continue
+        info = os.lstat(os.path.join(directory, name))
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise RuntimeError("UNSAFE_TRANSFER_SLOT")
+        slots.add((os.major(info.st_dev), os.minor(info.st_dev), info.st_ino))
+    with open("/proc/locks", encoding="ascii") as locks:
+        for line in locks:
+            fields = line.split()
+            if fields[1] != "FLOCK":
+                continue
+            major, minor, inode = fields[5].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) in slots:
+                raise RuntimeError("REMOTE_TRANSFER_SLOT_BUSY")
+    return len(slots)
+
+
 def verify_idle(root, receiver_hash="", protocol=""):
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" in os.environ and root != os.environ["SIMPLE_EXPERIMENT_ISOLATED_PROJECT"]:
+        raise RuntimeError("TRANSFER_ISOLATED_PROJECT_INVALID")
     if not os.path.isabs(root) or root == "/" or os.path.realpath(root) != root or not os.path.isdir(root):
         raise RuntimeError("UNSAFE_TRANSFER_ROOT")
     descriptors = []
     try:
+        if protocol == "upload-tar-v1":
+            observations = []
+            count = process_census(root, receiver_hash, protocol, observations)
+            return {"idle": True, "root": root, "protocol": protocol, "inspectedProcesses": count,
+                    "inspectedLocks": inspect_upload_slots(), "unobservedExternalSessions": observations}
         for index in range(32):
             lock = os.path.join(root, ".simple-sftp-stage-%02x.lock" % index)
             try:

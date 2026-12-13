@@ -4,7 +4,7 @@ const { spawnSync } = require("node:child_process");
 const test = require("node:test");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { guardedRemoteWrite } = require("../remote-transfer-admission");
+const { guardedRemoteWrite, script } = require("../remote-transfer-admission");
 
 test("confirmed upload keeps its exact target and task observation socket", () => {
   const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
@@ -39,6 +39,8 @@ test("transfer header preserves exact Unicode paths and leaves following binary 
   assert.deepEqual(JSON.parse(stream.subarray(16, 16 + length).toString("utf8")), [...values, false, [], [], true, null]);
   assert.deepEqual(stream.subarray(16 + length), binary);
   assert.match(frame.command, /^python3 -c /);
+  const packed = frame.command.match(/ '([A-Za-z0-9+/]+=*)'$/)[1];
+  assert.equal(require("node:zlib").inflateSync(Buffer.from(packed, "base64")).toString("utf8"), script);
   const bound = guardedRemoteWrite(...values, text => "'" + text.replace(/'/g, "'\\''") + "'", true);
   assert.equal(JSON.parse(bound.header.subarray(16).toString("utf8"))[5], true);
   const owners = [{ operationId: "old", instanceId: "old-instance" }];

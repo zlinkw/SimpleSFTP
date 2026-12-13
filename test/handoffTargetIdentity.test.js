@@ -19,7 +19,8 @@ function fixture() {
   const state = { config: b, workspace: '/project', choice: '仅标记', calls: [] };
   const context = {
     path, os: { userInfo: () => ({ username: 'local' }) }, DEFAULT_HANDOFF_MARKER: 'marker',
-    getPrimaryWorkspaceFolder: () => ({ root: state.workspace }),
+    getPrimaryWorkspaceFolder: () => ({ root: state.workspace, uri: { toString: () => 'file://' + state.workspace } }),
+    getWorkspaceFolderForFile: value => value === state.workspace ? context.getPrimaryWorkspaceFolder() : undefined,
     workspaceLocationForFolder: folder => ({ hostPath: folder.root }),
     getWorkspaceRoot: () => state.workspace,
     readSftpConfig: () => state.config,
@@ -30,12 +31,13 @@ function fixture() {
     uploadAllLocalToRemote: async ({ sftp }) => { state.calls.push(['upload', sftp.host]); await state.onUpload?.(); },
     writeRemoteHandoffMarker: async (sftp, _name, marker) => { state.calls.push(['marker', sftp.host, marker.uploadRequested]); },
     writeLocalSessionRecord: () => {}, getDeviceName: () => 'fixture',
-    vscode: { workspace: { getConfiguration: () => ({ get: () => 'marker' }) }, window: {
+    vscode: { workspace: { get workspaceFolders() { return [context.getPrimaryWorkspaceFolder()]; }, getConfiguration: () => ({ get: () => 'marker' }) }, window: {
       showInformationMessage: async () => state.choice, showErrorMessage: () => {},
     } },
     formatError: error => error.message,
   };
-  const core = vm.runInNewContext(source.slice(resolverStart, resolverEnd) + source.slice(coreStart, coreEnd) + '\n({ resolveHandoffTarget, markHandoffReadyCore })', context);
+  const assertOpen = source.slice(source.indexOf("function assertWorkspaceStillOpen("), source.indexOf("async function withSelectedWorkspace("));
+  const core = vm.runInNewContext(assertOpen + source.slice(resolverStart, resolverEnd) + source.slice(coreStart, coreEnd) + '\n({ resolveHandoffTarget, markHandoffReadyCore })', context);
   return { a, b, state, context, ...core };
 }
 

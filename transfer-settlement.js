@@ -120,7 +120,7 @@ function assertLocalProcessesIdle(rows, oldPid, allowCurrentOwner, currentPid = 
     const chain = new Set();
     let cursor = row;
     while (cursor && cursor.ProcessId !== 0 && !checked.has(cursor.ProcessId)) {
-      if (chain.has(cursor.ProcessId)) throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE");
+      if (chain.has(cursor.ProcessId)) throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE: pid cycle in process snapshot");
       chain.add(cursor.ProcessId);
       cursor = cursor.ParentProcessId === 0 ? undefined : processes.get(cursor.ParentProcessId);
     }
@@ -151,12 +151,13 @@ function assertLocalProcessesIdle(rows, oldPid, allowCurrentOwner, currentPid = 
         // A transport born under this different, live producer cannot belong
         // to the abandoned producer. Do not require its exited Windows login
         // ancestors to remain alive; verify every child/parent generation.
-        if (!birthChainVerified) throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE");
+        if (!birthChainVerified) throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE: transport creation time missing");
         break;
       }
       if (cursor.ProcessId === 0 || cursor.ParentProcessId === 0) break;
       const parent = processes.get(cursor.ParentProcessId);
-      if (!parent || createdAt(parent) > createdAt(cursor)) throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE");
+      if (!parent || createdAt(parent) > createdAt(cursor))
+        throw new Error("LOCAL_PROCESS_ANCESTRY_UNAVAILABLE: " + transport.Name + (parent ? " parent PID reused" : " parent missing"));
       birthChainVerified &&= Number.isFinite(createdAt(parent)) && Number.isFinite(createdAt(cursor));
       cursor = parent;
     }
@@ -188,13 +189,13 @@ async function localTransferExitProof(instanceId, allowCurrentOwner = false) {
   return assertLocalProcessesIdle(rows, oldPid, allowCurrentOwner, process.pid, oldStartedAt);
 }
 
-function settlementProbeCommand(root, quote) {
+function settlementProbeCommand(root, quote, protocol = "staged-tar-v1") {
   const source = fs.readFileSync(path.join(__dirname, "transfer-settlement-probe.py"), "utf8");
   const encoded = zlib.deflateSync(Buffer.from(source, "utf8")).toString("base64");
   const loader = "import base64,zlib,sys; code=zlib.decompress(base64.b64decode(sys.argv[1])); sys.argv=sys.argv[1:]; exec(compile(code,'simple_sftp_settlement_probe','exec'))";
   const receiverHash = require("node:crypto").createHash("sha256")
     .update(fs.readFileSync(path.join(__dirname, "staged-tar-receive.py"))).digest("hex");
-  return `python3 -B -c ${quote(loader)} ${quote(encoded)} ${quote(root)} ${quote(receiverHash)} ${quote("staged-tar-v1")}`;
+  return `python3 -B -c ${quote(loader)} ${quote(encoded)} ${quote(root)} ${quote(receiverHash)} ${quote(protocol)}`;
 }
 
 module.exports = { READ_ONLY_SETTLEMENT_METHODS, clientRequestKey, simpleExperimentRequestKey, retryIdentity, assertLocalProcessesIdle, localTransferExitProof, settlementProbeCommand, sshForwardOnly };

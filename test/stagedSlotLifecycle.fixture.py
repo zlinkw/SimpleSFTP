@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -19,8 +20,33 @@ import tempfile
 import time
 import zlib
 
-receiver_path, engine_path = sys.argv[1], sys.argv[2]
-project = tempfile.mkdtemp(prefix="staged-slot-lifecycle-")
+SECTION = sys.argv[3] if len(sys.argv) > 3 else "core"
+if SECTION not in ("core", "release"):
+    raise ValueError("unknown staged-slot fixture section: " + SECTION)
+project = os.path.abspath(tempfile.mkdtemp(prefix="staged-slot-lifecycle-"))
+
+# Each CLI is standalone. Read it once across the WSL mount and keep the original
+# filename and bytes for every subprocess, source check and import in this section.
+checkout = Path(__file__).resolve(strict=True).parent.parent
+programs = Path(project) / "fixture-cli"
+programs.mkdir(mode=0o700)
+
+
+def local_program(source, name):
+    original = Path(source)
+    if original != checkout / name or original.resolve(strict=True) != original or not original.is_file():
+        raise ValueError("unexpected production script: " + source)
+    content = original.read_bytes()
+    target = programs / name
+    with target.open("xb") as stream:
+        stream.write(content)
+    if target.read_bytes() != content:
+        raise ValueError("fixture script differs from checkout: " + name)
+    return str(target)
+
+
+receiver_path = local_program(sys.argv[1], "staged-tar-receive.py")
+engine_path = local_program(sys.argv[2], "cleanup-files.py")
 
 _TICK_ON = os.environ.get("STAGED_FIXTURE_TICKS") == "1"  # diagnostics only: stderr timing lines, stdout untouched
 _TICK_LAST = [time.monotonic()]
@@ -131,7 +157,7 @@ def call(request, stdin=b""):
     missing = [key for key in required if request.get(key) is None]
     assert not missing, "fixture receiver request (%s) missing key(s): %s :: %r" % (mode or "tar-receive", missing, request)
     return subprocess.run([sys.executable, "-B", "-X", "utf8", receiver_path, encode(request)],
-                          input=stdin, capture_output=True, timeout=8)
+                          cwd=project, input=stdin, capture_output=True, timeout=8)
 
 
 def tree_hash(root):
@@ -174,65 +200,72 @@ def slot_generation(slot):
         return json.loads(handle.read())
 
 
-# Two committed generations occupy exactly the two slots.
-land(GEN_A, payload_bytes("A"))
-land(GEN_B, payload_bytes("B"))
-assert slot_generation("0")["generation"] == GEN_A and slot_generation("0")["status"] == "committed"
-assert slot_generation("1")["generation"] == GEN_B and slot_generation("1")["status"] == "committed"
-assert open(os.path.join(project, "out", "large.bin"), "rb").read() == payload_bytes("B")
+def verify_core_lifecycle():
+    # Two committed generations occupy exactly the two slots.
+    land(GEN_A, payload_bytes("A"))
+    land(GEN_B, payload_bytes("B"))
+    assert slot_generation("0")["generation"] == GEN_A and slot_generation("0")["status"] == "committed"
+    assert slot_generation("1")["generation"] == GEN_B and slot_generation("1")["status"] == "committed"
+    assert open(os.path.join(project, "out", "large.bin"), "rb").read() == payload_bytes("B")
 
-# Inventory is read-only and NEVER proposes the retained window.
-before = tree_hash(project)
-report = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY}).stdout)
-assert report["stale"] == [] and len(report["held"]) == 2, report
-assert tree_hash(project) == before, "inventory mutated the staging tree"
+    # Inventory is read-only and NEVER proposes the retained window.
+    before = tree_hash(project)
+    report = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY}).stdout)
+    assert report["stale"] == [] and len(report["held"]) == 2, report
+    assert tree_hash(project) == before, "inventory mutated the staging tree"
 
-# Admission preview for the incoming third generation names exactly the OLDEST slot as leaving.
-report = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY, "generation": GEN_C}).stdout)
-assert [row["path"] for row in report["stale"]] == [STAGING + "/" + DID + "/0"], report
-assert report["stale"][0]["type"] == "directory" and report["stale"][0]["generation"] == GEN_A
-assert [row["path"] for row in report["held"]] == [STAGING + "/" + DID + "/1"]
-assert tree_hash(project) == before, "admission preview mutated the staging tree"
+    # Admission preview for the incoming third generation names exactly the OLDEST slot as leaving.
+    report = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY, "generation": GEN_C}).stdout)
+    assert [row["path"] for row in report["stale"]] == [STAGING + "/" + DID + "/0"], report
+    assert report["stale"][0]["type"] == "directory" and report["stale"][0]["generation"] == GEN_A
+    assert [row["path"] for row in report["held"]] == [STAGING + "/" + DID + "/1"]
+    assert tree_hash(project) == before, "admission preview mutated the staging tree"
 
-# While both generations are retained, the third must fail closed.
-blocked = call({"mode": "chunkStatus", "root": project, "identity": KEY, "generation": GEN_C,
-                "entries": [{"path": "out/large.bin", "sha256": "0" * 64, "size": 10}]})
-assert blocked.returncode != 0 and b"TRANSFER_STAGE_PENDING" in blocked.stderr, blocked.stderr[-500:]
+    # While both generations are retained, the third must fail closed.
+    blocked = call({"mode": "chunkStatus", "root": project, "identity": KEY, "generation": GEN_C,
+                    "entries": [{"path": "out/large.bin", "sha256": "0" * 64, "size": 10}]})
+    assert blocked.returncode != 0 and b"TRANSFER_STAGE_PENDING" in blocked.stderr, blocked.stderr[-500:]
 
-# The confirmed managed executor removes EXACTLY the leaving slot subtree (entry-bound,
-# parent-cd, non-overwriting), then absence is verified by the next real admission.
-spec = importlib.util.spec_from_file_location("cleanup_engine", engine_path)
-engine = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(engine)
-root, identity = engine.root_guard(project)
-leaving = report["stale"][0]["path"]
-inspection = engine.batch_inspect(root, identity, {"authorizationMode": "confirmed_paths",
-                                                   "operationId": "lifecycle-fixture",
-                                                   "targets": [{"relativePath": leaving, "type": "directory"}]})
-row = inspection["targets"][0]
-kept_slot1 = tree_hash(os.path.join(project, STAGING, DID, "1"))
-receipt = engine.delete_fast(root, identity, {"rootIdentity": identity, "operationId": "lifecycle-fixture",
-                                              "authorizationMode": "confirmed_paths",
-                                              "entries": [{key: row[key] for key in
-                                                           ("relativePath", "type", "absolutePath", "device", "inode") if key in row}]})
-assert receipt["ok"], receipt
-assert not os.path.lexists(os.path.join(project, leaving)), "leaving slot still present after confirmed delete"
-assert tree_hash(os.path.join(project, STAGING, DID, "1")) == kept_slot1, "retained generation was touched"
+    # The confirmed managed executor removes EXACTLY the leaving slot subtree (entry-bound,
+    # parent-cd, non-overwriting), then absence is verified by the next real admission.
+    spec = importlib.util.spec_from_file_location("cleanup_engine", engine_path)
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+    root, identity = engine.root_guard(project)
+    leaving = report["stale"][0]["path"]
+    inspection = engine.batch_inspect(root, identity, {"authorizationMode": "confirmed_paths",
+                                                       "operationId": "lifecycle-fixture",
+                                                       "targets": [{"relativePath": leaving, "type": "directory"}]})
+    assert inspection["ok"] and inspection["rootIdentity"] == identity
+    row, = inspection["targets"]
+    assert not row.get("missing") and row["relativePath"] == leaving and row["type"] == "directory"
+    assert row["absolutePath"] == os.path.join(root, leaving)
+    kept_slot1 = tree_hash(os.path.join(project, STAGING, DID, "1"))
+    receipt = engine.delete_fast(root, identity, {"rootIdentity": identity, "operationId": "lifecycle-fixture",
+                                                  "authorizationMode": "confirmed_paths",
+                                                  "entries": [{key: row[key] for key in
+                                                               ("relativePath", "type", "device", "inode", "size", "mtime",
+                                                                "fingerprint", "inventory")}]})
+    assert receipt["ok"], receipt
+    assert not os.path.lexists(os.path.join(project, leaving)), "leaving slot still present after confirmed delete"
+    assert tree_hash(os.path.join(project, STAGING, DID, "1")) == kept_slot1, "retained generation was touched"
 
-# The freed slot now admits the third generation and it lands byte-exact.
-land(GEN_C, payload_bytes("C"))
-assert open(os.path.join(project, "out", "large.bin"), "rb").read() == payload_bytes("C")
-landed = slot_generation("0")
-assert landed["generation"] == GEN_C and landed["status"] == "committed"
-assert slot_generation("1")["generation"] == GEN_B and slot_generation("1")["status"] == "committed"
-# The retired generation lost its slot to the confirmed cleanup: replaying it must fail closed
-# instead of silently re-landing over the retained window.
-replay = call({"mode": "chunkStatus", "root": project, "identity": KEY, "generation": GEN_A,
-               "entries": [{"path": "out/large.bin", "sha256": "0" * 64, "size": 10}]})
-assert replay.returncode != 0 and b"TRANSFER_STAGE_PENDING" in replay.stderr, replay.stderr[-500:]
-# And the retained window again proposes nothing.
-after = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY}).stdout)
-assert after["stale"] == [] and len(after["held"]) == 2
+    # The freed slot now admits the third generation and it lands byte-exact.
+    land(GEN_C, payload_bytes("C"))
+    assert open(os.path.join(project, "out", "large.bin"), "rb").read() == payload_bytes("C")
+    landed = slot_generation("0")
+    assert landed["generation"] == GEN_C and landed["status"] == "committed"
+    assert slot_generation("1")["generation"] == GEN_B and slot_generation("1")["status"] == "committed"
+    # The retired generation lost its slot to the confirmed cleanup: replaying it must fail closed
+    # instead of silently re-landing over the retained window.
+    replay = call({"mode": "chunkStatus", "root": project, "identity": KEY, "generation": GEN_A,
+                   "entries": [{"path": "out/large.bin", "sha256": "0" * 64, "size": 10}]})
+    assert replay.returncode != 0 and b"TRANSFER_STAGE_PENDING" in replay.stderr, replay.stderr[-500:]
+    # And the retained window again proposes nothing.
+    after = json.loads(call({"mode": "staleReport", "root": project, "identity": KEY}).stdout)
+    assert after["stale"] == [] and len(after["held"]) == 2
+    return leaving
+
 
 # ---------------------------------------------------------------------------
 # r61 hardlink publication contract (artifact pending-alias regression).
@@ -246,11 +279,10 @@ assert after["stale"] == [] and len(after["held"]) == 2
 # Separate sub-roots and identities keep every scenario's two-generation slot pool
 # and artefact tree isolated (no shared state with the lifecycle block above).
 # ---------------------------------------------------------------------------
-import io
-import tarfile
-
-
 def tar_bytes(files):
+    import io
+    import tarfile
+
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name, body in files.items():
@@ -281,60 +313,66 @@ def identity_key(tag):
     return (tag * 32)[:64]
 
 
-mark("tar-publish")
-# --- positive: tar publish onto a legal hard-linked metrics target + pending alias -------
-KEY_T, KEY_C, KEY_N = identity_key("22"), identity_key("33"), identity_key("44")
-GEN_D, GEN_E = "d1" * 32, "e1" * 32
-tar_root = os.path.join(project, "tarcase")
-os.makedirs(tar_root)
-metrics = "test_results/job_metrics.csv"
-alias = "test_results/.job_metrics.csv.5b0e4a3c-1f2d-4c6e-9a7b-0123456789ab.pending"
-control = "test_results/metrics_summary.csv"
-write(metrics, payload_bytes("M1"), tar_root)
-os.link(os.path.join(tar_root, metrics), os.path.join(tar_root, alias))
-write(control, payload_bytes("S1"), tar_root)  # plain single-link control target
-before_target = os.lstat(os.path.join(tar_root, metrics))
-before_alias = os.lstat(os.path.join(tar_root, alias))
-assert before_target.st_ino == before_alias.st_ino and before_target.st_nlink == 2
-published = publish_tar(tar_root, KEY_T, GEN_D, {metrics: payload_bytes("M2"), control: payload_bytes("S2")})
-assert published.returncode == 0, published.stderr.decode()[-2000:]
-after_target = os.lstat(os.path.join(tar_root, metrics))
-after_alias = os.lstat(os.path.join(tar_root, alias))
-assert open(os.path.join(tar_root, metrics), "rb").read() == payload_bytes("M2")
-assert after_target.st_ino != before_target.st_ino, "publish must land a fresh inode, never write through the alias"
-assert os.lstat(os.path.join(tar_root, alias)).st_ino == before_alias.st_ino
-assert os.lstat(os.path.join(tar_root, alias)).st_nlink == 1  # old inode keeps exactly the alias reference
-assert open(os.path.join(tar_root, alias), "rb").read() == payload_bytes("M1"), "pending alias bytes changed"
-assert open(os.path.join(tar_root, control), "rb").read() == payload_bytes("S2"), "plain single-link control target must publish"
+def verify_hardlink_publication():
+    mark("tar-publish")
+    # --- positive: tar publish onto a legal hard-linked metrics target + pending alias -------
+    KEY_T, KEY_C, KEY_N = identity_key("22"), identity_key("33"), identity_key("44")
+    GEN_D, GEN_E = "d1" * 32, "e1" * 32
+    tar_root = os.path.join(project, "tarcase")
+    os.makedirs(tar_root)
+    metrics = "test_results/job_metrics.csv"
+    alias = "test_results/.job_metrics.csv.5b0e4a3c-1f2d-4c6e-9a7b-0123456789ab.pending"
+    control = "test_results/metrics_summary.csv"
+    write(metrics, payload_bytes("M1"), tar_root)
+    os.link(os.path.join(tar_root, metrics), os.path.join(tar_root, alias))
+    write(control, payload_bytes("S1"), tar_root)  # plain single-link control target
+    before_target = os.lstat(os.path.join(tar_root, metrics))
+    before_alias = os.lstat(os.path.join(tar_root, alias))
+    assert before_target.st_ino == before_alias.st_ino and before_target.st_nlink == 2
+    published = publish_tar(tar_root, KEY_T, GEN_D, {metrics: payload_bytes("M2"), control: payload_bytes("S2")})
+    assert published.returncode == 0, published.stderr.decode()[-2000:]
+    after_target = os.lstat(os.path.join(tar_root, metrics))
+    after_alias = os.lstat(os.path.join(tar_root, alias))
+    assert open(os.path.join(tar_root, metrics), "rb").read() == payload_bytes("M2")
+    assert after_target.st_ino != before_target.st_ino, "publish must land a fresh inode, never write through the alias"
+    assert os.lstat(os.path.join(tar_root, alias)).st_ino == before_alias.st_ino
+    assert os.lstat(os.path.join(tar_root, alias)).st_nlink == 1  # old inode keeps exactly the alias reference
+    assert open(os.path.join(tar_root, alias), "rb").read() == payload_bytes("M1"), "pending alias bytes changed"
+    assert open(os.path.join(tar_root, control), "rb").read() == payload_bytes("S2"), "plain single-link control target must publish"
 
-# --- positive: chunk publish obeys the SAME target contract (guard at the chunk commit) ----
-chunk_root = os.path.join(project, "chunkcase")
-os.makedirs(chunk_root)
-chunk_file = "work2/metrics_case.csv"
-chunk_alias = "work2/.metrics_case.csv.0f0e0d0c-0b0a-0908-0706-0504030201ff.pending"
-write(chunk_file, payload_bytes("C1"), chunk_root)
-os.link(os.path.join(chunk_root, chunk_file), os.path.join(chunk_root, chunk_alias))
-chunk_before = os.lstat(os.path.join(chunk_root, chunk_file))
-land(GEN_E, payload_bytes("C2"), root=chunk_root, identity=KEY_C, path=chunk_file)
-chunk_after = os.lstat(os.path.join(chunk_root, chunk_file))
-assert open(os.path.join(chunk_root, chunk_file), "rb").read() == payload_bytes("C2")
-assert chunk_after.st_ino != chunk_before.st_ino
-assert os.lstat(os.path.join(chunk_root, chunk_alias)).st_ino == chunk_before.st_ino
-assert open(os.path.join(chunk_root, chunk_alias), "rb").read() == payload_bytes("C1")
+    # --- positive: chunk publish obeys the SAME target contract (guard at the chunk commit) ----
+    chunk_root = os.path.join(project, "chunkcase")
+    os.makedirs(chunk_root)
+    chunk_file = "work2/metrics_case.csv"
+    chunk_alias = "work2/.metrics_case.csv.0f0e0d0c-0b0a-0908-0706-0504030201ff.pending"
+    write(chunk_file, payload_bytes("C1"), chunk_root)
+    os.link(os.path.join(chunk_root, chunk_file), os.path.join(chunk_root, chunk_alias))
+    chunk_before = os.lstat(os.path.join(chunk_root, chunk_file))
+    land(GEN_E, payload_bytes("C2"), root=chunk_root, identity=KEY_C, path=chunk_file)
+    chunk_after = os.lstat(os.path.join(chunk_root, chunk_file))
+    assert open(os.path.join(chunk_root, chunk_file), "rb").read() == payload_bytes("C2")
+    assert chunk_after.st_ino != chunk_before.st_ino
+    assert os.lstat(os.path.join(chunk_root, chunk_alias)).st_ino == chunk_before.st_ino
+    assert open(os.path.join(chunk_root, chunk_alias), "rb").read() == payload_bytes("C1")
 
-# --- negatives: the pre-existing protections stay exactly in force --------------------------
-neg_root = os.path.join(project, "negcase")
-os.makedirs(os.path.join(neg_root, "locked_dir", "x.bin"))
-link_target = write("link_target.bin", payload_bytes("L1"), neg_root)
-os.symlink("link_target.bin", os.path.join(neg_root, "sym.bin"))
-rejected_dir = publish_tar(neg_root, KEY_N, GEN_D, {"locked_dir/x.bin": payload_bytes("X2")})
-assert rejected_dir.returncode != 0 and b"unsafe publication target" in rejected_dir.stderr, rejected_dir.stderr[-800:]
-assert os.path.isdir(os.path.join(neg_root, "locked_dir", "x.bin")) and os.listdir(os.path.join(neg_root, "locked_dir", "x.bin")) == []
-GEN_N2 = "e2" * 32
-rejected_link = publish_tar(neg_root, KEY_N, GEN_N2, {"sym.bin": payload_bytes("Y2")})
-assert rejected_link.returncode != 0 and b"unsafe publication target" in rejected_link.stderr, rejected_link.stderr[-800:]
-assert os.readlink(os.path.join(neg_root, "sym.bin")) == "link_target.bin"
-assert open(link_target, "rb").read() == payload_bytes("L1")
+    # --- negatives: the pre-existing protections stay exactly in force --------------------------
+    neg_root = os.path.join(project, "negcase")
+    os.makedirs(os.path.join(neg_root, "locked_dir", "x.bin"))
+    link_target = write("link_target.bin", payload_bytes("L1"), neg_root)
+    os.symlink("link_target.bin", os.path.join(neg_root, "sym.bin"))
+    rejected_dir = publish_tar(neg_root, KEY_N, GEN_D, {"locked_dir/x.bin": payload_bytes("X2")})
+    assert rejected_dir.returncode != 0 and b"unsafe publication target" in rejected_dir.stderr, rejected_dir.stderr[-800:]
+    assert os.path.isdir(os.path.join(neg_root, "locked_dir", "x.bin")) and os.listdir(os.path.join(neg_root, "locked_dir", "x.bin")) == []
+    GEN_N2 = "e2" * 32
+    rejected_link = publish_tar(neg_root, KEY_N, GEN_N2, {"sym.bin": payload_bytes("Y2")})
+    assert rejected_link.returncode != 0 and b"unsafe publication target" in rejected_link.stderr, rejected_link.stderr[-800:]
+    assert os.readlink(os.path.join(neg_root, "sym.bin")) == "link_target.bin"
+    assert open(link_target, "rb").read() == payload_bytes("L1")
+
+
+if SECTION == "core":
+    leaving = verify_core_lifecycle()
+    verify_hardlink_publication()
 
 # ---------------------------------------------------------------------------
 mark("expiry-contract")
@@ -371,7 +409,7 @@ def engine(request):
         assert re.fullmatch(r"job-[a-f0-9]{48}", batch), target
         assert target.get("destination") == "clean_dir/" + batch + "/" + target["relativePath"], target
     done = subprocess.run([sys.executable, "-B", "-X", "utf8", engine_path],
-                          input=json.dumps(request).encode("utf-8"), capture_output=True, timeout=15)
+                          cwd=project, input=json.dumps(request).encode("utf-8"), capture_output=True, timeout=15)
     assert done.returncode == 0, done.stderr.decode()[-1500:]
     return json.loads(done.stdout.decode("utf-8").strip().split("\n").pop())
 
@@ -408,7 +446,6 @@ def resume_checkpoint(row):
     row.pop("terminalAt", None)
 
 
-SECTION = sys.argv[3] if len(sys.argv) > 3 else "core"  # 0.2.114 timing split: core and release spawn independently
 if SECTION == "release":
     # --- 0.2.114: a user-CONFIRMED early release must actually succeed under the same under-lock
     # --- recheck, and NOTHING else may loosen. A committed slot one minute past its terminal moment

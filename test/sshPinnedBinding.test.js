@@ -25,6 +25,76 @@ test('bound SSH preserves the requested argv and verifies its authentication', a
   await assert.rejects(sandbox.check(binding), /SSH_BINDING_CHANGED/);
 });
 
+test('staging conflicts keep the requested Worker identity and recheck the original SSH binding before reading slots', async () => {
+  const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
+  const extract = name => {
+    const start = source.search(new RegExp('^(?:async )?function ' + name + '[(]', 'm'));
+    const end = source.indexOf('\n}', start) + 2;
+    assert.ok(start >= 0 && end > start, name);
+    return source.slice(start, end);
+  };
+  const program = ['normalizeSshPort', 'boundSshIdentity', 'parsedSshConfiguration', 'assertBoundSshIdentity',
+    'directSyncTarget', 'directSyncRelativePath', 'transferScope64', 'stagedScope', 'stagedLogicalKey',
+    'stagedSlotStageBlock', 'stagedSlotStaleReport', 'attachStagedStageBlock', 'syncServerToServerFpsyncCore'].map(extract).join('\n');
+  const target = (id, host) => ({ id, host, user: 'alice', port: 2222, remotePath: '/project', projectBoundTarget: true,
+    taskObservationRoot: '/project', sshBinding: { alias: host, requestedUser: 'alice', requestedPort: 2222,
+      hostname: host + '.example', user: 'alice', port: 2222, authentication: [] } });
+  const file = 'work_dirs/p/result.txt', digest = 'a'.repeat(64);
+  for (const mode of ['bound', 'changed', 'unnamed']) {
+    const destination = target(mode === 'unnamed' ? undefined : 'worker-b', 'transfer-alias');
+    const checks = [], probes = [];
+    let blocked = false;
+    const sandbox = { Buffer, crypto, path: require('node:path'), process: { env: {} },
+      requestedTransferCompression: () => 'none', selectTransferCompression: async () => ({ compression: 'none' }),
+      registeredTaskRoots: () => [], fileResourceInput: () => ({}), remoteResourceServer: t => t.host,
+      withFileResourceLeases: (_inputs, work) => work(), transferTimeoutMs: () => 1000, transferContext: { getStore: () => undefined },
+      partitionTransferPaths: paths => [paths], FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
+      stagedSlotExpirySettings: () => ({ enabled: false, expiryMs: 86400000 }), currentApiRequestContext: () => undefined,
+      inspectRemoteBatchFiles: async t => ({ files: t.host === 'source-alias' ? { [file]: { sha256: digest, size: 1 } } : {} }),
+      sshConfigInspectionTransport: async args => {
+        const alias = args.at(-1).split('@').pop();
+        checks.push(alias);
+        const hostname = blocked && mode === 'changed' ? 'replacement.example' : alias + '.example';
+        return 'hostname ' + hostname + '\nuser alice\nport 2222\n';
+      },
+      transferPartitionedTar: async () => {
+        blocked = true;
+        throw Object.assign(Error('TRANSFER_STAGE_PENDING: retained'), { stagingLane: 1 });
+      },
+      stagedSlotStaleReportCommand: (_t, identity, generation) => ({ identity, generation }),
+      runRemoteBatchSsh: async (t, command) => {
+        probes.push({ target: t, command });
+        const leaving = { path: 'simple_cluster/.simple-sftp-staging/d-' + command.identity.slice(0, 24) + '/0',
+          identity: command.identity, generation: 'b'.repeat(64), status: 'committed', locked: false };
+        return JSON.stringify({ stale: [leaving], slots: [leaving], held: [] });
+      } };
+    const run = vm.runInNewContext(program + '\nsyncServerToServerFpsyncCore', sandbox);
+    await assert.rejects(run({ apiMode: true, source: target('worker-a', 'source-alias'), destination,
+      confirm: true, pathConfirmed: true, expectedSourceHashes: { [file]: digest }, relativePaths: [file],
+      retentionKey: 'fixture', generation: 'c'.repeat(64) }, { report() {} }), error => {
+      assert.match(error.message, /^TRANSFER_STAGE_PENDING: retained/);
+      assert.deepEqual(checks, ['source-alias', 'transfer-alias', 'transfer-alias']);
+      if (mode === 'changed') {
+        assert.equal(error.stageBlock, undefined);
+        assert.equal(probes.length, 0);
+      } else {
+        assert.equal(probes.length, 1);
+        assert.equal(probes[0].target.projectBoundTarget, true);
+        assert.deepEqual(JSON.parse(JSON.stringify(probes[0].target.sshBinding)), destination.sshBinding);
+        const block = error.apiData.stageBlock;
+        assert.equal(block.destination.id, destination.id || '');
+        assert.equal(block.destination.host, 'transfer-alias');
+        assert.equal(block.destination.sshBinding, undefined);
+        assert.equal(block.lane, 1);
+        assert.equal(block.releaseCandidate, mode === 'bound');
+        assert.equal(probes[0].command.identity, block.identity);
+        assert.equal(probes[0].command.generation, block.incomingGeneration);
+      }
+      return true;
+    });
+  }
+});
+
 test('project-bound upload retains the observed task socket', () => {
   const source = fs.readFileSync(require.resolve('../extension.js'), 'utf8');
   const first = source.indexOf('function resolveProjectBoundUpload('), last = source.indexOf('\n}', first) + 2;
@@ -123,9 +193,11 @@ test('local private key reaches both SSH endpoints without entering remote comma
   assert.deepEqual(Array.from(args).slice(0,2),['-i','C:/keys/local key']);
   assert.equal(args.at(-2),'alias');assert.equal(args.at(-1),'echo ok');
   assert.equal(getArgs({host:'alias',username:'alice'},'true').includes('-i'),false);
+  const relayStart=source.indexOf('function requiresHostRelay('), relayEnd=source.indexOf('async function transferChunkedServerFile(',relayStart);
+  const requiresHostRelay=vm.runInNewContext(source.slice(relayStart,relayEnd)+'\nrequiresHostRelay',{DISABLE_REMOTE_HASH_CACHE:false});
   const start=source.indexOf('async function transferPartitionedTarCore('),end=source.indexOf('function fpsyncProgressTitle(',start);
   const calls=[];
-  const sandbox={require,Promise,Math,Number,Buffer,FPSYNC_PARALLEL_STREAMS:2,FPSYNC_MAX_BATCH_BYTES:512*1024*1024,
+  const sandbox={require,Promise,Math,Number,Buffer,requiresHostRelay,FPSYNC_PARALLEL_STREAMS:2,FPSYNC_MAX_BATCH_BYTES:512*1024*1024,
     partitionTransferPaths:paths=>[paths],relayTarFilesCore:async(from,to,paths)=>calls.push({from,to,paths}),
     currentRemoteTransferGuard:()=>{throw Error('direct remote command must not be built')}};
   vm.createContext(sandbox);vm.runInContext(source.slice(start,end)+'\nthis.run=transferPartitionedTarCore;',sandbox);
@@ -136,7 +208,7 @@ test('local private key reaches both SSH endpoints without entering remote comma
   }
   assert.equal(calls.length,2);assert.equal(calls[0].from.privateKeyPath,'C:/keys/local key');assert.equal(calls[1].to.privateKeyPath,'C:/keys/local key');
   const c=source.indexOf('async function transferChunkedServerFile('),d=source.indexOf('async function transferPartitionedTar(',c),chunkCalls=[];
-  const chunkBox={Number,JSON,Buffer,transferContext:{getStore:()=>undefined},remoteTransferOutcomeUnknown:()=>false,
+  const chunkBox={Number,JSON,Buffer,requiresHostRelay,transferContext:{getStore:()=>undefined},remoteTransferOutcomeUnknown:()=>false,
     stagedLogicalKey:()=> 'id',directSyncRelativePath:v=>v,transferScope64:v=>v,chunkTransferCommand:(_target,request)=>request.mode,
     currentRemoteTransferGuard:()=>({command:'status',header:Buffer.alloc(0)}),runRemoteBatchSsh:async()=>JSON.stringify({offset:0,chunkBytes:8*1024*1024}),
     compressionStreamCommand:()=>'',shellQuote:v=>v,relayTarFilesCore:async(from,to,_paths,_timeout,options)=>chunkCalls.push({from,to,options})};

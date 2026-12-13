@@ -94,6 +94,241 @@ test("pending scope projection preserves its original project identity after res
   assert.equal(state.operations.some(item => item.operationId === "scoped-old"), true);
 });
 
+test("scoped code sync includes prior managed paths and sync records without claiming unrelated uploads", async () => {
+  const origin = { host: 'worker', port: 22, remotePath: '/project' };
+  const params = { managedScopedManifest: true, managedScopePaths: ['src'], manifest: { 'run.py': {size:1} } };
+  const scope = __test.workspaceUploadTransferScope(params, origin, 'sync');
+  assert.deepEqual(scope.resources.map(r => r.path), ['/project/run.py', '/project/simple_cluster/code_sync_manifest.json',
+    '/project/simple_cluster/code_sync_state.json', '/project/src', '/project/zlk_cluster/code_sync_manifest.json']);
+  const all = __test.workspaceUploadTransferScope({manifest:params.manifest}, origin, 'all');
+  assert.deepEqual(all.resources.map(r => r.path), ['/project']);
+  assert.throws(() => __test.workspaceUploadTransferScope({...params,managedScopePaths:['../x']}, origin, 'unsafe'));
+  const globalState = storage(), key = 'a'.repeat(64);
+  __test.setTransferSettlementTestContext({globalState, instanceId:'owner'});
+  const pending = {stage:['worker:22','/project','upload'], resources:[{server:'worker:22',path:'/project/plans/old.bin'}]};
+  await __test.beginTransferOperation('unresolved', 'owner', true, key, undefined, pending);
+  __test.setTransferSettlementTestContext({globalState, instanceId:'current'});
+  const attempt = (id, targets) => __test.beginTransferOperation(id, 'current', true, key, undefined, targets);
+  await assert.rejects(attempt('whole', all), e => e.apiData?.blockedOperationId === 'unresolved' && !e.apiData.blockedRequestKey);
+  await assert.rejects(attempt('same', pending), e => e.apiData?.blockedRequestKey === key);
+  await attempt('sync', scope);
+  await assert.rejects(attempt('same-state', __test.workspaceUploadTransferScope({...params,managedScopePaths:['x'],manifest:{}}, origin, 'sync2')),
+    e => e.apiData?.blockedOperationId === 'sync' && !e.apiData.blockedRequestKey);
+});
+
+test("a filtered inventory can read separate code while the original upload remains unresolved", async () => {
+  const globalState = storage(), server = "worker:22", root = "/project";
+  const retained = { stage: [server, root, "upload-files"], resources: [{ server, path: root + "/plans/pending.bin" }] };
+  __test.setTransferSettlementTestContext({ globalState, instanceId: "old" });
+  await __test.beginTransferOperation("old-upload", "old", true, "a".repeat(64), undefined, retained);
+  __test.setTransferSettlementTestContext({ globalState, instanceId: "current" });
+  const selected = { explicitOnly: true, scopes: ["train.py", "configs"], includes: [], topExcluded: [], nestedExcluded: [], generated: [], held: [] };
+  const inspect = (id, codeScope) => __test.beginTransferOperation(id, "current", false, "b".repeat(64), undefined, {
+    stage: ["file-operation", root, id],
+    resources: [{ server, path: root, access: "read", codeScope }],
+  });
+  await assert.rejects(inspect("parent-read", { ...selected, scopes: ["plans"] }), /old-upload/);
+  await assert.rejects(inspect("unsafe-filter", { ...selected, scopes: ["../outside"] }), /old-upload/);
+  await inspect("code-read", selected);
+  const state = await __test.listTransferOperationState({ includeScopes: true });
+  assert.ok(state.pendingScopes.some(row => row.operationId === "old-upload"));
+});
+
+function isolatedProfile() {
+  const fs = require("node:fs"), path = require("node:path");
+  const globalStorageUri = { fsPath: fs.mkdtempSync(path.join(require("node:os").tmpdir(), "sftp-two-windows-")) };
+  return (instanceId, globalState = storage(), atomicWriteText) => {
+    const file = require.resolve("../extension.js"), other = new Module(file, module);
+    other.filename = file; other.paths = module.paths;
+    const stub = { TreeItem: class {}, window: {}, workspace: { workspaceFolders: [] } };
+    other.require = name => {
+      if (name === "vscode") return stub;
+      const dependency = Module.prototype.require.call(other, name);
+      if (name === "./state-store" && atomicWriteText) return { ...dependency, atomicWriteText };
+      if (name === "./host-operation-lease.js") return { ...dependency,
+        HostOperationLeaseManager: class extends dependency.HostOperationLeaseManager {
+          constructor(options) { super({ ...options, windowId: instanceId }); }
+        } };
+      return dependency;
+    };
+    other._compile(fs.readFileSync(file, "utf8"), file);
+    const api = other.exports.__test;
+    api.setTransferSettlementTestContext({ globalState, instanceId, globalStorageUri });
+    return api;
+  };
+}
+
+test("two hosts with separate VS Code caches keep each other's receipts and see settlements", async () => {
+  const openHost = isolatedProfile();
+  const old = storage();
+  await old.update("simple-sftp-transfer-settlement.v1", [{
+    operationId:"old", operationInstanceId:"previous", status:"outcomeUnknown", requestKey:"1".repeat(64)
+  }]);
+  const a = openHost("a", old), b = openHost("b");
+  assert.equal((await b.listTransferOperationState()).operations.length, 0);
+  await a.beginTransferOperation("first", "a", true, "2".repeat(64));
+  await b.beginTransferOperation("second", "b", true, "3".repeat(64));
+  await assert.rejects(b.beginTransferOperation("first", "b", true, "4".repeat(64)), /请求身份已使用/);
+  assert.equal((await a.listTransferOperationState()).operations.length, 3);
+  await a.finishTransferOperation("first");
+  await b.finishTransferOperation("second");
+  for (const host of [a, b, openHost("reloaded")]) {
+    const state = await host.listTransferOperationState();
+    assert.deepEqual(state.operations.map(row => row.operationId), ["old"]);
+    assert.deepEqual(state.settledOperations.map(row => [row.operationId, row.operationInstanceId]),
+      [["first", "a"], ["second", "b"]]);
+  }
+});
+
+test("a late legacy cache imports its unresolved upload even after the empty window wrote first", async () => {
+  const openHost = isolatedProfile(), legacy = storage();
+  const old = { operationId: "previous", operationInstanceId: "owner", status: "outcomeUnknown",
+    requestKey: "1".repeat(64), remoteMutation: true, origin: { method: "upload.files" } };
+  await legacy.update("simple-sftp-transfer-settlement.v1", [old]);
+  const first = openHost("empty");
+  await first.beginTransferOperation("first", "empty", true, "2".repeat(64));
+  await first.finishTransferOperation("first");
+  const late = openHost("late", legacy);
+  assert.deepEqual((await late.listTransferOperationState()).operations.map(row => row.operationId), ["previous"]);
+  for (const host of [first, openHost("restart")]) {
+    const state = await host.listTransferOperationState();
+    assert.equal(state.operations[0].operationInstanceId, "owner");
+    assert.equal(state.operations[0].status, "outcomeUnknown");
+    assert.equal(state.settledOperations[0].operationId, "first");
+    await assert.rejects(host.beginTransferOperation("blocked", "", true, old.requestKey),
+      error => error.apiData?.blockedOperationId === old.operationId);
+  }
+});
+
+test("a stale unknown cache cannot resurrect a settled legacy receipt, including after pruning", async () => {
+  for (const settledAt of [new Date().toISOString(), "2000-01-01T00:00:00.000Z"]) {
+    const openHost = isolatedProfile(), current = storage(), stale = storage();
+    const row = { operationId: "previous", operationInstanceId: "owner", requestKey: "1".repeat(64) };
+    await current.update("simple-sftp-transfer-settlement.v1", [{ ...row, status: "settled", settledAt }]);
+    await stale.update("simple-sftp-transfer-settlement.v1", [{ ...row, status: "outcomeUnknown" }]);
+    await openHost("current", current).listTransferOperationState();
+    const late = openHost("late", stale);
+    const state = await late.listTransferOperationState();
+    assert.deepEqual(state.operations, []);
+    assert.equal(state.settledOperations.length, settledAt.startsWith("2000") ? 0 : 1);
+    await late.beginTransferOperation("next", "late", true, row.requestKey);
+    await late.finishTransferOperation("next");
+    assert.deepEqual((await openHost("restart", stale).listTransferOperationState()).operations, []);
+  }
+});
+
+test("a competing start rejects only the losing identity in a coalesced write", async () => {
+  const openHost = isolatedProfile(), a = openHost("a"), b = openHost("b");
+  const starts = await Promise.allSettled([
+    a.beginTransferOperation("same", "a", true, "1".repeat(64)),
+    b.beginTransferOperation("same", "b", true, "2".repeat(64)),
+    a.beginTransferOperation("only-a", "a", true, "3".repeat(64)),
+    b.beginTransferOperation("only-b", "b", true, "4".repeat(64)),
+  ]);
+  assert.deepEqual(starts.slice(2).map(item => item.status), ["fulfilled", "fulfilled"]);
+  const rejected = starts.filter(item => item.status === "rejected");
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.code, "TRANSFER_LEDGER_CONFLICT");
+  assert.equal(rejected[0].reason.apiData.notStarted, true);
+  const winner = starts[0].status === "fulfilled" ? "a" : "b";
+  for (const host of [a, b, openHost("restart")]) {
+    const state = await host.listTransferOperationState();
+    assert.deepEqual(state.operations.map(row => row.operationId).sort(), ["only-a", "only-b", "same"]);
+    const same = state.operations.find(row => row.operationId === "same");
+    assert.equal(same.operationInstanceId, winner);
+    assert.equal(same.status, host === (winner === "a" ? a : b) ? "running" : "outcomeUnknown");
+    assert.deepEqual(state.settledOperations, []);
+  }
+});
+
+test("two windows cannot reserve the same upload path using different operation and request IDs", async () => {
+  const openHost = isolatedProfile();
+  const scope = { stage: ["worker:22", "/project", "upload-files:test"],
+    resources: [{ server: "worker:22", path: "/project/file" }] };
+  const starts = await Promise.allSettled([
+    openHost("a").beginTransferOperation("first", "a", true, "1".repeat(64), undefined, scope),
+    openHost("b").beginTransferOperation("second", "b", true, "2".repeat(64), undefined, scope),
+  ]);
+  const rejected = starts.filter(item => item.status === "rejected");
+  assert.equal(rejected.length, 1);
+  const winner = starts[0].status === "fulfilled" ? "first" : "second";
+  assert.equal(rejected[0].reason.apiData.blockedOperationId, winner);
+  const state = await openHost("restart").listTransferOperationState();
+  assert.deepEqual(state.operations.map(row => row.operationId), [winner]);
+  assert.deepEqual(state.settledOperations, []);
+});
+
+test("failed-start correction cannot settle a different persisted owner", async () => {
+  const openHost = isolatedProfile(), { atomicWriteText } = require("../state-store");
+  const owner = { operationId: "same", operationInstanceId: "previous", status: "outcomeUnknown",
+    requestKey: "1".repeat(64), remoteMutation: true, origin: { method: "upload.files" } };
+  let first = true;
+  const host = openHost("active", storage(), async (file, text, options) => {
+    if (!first) return atomicWriteText(file, text, options);
+    first = false;
+    await atomicWriteText(file, JSON.stringify([owner]), options);
+    throw new Error("synthetic persistence failure");
+  });
+  await assert.rejects(host.beginTransferOperation("same", "active", true, "2".repeat(64)),
+    error => error.apiData?.notStarted === true);
+  for (const reader of [host, openHost("restart")]) {
+    const state = await reader.listTransferOperationState();
+    assert.equal(state.operations[0].operationInstanceId, "previous");
+    assert.equal(state.operations[0].status, "outcomeUnknown");
+    assert.deepEqual(state.settledOperations, []);
+    await assert.rejects(reader.beginTransferOperation("replay", "", true, owner.requestKey),
+      error => error.apiData?.blockedOperationId === owner.operationId);
+  }
+});
+
+test("a shared storage failure does not mark an already dispatched operation as not started", async () => {
+  const openHost = isolatedProfile(), { atomicWriteText } = require("../state-store");
+  let locked = false;
+  const host = openHost("active", storage(), async (...args) => {
+    if (locked) throw new Error("synthetic persistence failure");
+    await atomicWriteText(...args);
+  });
+  await host.beginTransferOperation("existing", "active", true, "1".repeat(64));
+  locked = true;
+  const [fresh, existing] = await Promise.allSettled([
+    host.beginTransferOperation("fresh", "active", true, "2".repeat(64)),
+    host.finishTransferOperation("existing"),
+  ]);
+  assert.equal(fresh.status, "rejected");
+  assert.equal(existing.status, "rejected");
+  assert.equal(fresh.reason.apiData.notStarted, true);
+  assert.equal(existing.reason.apiData?.notStarted, undefined);
+  const state = await openHost("restart").listTransferOperationState();
+  assert.deepEqual(state.operations.map(row => [row.operationId, row.status]), [["existing", "outcomeUnknown"]]);
+});
+
+for (const afterRename of [false, true]) {
+  test(`a failed start ${afterRename ? "after" : "before"} publication cannot leak a running upload on a later write`, async () => {
+    const openHost = isolatedProfile(), key = "1".repeat(64), origin = { method: "upload.files" };
+    const { atomicWriteText } = require("../state-store");
+    let locked = true, first = true;
+    const host = openHost("active", storage(), async (...args) => {
+      if (!locked) return atomicWriteText(...args);
+      if (afterRename && first) await atomicWriteText(...args);
+      first = false;
+      throw new Error("synthetic persistence failure");
+    });
+    await assert.rejects(host.beginTransferOperation("failed", "active", true, key, undefined, undefined, origin),
+      error => error.apiData?.notStarted === true && error.apiData.startReceiptPending === true
+        && error.message === "synthetic persistence failure");
+    locked = false;
+    await host.beginTransferOperation("other", "active", true, "2".repeat(64));
+    await host.finishTransferOperation("other");
+    const restart = openHost("restart"), state = await restart.listTransferOperationState();
+    assert.deepEqual(state.operations, []);
+    const failed = state.settledOperations.find(row => row.operationId === "failed");
+    assert.equal(failed.operationInstanceId, "active");
+    assert.equal(failed.recovery.kind, "not-started");
+    await restart.beginTransferOperation("fresh", "restart", true, key, undefined, undefined, origin);
+    await restart.finishTransferOperation("fresh");
+  });
+}
+
 test("settled transfer receipts survive service restart with their original operation identity", async () => {
   const globalState = storage();
   const requestKey = "a".repeat(64);

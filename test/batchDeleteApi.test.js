@@ -294,6 +294,164 @@ async function isolatedToken(h) {
   return authorizeParent(h, preview);
 }
 
+async function reviewedMaintenance(options = {}) {
+  const h = harness({ entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target) : null, ...options });
+  const preview = await isolatedToken(h);
+  const request = { consumerRoot: __CONSUMER__, token: preview.token, digest: preview.digest, parentCleanupToken: preview.parentCleanupToken };
+  const query = { consumerRoot: __CONSUMER__, token: preview.token, backendDigest: preview.digest,
+    parentCleanupToken: preview.parentCleanupToken, settleIsolatedDelete: true };
+  const identity = { token: preview.token, digest: preview.digest, operationId: h.lastOf('isolate').operationId,
+    parentCleanupToken: preview.parentCleanupToken };
+  const held = new Set();
+  h.api.logExecutionFailure = async () => {};
+  h.api.reservePending = async key => { assert.equal(held.has(key), false); held.add(key); };
+  h.api.resolvePending = async key => { held.delete(key); };
+  return { h, preview, request, query, identity, held };
+}
+
+test('an exact changed preview carries a durable no-start proof only after releasing its reservation', async () => {
+  let changed = false;
+  const { h, request, query, identity, held } = await reviewedMaintenance({
+    entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target, changed ? { inode: '999' } : {}) : null,
+  });
+  changed = true;
+  const release = h.api.resolvePending;
+  h.api.resolvePending = async key => {
+    const durable = readLedgerFile(request.token).isolatedDelete;
+    assert.equal(durable.phase, 'failed');
+    assert.equal(durable.error.notStarted, true);
+    assert.equal(durable.parentCleanupToken, identity.parentCleanupToken);
+    await release(key);
+  };
+  await assert.rejects(h.api.isolatedMaintenanceDelete(request), error => {
+    assert.deepEqual(error.apiData, { code: 'PREVIEW_CHANGED', ...identity, notStarted: true });
+    assert.equal(held.size, 0);
+    return true;
+  });
+  assert.equal(h.counts('delete-fast'), 0);
+  await assert.rejects(h.api.isolatedMaintenanceDelete(request), { code: 'CONFIRM_REQUIRED' });
+  h.api.previews.clear();
+  assert.equal((await h.api.status(query)).isolatedReviewReleased, true);
+  assert.equal(h.counts('delete-fast'), 0);
+});
+
+test('failed reservation release needs exact same-review settlement and cannot release a later attempt', async () => {
+  let changed = false;
+  const { h, preview, request, query, held } = await reviewedMaintenance({
+    entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target, changed ? { inode: '999' } : {}) : null,
+  });
+  changed = true;
+  const release = h.api.resolvePending;
+  h.api.resolvePending = async () => { throw Error('reservation still held'); };
+  await assert.rejects(h.api.isolatedMaintenanceDelete(request), error =>
+    error.message === 'reservation still held' && error.apiData?.notStarted !== true);
+  assert.equal(held.size, 1);
+  const original = [...held][0];
+  const reopened = harness().api;
+  reopened.resolvePending = release;
+  await assert.rejects(reopened.status({ ...query, parentCleanupToken: undefined }), { code: 'HUMAN_REVIEW_IDENTITY_UNVERIFIED' });
+  await assert.rejects(reopened.status({ ...query, parentCleanupToken: 'b'.repeat(48) }), { code: 'HUMAN_REVIEW_IDENTITY_UNVERIFIED' });
+  await assert.rejects(reopened.status({ ...query, backendDigest: 'bad' }), { code: 'CLEANUP_NOT_VERIFIED' });
+  assert.equal(held.has(original), true);
+  assert.equal((await reopened.status(query)).isolatedReviewReleased, true);
+  assert.equal(held.size, 0);
+  h.api.resolvePending = release;
+  await authorizeParent(h, preview);
+  h.deleteFastReplies.push({ ok: false, error: { code: 'REQUEST_TIMEOUT' } });
+  const result = await h.api.isolatedMaintenanceDelete({ ...request, parentCleanupToken: preview.parentCleanupToken });
+  assert.equal(result.state, 'unknown');
+  assert.equal(result.notStarted, undefined);
+  assert.equal(held.size, 1);
+  assert.equal(held.has(original), false);
+  await assert.rejects(reopened.status(query), { code: 'HUMAN_REVIEW_IDENTITY_UNVERIFIED' });
+  await release(original);
+  const pending = await reopened.status({ ...query, parentCleanupToken: preview.parentCleanupToken });
+  assert.equal(pending.isolatedReviewReleased, undefined);
+  assert.equal(pending.statusQueryError, '清理窗口状态未知，不会重复发送。');
+  assert.equal(held.size, 1);
+  assert.equal(h.counts('delete-fast'), 1);
+});
+
+test('revocation after durable admission returns a failed no-start result without publishing acceptance', async () => {
+  const { h, request, query, identity, held } = await reviewedMaintenance();
+  const write = h.api.saveIsolatedDelete.bind(h.api);
+  const reviewId = (await h.api.read(request.parentCleanupToken, __CONSUMER__)).humanReviewGroup.id;
+  h.api.saveIsolatedDelete = async (...args) => {
+    await write(...args);
+    if (args[0].isolatedDelete.phase === 'executing') h.api.invalidateHumanReview(reviewId);
+  };
+  let accepted = false;
+  const result = await h.api.isolatedMaintenanceDelete(request, () => { accepted = true; });
+  assert.equal(accepted, false);
+  assert.equal(result.state, 'failed');
+  assert.equal(result.notStarted, true);
+  for (const [key, value] of Object.entries(identity)) assert.equal(result[key], value);
+  assert.equal(held.size, 0);
+  assert.equal(h.counts('delete-fast'), 0);
+  const status = await h.api.status(query);
+  assert.equal(status.isolatedReviewReleased, true);
+  assert.equal(status.isolatedDelete.error.code, 'HUMAN_REVIEW_REQUIRED');
+});
+
+test('a proven executor exit is distinct from a refusal before startup', async () => {
+  const { h, request, query, identity, held } = await reviewedMaintenance();
+  h.deleteFastReplies.push({ ok: false, error: { code: 'LOCAL_EXECUTOR_FAILED', localExecutorExited: true,
+    exitCode: 1, mutationStarted: false } });
+  let accepted;
+  const result = await h.api.isolatedMaintenanceDelete(request, receipt => { accepted = receipt; });
+  assert.deepEqual(accepted, { ok: true, state: 'accepted', ...identity });
+  assert.equal(result.state, 'failed');
+  assert.equal(result.notStarted, undefined);
+  assert.equal(held.size, 0);
+  const status = await harness().api.status(query);
+  assert.equal(status.isolatedReviewReleased, true);
+  assert.equal(status.isolatedDelete.endProof, 'local_managed_exit');
+  assert.equal(status.isolatedDelete.error.exitCode, 1);
+  assert.equal(status.isolatedDelete.error.notStarted, undefined);
+  assert.equal(h.counts('delete-fast'), 1);
+});
+
+test('a stopped executor with a present destination allows a fresh review without replaying the old one', async () => {
+  const { h, request, query, held } = await reviewedMaintenance();
+  h.deleteFastReplies.push({ ok: false, error: { code: 'LOCAL_EXECUTOR_FAILED', localExecutorExited: true,
+    exitCode: 1, mutationStarted: true } });
+  const result = await h.api.isolatedMaintenanceDelete(request);
+  assert.equal(result.state, 'unknown');
+  assert.equal(result.notStarted, undefined);
+  assert.equal(held.size, 0);
+  const status = await h.api.status(query);
+  assert.equal(status.isolatedReviewReleased, true);
+  assert.equal(status.isolatedDelete.phase, 'unknown');
+  assert.equal(status.isolatedDelete.executorStopped, true);
+  assert.equal(status.isolatedDelete.error.exitCode, 1);
+  assert.equal(status.isolatedFinalized, undefined);
+  assert.equal(h.lastOf('batch-inspect').targets[0].inode, undefined);
+  assert.equal((await h.api.isolatedMaintenanceDelete(request)).state, 'failed');
+  assert.equal(h.counts('delete-fast'), 1);
+});
+
+test('neither a post-dispatch preview error nor a failed ledger write proves a safe no-start', async () => {
+  const sent = await reviewedMaintenance();
+  sent.h.deleteFastReplies.push({ ok: false, error: { code: 'PREVIEW_CHANGED' } });
+  const result = await sent.h.api.isolatedMaintenanceDelete(sent.request);
+  assert.equal(result.state, 'unknown');
+  assert.equal(result.notStarted, undefined);
+  assert.equal(sent.held.size, 1);
+  assert.equal((await sent.h.api.status(sent.query)).isolatedReviewReleased, undefined);
+  assert.equal(sent.h.counts('delete-fast'), 1);
+
+  let changed = false;
+  const refused = await reviewedMaintenance({
+    entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target, changed ? { inode: '999' } : {}) : null,
+  });
+  changed = true;
+  refused.h.api.saveIsolatedDelete = async () => { throw Error('cannot persist the refusal'); };
+  await assert.rejects(refused.h.api.isolatedMaintenanceDelete(refused.request), error =>
+    error.message === 'cannot persist the refusal' && error.apiData?.notStarted !== true);
+  assert.equal(refused.held.size, 0);
+  assert.equal(refused.h.counts('delete-fast'), 0);
+});
+
 test('isolatedMaintenanceDelete derives the delete set from the ledger; a replaced caller destination is refused before any RPC', async () => {
   const h = harness({ entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target) : null });
   const preview = await isolatedToken(h);
@@ -377,16 +535,22 @@ test('lost mutation answers stay unknown on read-only checks without executor ex
 
 test('concurrent calls for one token never create a second executor', async () => {
   let release; const gate = new Promise(resolve => { release = resolve; });
+  let notifyStarted;
+  const executorStarted = new Promise(resolve => { notifyStarted = resolve; });
   const base = harness({ entryRow: target => target.relativePath === ISO_DEST ? isolatedProbe(target) : null });
   const preview = await isolatedToken(base);
   const original = base.transport;
   // hold the delete-fast reply so the second call arrives while the first runs
   base.api.transport = async request => { const value = await original(request);
-    if (request.action === 'delete-fast') await gate; return value; };
+    if (request.action === 'delete-fast') { notifyStarted(); await gate; }
+    return value;
+  };
   const first = base.api.isolatedMaintenanceDelete({ token: preview.token, digest: preview.digest, parentCleanupToken: preview.parentCleanupToken });
-  await new Promise(resolve => setImmediate(resolve));
   let second;
-  try { second = await base.api.isolatedMaintenanceDelete({ token: preview.token, digest: preview.digest, parentCleanupToken: preview.parentCleanupToken }); }
+  try {
+    await Promise.race([executorStarted, first.then(() => assert.fail('first call finished before reaching its executor'))]);
+    second = await base.api.isolatedMaintenanceDelete({ token: preview.token, digest: preview.digest, parentCleanupToken: preview.parentCleanupToken });
+  }
   finally { release(); }
   assert.equal(second.state, 'already_accepted', 'a running maintenance delete answers already_accepted, never a second mutation');
   assert.equal(second.settlementPending, true);

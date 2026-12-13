@@ -8,26 +8,31 @@ const { spawnSync } = require("node:child_process");
 const identity = "11".repeat(32);
 const generation = "c3".repeat(32);
 
-// The fixture runs as two independently budgeted sections (the G2 host run showed the single
-// combined run crossing the spawn budget once the release scenarios grew): SAME file, SAME real
-// engine and receiver, section selected by argv. The union of the two verdict dicts equals the
-// old single verdict key-for-key — nothing moved off, nothing weakened, no timeout changed.
-function runFixture(...section) {
-  const nativeFiles = [path.join(__dirname, "stagedSlotLifecycle.fixture.py"),
-    path.resolve(__dirname, "../staged-tar-receive.py"), path.resolve(__dirname, "../cleanup-files.py")];
-  const distro = process.env.SIMPLE_TEST_WSL_DISTRO || "Ubuntu-Codex";
-  const files = process.platform === "win32" ? nativeFiles.map(file => {
-    const resolved = spawnSync("wsl.exe", ["--distribution", distro, "--exec", "wslpath", "-a", file],
+// Both sections use the same production files, with a fresh Python process and project per section.
+const distro = process.env.SIMPLE_TEST_WSL_DISTRO || "Ubuntu-Codex";
+function fixtureScripts() {
+  const checkout = fs.realpathSync.native(path.resolve(__dirname, ".."));
+  let root = checkout;
+  if (process.platform === "win32") {
+    // Resolve the common checkout once with the selected distro's actual mount mapping.
+    const resolved = spawnSync("wsl.exe", ["--distribution", distro, "--exec", "wslpath", "-a", checkout],
       { encoding: "utf8", timeout: 5000, windowsHide: true });
     assert.equal(resolved.status, 0, resolved.stderr || resolved.error?.message);
-    return resolved.stdout.trim();
-  }) : nativeFiles;
-  const argv = ["-B", "-X", "utf8", ...files, ...section];
+    root = resolved.stdout.trim();
+    assert.ok(path.posix.isAbsolute(root) && path.posix.basename(root) === path.basename(checkout), root);
+  }
+  return ["test/stagedSlotLifecycle.fixture.py", "staged-tar-receive.py", "cleanup-files.py"]
+    .map(file => path.posix.join(root, file));
+}
+let fixturePaths;
+function runFixture(section) {
+  fixturePaths ??= fixtureScripts();
+  const argv = ["-B", "-X", "utf8", ...fixturePaths, section];
   const run = process.platform === "win32"
     ? spawnSync("wsl.exe", ["--distribution", distro, "--exec", "python3", ...argv],
       { encoding: "utf8", timeout: 10000, windowsHide: true })
     : spawnSync("python3", argv, { encoding: "utf8", timeout: 10000, windowsHide: true });
-  assert.equal(run.status, 0, (run.stderr || run.stdout || "").slice(-3000));
+  assert.equal(run.status, 0, [run.error?.message, (run.stderr || run.stdout || "").slice(-3000)].filter(Boolean).join("\n"));
   return JSON.parse(run.stdout.trim().split("\n").pop());
 }
 

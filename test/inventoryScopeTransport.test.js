@@ -9,6 +9,13 @@ function fixture() {
     Buffer, JSON, Array, String,
     directSyncTarget: value => value, directSyncRelativePath: value => value,
     projectTreePathAllowed: () => true, projectInventoryScript: () => 'inventory-script',
+    remoteResourceServer: () => 'worker:22',
+    fileResourceInput: (actionType, root, paths, server, access) => ({ actionType, root, paths, server, access }),
+    withFileResourceLeases: async ([lease], work) => {
+      assert.equal(lease.root, '/project');
+      assert.equal(lease.access, 'read');
+      return work();
+    },
     shellQuote: value => JSON.stringify(value), transferTimeoutMs: () => 1,
     runSsh: async (...args) => { calls.push({ kind: 'argv', args }); return JSON.stringify({ files: {} }); },
     runRemoteBatchSsh: async (...args) => { calls.push({ kind: 'stdin', args }); return JSON.stringify({ files: {} }); },
@@ -34,4 +41,5 @@ test('oversized scopes reject before spawning and old unscoped inventory stays c
   assert.equal(f.calls.length, 0);
   await f.run({ source: { remotePath: '/project' }, relativePath: '.', recursive: false });
   assert.equal(f.calls[0].kind, 'argv');
+  assert.equal(f.calls[0].args[3].foregroundRead, true);
 });

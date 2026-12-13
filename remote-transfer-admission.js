@@ -201,12 +201,31 @@ def check_tasks(socket=None):
                 raise ValueError("TRANSFER_TASK_PATH_BUSY: " + target)
     return "checked"
 
-base = os.path.join(os.path.expanduser("~"), ".simple-cluster", "worker-state")
+def admission_base(root):
+    if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+        return os.path.join(os.path.expanduser("~"), ".simple-cluster", "worker-state")
+    # A private HOME must not put the transfer in a different lock domain from the Scheduler.
+    import pwd
+    if root != os.environ["SIMPLE_EXPERIMENT_ISOLATED_PROJECT"] or root == "/":
+        raise ValueError("TRANSFER_ISOLATED_PROJECT_INVALID")
+    uid = os.getuid()
+    base = os.path.join(pwd.getpwuid(uid).pw_dir, ".simple-cluster", "worker-state")
+    lock = os.path.join(base, "gpu-admission.lock")
+    info = os.lstat(lock)
+    if (not os.path.isabs(base) or os.path.realpath(lock) != lock or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid or info.st_nlink != 1):
+        raise ValueError("TRANSFER_ISOLATED_ADMISSION_INVALID")
+    return base
+
+base = admission_base(root)
 if not check_task_conflicts:
     if os.path.realpath(base) != base or any(overlap(base, item) for item in resolved):
         raise ValueError("CONTROL_SCOPE_OVERLAP")
-os.makedirs(base, mode=0o700, exist_ok=True)
-admission = os.open(os.path.join(base, "gpu-admission.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+lock_flags = os.O_RDWR | os.O_NOFOLLOW
+if "SIMPLE_EXPERIMENT_ISOLATED_PROJECT" not in os.environ:
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    lock_flags |= os.O_CREAT
+admission = os.open(os.path.join(base, "gpu-admission.lock"), lock_flags, 0o600)
 slot = None
 try:
     fcntl.flock(admission, fcntl.LOCK_EX)
@@ -225,12 +244,19 @@ try:
         if not isinstance(endpoint, str) or not os.path.isabs(endpoint) or os.path.normpath(endpoint) != endpoint or "\n" in endpoint:
             raise ValueError("TRANSFER_SOCKET_REGISTRY_INVALID")
         if endpoint not in sockets: sockets.append(endpoint)
-    observation = check_tasks(task_socket) if check_task_conflicts else "not_checked"
-    if require_task_observation and observation != "checked":
-        raise ValueError("TRANSFER_TASK_SOCKET_UNKNOWN")
-    for socket in sockets:
-        if socket != task_socket:
-            check_tasks(socket)
+    try:
+        observation = check_tasks(task_socket) if check_task_conflicts else "not_checked"
+        if require_task_observation and observation != "checked":
+            raise ValueError("TRANSFER_TASK_SOCKET_UNKNOWN")
+        for socket in sockets:
+            if socket != task_socket:
+                check_tasks(socket)
+    except ValueError as error:
+        # No writer has been started or given a slot at this point.
+        print("SIMPLE_TASK_ADMISSION_REFUSED " + json.dumps({"operationId": operation_id,
+              "instanceId": instance_id, "code": str(error).split(":")[0]}), file=sys.stderr, flush=True)
+        print(str(error), file=sys.stderr, flush=True)
+        sys.exit(65)
     directory = os.path.join(base, "transfer-admission")
     os.makedirs(directory, mode=0o700, exist_ok=True)
     directory_stat = os.lstat(directory)
@@ -293,7 +319,7 @@ finally:
     if slot is not None:
         try:
             if finished:
-                cleanup = os.open(os.path.join(base, "gpu-admission.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                cleanup = os.open(os.path.join(base, "gpu-admission.lock"), lock_flags, 0o600)
                 try:
                     fcntl.flock(cleanup, fcntl.LOCK_EX)
                     identity = os.fstat(slot)
@@ -319,9 +345,13 @@ finally:
             if slot is not None: os.close(slot)
 `;
 
+// A direct chunk copy also carries the source reader on the Windows SSH command line.
+const packedAdmission = require("node:zlib").deflateSync(Buffer.from(script, "utf8")).toString("base64");
+const admissionLoader = "import base64,sys,zlib; exec(compile(zlib.decompress(base64.b64decode(sys.argv[1])), 'simple_sftp_transfer_admission', 'exec'))";
+
 function guardedRemoteWrite(root, paths, operationId, instanceId, command, shellQuote, requireTaskObservation = false, boundProjectRoots = [], takeoverOwners = [], checkTaskConflicts = true, taskSocket = undefined) {
   const payload = Buffer.from(JSON.stringify([root, paths, operationId, instanceId, command, requireTaskObservation, boundProjectRoots, takeoverOwners, checkTaskConflicts, taskSocket || null]), "utf8");
-  return { command: `python3 -c ${shellQuote(script)}`, header: Buffer.concat([Buffer.from(payload.length.toString(16).padStart(16, "0"), "ascii"), payload]) };
+  return { command: `python3 -c ${shellQuote(admissionLoader)} ${shellQuote(packedAdmission)}`, header: Buffer.concat([Buffer.from(payload.length.toString(16).padStart(16, "0"), "ascii"), payload]) };
 }
 
 module.exports = { guardedRemoteWrite, script };

@@ -39,6 +39,7 @@ function startRemoteFileProgress({ source, files, launch, sshArgs, quote, onProg
   const child = launch("ssh", sshArgs(source, command), { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   let closed = false, buffer = "", readyDone = false, resolveReady, startup;
   const ready = new Promise(resolve => { resolveReady = resolve; });
+  const exited = new Promise(resolve => child.once("close", resolve));
   const finishReady = () => { clearTimeout(startup); if (!readyDone) { readyDone = true; resolveReady(); } };
   startup = setTimeout(() => { onError?.("远端文件进度查询尚未返回，继续传输并等待最终核验"); try { child.kill(); } catch {} finishReady(); }, 30000);
   startup.unref?.();
@@ -62,7 +63,7 @@ function startRemoteFileProgress({ source, files, launch, sshArgs, quote, onProg
   child.on("close", code => { if (!closed && code) onError?.("远端文件进度查询连接已结束"); finishReady(); });
   child.stdin.on("error", () => {});
   child.stdin.end(JSON.stringify(files.map(file => ({ path:file.relativePath, size:file.size }))));
-  return { child, ready, stop() { closed = true; clearTimeout(startup); try { child.kill(); } catch {} finishReady(); } };
+  return { child, ready, exited, stop() { closed = true; clearTimeout(startup); try { child.kill(); } catch {} finishReady(); } };
 }
 
 module.exports = { remoteFileProgressScript, startRemoteFileProgress };

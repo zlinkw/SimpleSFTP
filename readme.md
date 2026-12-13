@@ -109,7 +109,7 @@ npm run install:latest
 | `sshHost` / `execHost` | 空 | 默认 SSH alias；不要填写私密信息。 |
 | `userName` | 空 | 默认用户名。 |
 | `sshPort` | `22` | 默认 SSH 端口。 |
-| `uploadOnSave` | `true` | 保存时上传变更文件。 |
+| `uploadOnSave` | `true` | 保存时上传变更文件。实际上传前若服务器、账号、目录或忽略规则有变化，本次传输会停止。旧版路径确认需重新核对。若上次同步记录缺少目标身份或目标已变更，请核对后先完成一次整项目同步。 |
 | `connectTimeoutSeconds` | `15` | SSH 建连超时。 |
 | `uploadTimeoutSeconds` | `600` | 单次传输整体超时。 |
 | `uploadCancellable` | `true` | 进度窗口显示取消按钮。 |
@@ -127,7 +127,9 @@ npm run install:latest
 
 旧的“设置跳过文件”和目标级 ignore 配置已移除，插件不再读取 `sftp-target-ignores.json`、调用参数或服务器配置中的自定义 ignore。未设置下载范围时使用内置安全排除规则；设置下载范围后，远端到本地同步只读取所选远端路径中符合扩展名和大小上限的文件。移除最后一条路径前会提示将使用整项目内置规则；已设置的文件类型与大小保留，重新选择路径后生效。远端名称按原样选择；Windows 不支持或会冲突的本机名称会报错，不会改名。范围按服务器保存到本机项目的 `simple_cluster/sftp-download-scopes.json`。`.git`、`.vscode`、`.codex` 和插件状态目录始终不会进入下载范围。
 
-全量上传不会镜像删除远端文件。manifest 同步采用调用方已确认的文件类型与大小规则，不再根据 `data/` 子目录或文件名重复过滤；仍会阻止路径越界以及 `.git`、`.vscode`、`.codex`、旧插件状态目录。manifest 同步只会清理上一版 manifest 存在、当前 manifest 缺失且通过路径安全检查的受管文件。
+同一主机、账号、端口和远端目录可通过不同目标名称复用同一下载范围。若已保存的范围互相冲突，或原名称已经指向其他目标，请先核对下载范围。插件会停止本次操作，避免下载到错误的项目。
+
+全量上传不会镜像删除远端文件。manifest 同步采用调用方已确认的文件类型与大小规则，不再根据 `data/` 子目录或文件名重复过滤，仍会阻止路径越界以及 `.git`、`.vscode`、`.codex`、旧插件状态目录。上一版 manifest 中的受管文件若已从本版移除且仍在远端，须逐路径预览并两次确认清理。即使新文件已经上传，旧文件尚待处理或清单更新未确认时，同步仍显示未完成。
 
 新版本状态文件写入 `simple_cluster/`。旧版 `zlk_cluster/code_sync_state.json` 只作为只读兼容来源；发现旧目录时会提示人工核对后手动删除，插件不会自动删除它。
 
@@ -147,6 +149,8 @@ npm run install:latest
 API 调用危险动作必须传 `confirm: true`。SFTP 路径动作还需要 `pathConfirmed: true`，或已有精确匹配的免提醒记录。缺少确认时返回 `CONFIRM_REQUIRED`，不会产生副作用。
 
 ## 本机 API
+
+`agents.lifecycle` 的独立服务迁移只适用于项目内专用 tmux 套接字和回环监听。先用 `inspect` 核对 `isolatedTmuxSocket`、窗口和旧服务摘要，再以相同身份和 `migrationDigest` 确认 `migrate`。如果旧窗口已关而原套接字仍在，须先确认能力表中 `isolatedClosedWindow` 为 1。将原检查的 `tmuxWindow` 作为该参数，连同原摘要再次检查。核对通过后以相同参数确认迁移，只完成登记。窗口、监听或运行文件有变化时停止，不清理套接字。
 
 0.2.120 增加同窗口编排入口 `simpleSftp.downloadPaths`。SimpleExperiment 的同步范围操作通过该入口调用同一下载处理函数，保留当前写锁和项目身份，避免经 HTTP 后与自己持有的写锁冲突。完整路径确认、文件校验、传输记录和跨窗口互斥仍有效；普通 CLI/MCP 下载继续使用原 API。
 
@@ -192,11 +196,27 @@ simpleex doctor
 
 `sync.serverToServerFpsync` 支持跨 Plan 的精确文件数组，最多 5000 个安全相对路径。`compression: "auto"` 在源端只读采样最多 8 个文件的分散内容窗口、累计最多 256 KiB，SSH 采样最多 5 秒；比较实测样本压缩字节、CPU/耗时及近期链路吞吐，低收益或 CPU 成本过高时选择 `none`。gzip 总是兼容；zstd 只有两端均检测成功才参与选择，未安装时无需新增依赖。`singleStream: true` 不按 Plan 分包，但仍遵守字节与元数据边界。采样失败安全回退 gzip。吞吐摘要只在内存保留最近 64 个端点组合、15 分钟有效；尚无实测吞吐时使用明确标注的估计，估计耗时不等于实际提速。直接传输和本机中继都遵循同一策略，传后逐文件核对 SHA256。
 
-超过 512 MiB 的单文件独立传输，以 8 MiB SHA256 块连续流式接收，上限 64 GiB；8 MiB 是恢复校验帧，不是每次重建连接的归档大小。重试先验证固定暂存槽中的已完成块，再从缺失位置继续；完整文件 hash 验证后才发布。普通 tar 批次也必须完整接收并验证所有文件后才替换最终路径。远端最多 32 个固定 `.simple-sftp-stage-*` 槽及锁文件；成功 `replace` 消耗数据暂存，保留小型归属/恢复记录并复用闲置槽。损坏、未知所有者和未结算槽不会自动删除或占用。失败/取消不把半成品发布为当前结果，无法证明远端结算时禁止并发重发。
+超过 512 MiB 的单文件独立传输，以 8 MiB SHA256 块连续流式接收，上限 64 GiB。重试先验证暂存槽中已完成的块，再从缺失位置继续。完整文件验证后才发布。普通 tar 批次也必须完整接收并验证所有文件后才替换最终路径。
+
+### 暂存槽已满怎么办
+
+目标 Worker 在 `simple_cluster/.simple-sftp-staging/` 下为每个同步范围（`retentionKey`）的每条通道保留两个槽。同一代（`generation`）重试可复用原槽。默认开启的 `simpleSftp.autoReclaimExpiredCommittedSlots` 只做只读检查，不会自动移走或删除旧槽。预查确认本次分组需要的通道已满时，返回 `TRANSFER_STAGE_PENDING`、`notStarted: true` 和 `stageBlock`。空闲通道上的旧槽不会阻止其他通道传输。
+
+如果先前的传输显示 `outcomeUnknown`，请先核实原请求是否退出。仅凭事后查询到的槽位，不能认定传输未启动。请勿手工删除锁或重复发送写请求。
+
+1. 在 SimpleExperiment 对应任务上选择 **释放旧文件占用**。插件会在目标 Worker 重新检查槽位。只有唯一可释放、已经提交且未被占用的最旧一代可供审核。
+2. 核对 Worker、路径和代次后确认隔离。旧槽移入本项目的 `clean_dir/`，训练结果保持不变。
+3. 确认隔离完成后即可重试产物同步，无需先永久删除。若要删除隔离副本，须另行审核同一批完整路径并确认两次。
+
+API 调用方可使用 `files.cleanup.stagedSlots`，传入原目标节点、`stageBlock.identity` 和作为 `generation` 的 `stageBlock.incomingGeneration`，只读复查该通道。没有唯一候选时保留原槽。
+
+### 传输取消与恢复
 
 `transfers.cancel` 支持 `operationId`、`transferId`（或 `id`）及两者组合。指定 `consumerRoot` 时按实际传输归属核对；不匹配返回 `identityMismatch`，无法确认归属返回 `outcomeUnknown`，均不取消目标。未指定根目录时保留原有单 ID 用法。
 
-`transfers.reconcile` 核实旧 `sync.serverToServerFpsync` 请求是否已退出。需要原 `operationId/operationInstanceId/requestKey`、相同 `retryMethod` 和只含端点身份的 `retryParams`；capabilities 公布 `transferSettlementReconciliation`。核对本地原实例、传输进程、两端同用户进程和固定接收槽锁，并同时持有两端项目资源租约；权限不足、连接失败、活动进程或锁、身份不符均保持阻止。只有退出证据完整且回执持久化成功才返回 `settled:true`，原失败原因继续保留。该回执只证明旧 writer 已退出，不能证明旧传输成功；后续新请求仍须重新核验 SHA256。核实不删除数据、不发送 kill、不生成远端临时文件，用户无须手工清空未知回执。
+`transfers.reconcile` 使用原 `operationId` 和 `operationInstanceId` 核实原请求是否退出。请从 `transfers.list` 取得原身份，并检查实时能力 `transferSettlementReconciliation`。跨 Worker 同步会核对本机和两端的实际传输进程、接收槽锁及原资源登记。独立的 `upload.files` 核实不接受重试参数。旧的代码同步清单读取可在重载后按原项目、端点及精确只读登记核实。证据不足时保留原范围。`settled: true` 表示原操作已结束，传输结果仍须核对 SHA256。
+
+### 下载映射与目标核对
 
 `sync.downloadMappedPaths` 一次接收多条源到目标映射。请求需要明确的 `server`、本机安全根 `localPath`，以及 `entries`：每项含远端项目相对路径 `remotePath` 和本机项目相对路径 `localRelativePath`。同一来源可跨 Plan 合并 tar 流，接收校验成功后按映射发布。`compression: "auto"` 在 gzip/none 中按样本选择，`"gzip"` 强制 gzip；省略或 `"none"` 保持无压缩兼容。它不扫描整个项目，也不对每个文件单独发起 SSH。`confirm: true` 和 `pathConfirmed: true` 都是必需的；预览里包含每条映射。`overwrite: true` 才覆盖已有普通文件。`maxFileBytes` 默认 128 MiB。`metricsOnly: true` 只接受 csv/json/md/txt/log，并拒绝权重和检查点。绝对路径、`..`、符号链接、越出项目根、重复目标、把目录当文件，都会在传输前拒绝。失败或取消不报整批成功，不删除已有目标。`sync.downloadPaths` 仍然要求远端相对路径与本机相对路径相同。
 
@@ -209,6 +229,10 @@ simpleex doctor
 明确指定 `memoryOnly: true, kind: "files"` 可按同一 4 MiB、长度和 SHA256 校验规则读取受支持的普通文件；服务端的项目路径和受保护目录边界仍然生效。
 
 ### 清单校验与进度
+
+普通连接无需设置隔离变量。专属 Worker 若使用独立 HOME，请在受控 SSH 环境中将 `SIMPLE_EXPERIMENT_ISOLATED_PROJECT` 设为项目物理根目录，并核对[受管窗口和共享准入锁](docs/managed-cleanup.md#专属-worker-的隔离目录)。
+
+隔离测试宿主可在启动前单独设置 `SIMPLE_SFTP_DISABLE_REMOTE_HASH_CACHE=1`。该宿主读取项目、批量文件及目录清单时逐文件计算哈希，不打开远端 SQLite 缓存。Worker 间传输经本机内存中继，避免源 Worker 向目标发起新的 SSH 连接。此设置不会改变其他宿主，也不会替代项目路径、传输准入和权限检查。
 
 `sync.projectInventory` 的精确 `scopePaths` 通过 SSH stdin 发送，每次最多 5000 路径、1 MiB；能力 `projectInventoryStdinScopes` 由 live capabilities 公布，旧客户端参数仍兼容。目录遍历只进入请求范围的祖先和子树；SQLite 分批索引读取本次范围的缓存，不载入整个项目历史。复用 SHA256 前核对 dev/ino/size/mtime/ctime、打开的文件身份和最终路径身份；内容或身份变化时重新哈希，缺失与未验证文件不能冒充成功。
 

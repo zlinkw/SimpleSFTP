@@ -31,6 +31,7 @@ function sandbox() {
     remotePath: "/data/qgking/zlk/MultiModal",
   };
   const context = {
+    path, registeredTaskRoots:()=>[], registeredTaskRoot:()=>"",
     DEFAULT_IGNORES: [],
     FIXED_IGNORES: [".git", ".vscode"],
     readSharedServers: () => ({ servers: [profile] }),
@@ -48,6 +49,18 @@ function sandbox() {
   ].map(extractFunction).join("\n"), context);
   return context;
 }
+
+test("ordinary uploads resolve one SSH account and one numeric port before admission", () => {
+  const code=sandbox();
+  const server={host:"nwpu3",user:"CaseSensitive",sshPort:"2022",remotePath:"/targets/test"};
+  const target=code.resolveUploadSftp("fixture",{server});
+  assert.equal(target.username,server.user);
+  assert.equal(target.port,2022);
+  assert.throws(()=>code.resolveUploadSftp("fixture",{server:{...server,username:"other"}}),/账号/);
+  assert.throws(()=>code.resolveUploadSftp("fixture",{server:{...server,host:"other@nwpu3"}}),/账号/);
+  assert.throws(()=>code.resolveUploadSftp("fixture",{server:{...server,port:22}}),/端口/);
+  assert.throws(()=>code.resolveUploadSftp("fixture",{server:{...server,sshPort:"invalid"}}),/端口/);
+});
 
 test("explicit upload path overrides a saved server root in preview and execution", () => {
   const code = sandbox();

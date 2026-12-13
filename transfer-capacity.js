@@ -1,5 +1,5 @@
 "use strict";
-const { AsyncLocalStorage } = require("node:async_hooks");
+const { AsyncLocalStorage, AsyncResource } = require("node:async_hooks");
 class TransferCapacity {
   constructor({ concurrency = 2, maxPending = 64 } = {}) { this.context = new AsyncLocalStorage(); this.active = 0; this.workers = new Map(); this.pending = []; this.concurrency = concurrency; this.maxPending = maxPending; }
   run(keys, signal, work) {
@@ -8,7 +8,13 @@ class TransferCapacity {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.pending.length >= this.maxPending) return Promise.reject(new Error("TRANSFER_CAPACITY_EXCEEDED"));
     return new Promise((resolve, reject) => {
-      const row = { keys: unique, work, resolve, reject, signal };
+      // drain may be called by a different request releasing its ticket.
+      // Restore the queued caller before entering this pool's reentrant scope.
+      const start = AsyncResource.bind(() => this.context.run(true, async () => {
+        signal?.throwIfAborted();
+        return work();
+      }));
+      const row = { keys: unique, start, resolve, reject, signal };
       row.abort = () => {
         const index = this.pending.indexOf(row);
         if (index < 0) return;
@@ -25,7 +31,7 @@ class TransferCapacity {
       if (row.keys.some(key => this.workers.has(key))) { i++; continue; }
       this.pending.splice(i, 1); row.signal?.removeEventListener("abort", row.abort);
       this.active++; for (const key of row.keys) this.workers.set(key, true);
-      const promise = this.context.run(true, async () => { row.signal?.throwIfAborted(); return row.work(); });
+      const promise = row.start();
       const release = () => { this.active--; for (const key of row.keys) this.workers.delete(key); this.drain(); };
       promise.then(value => { release(); row.resolve(value); }, error => { release(); row.reject(error); });
     }

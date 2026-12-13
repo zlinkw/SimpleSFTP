@@ -26,6 +26,8 @@ Module._load = originalLoad;
 
 const BLOCK = 512;
 
+test.beforeEach(() => __test.setTransferSettlementTestContext({ instanceId: "mapped-download-test" }));
+
 test("wrapper memory review accepts TSV JSONL YAML and binary results without disk output", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-wrapper-review-"));
   const bodies = [Buffer.from('label\tnote\n案例\t保留\n'), Buffer.from('{"value":null}\n'), Buffer.from('model: same\n'), Buffer.from([0, 255, 2, 9])];
@@ -164,9 +166,10 @@ test("memory-only metrics reject corrupt content, incomplete tar and failed SSH 
   const body = "metric,value\nAUC,0.9\n";
   const entry = { remotePath: "metrics.csv", localRelativePath: "unused/raw.csv", bytes: Buffer.byteLength(body), sha256: require("crypto").createHash("sha256").update(body).digest("hex") };
   try {
-    __test.setMappedDownloadTransport(() => tarStream([{ name: "mapped/0", body: body.replace("0.9", "0.1") }]));
+    const exited = stream => Object.assign(stream, { sshExit: Promise.resolve({ sshCode: 0 }) });
+    __test.setMappedDownloadTransport(() => exited(tarStream([{ name: "mapped/0", body: body.replace("0.9", "0.1") }])));
     await assert.rejects(method(baseParams(root, [entry], { memoryOnly: true, metricsOnly: true, compression: "none" })), /SHA256/);
-    __test.setMappedDownloadTransport(() => Readable.from([tarHeader("mapped/0", entry.bytes), Buffer.from(body)]));
+    __test.setMappedDownloadTransport(() => exited(Readable.from([tarHeader("mapped/0", entry.bytes), Buffer.from(body)])));
     await assert.rejects(method(baseParams(root, [entry], { memoryOnly: true, metricsOnly: true, compression: "none" })), /尾部|中断|tar/);
     __test.setMappedDownloadTransport(() => { const stream = tarStream([{ name: "mapped/0", body }]); stream.sshExit = Promise.resolve().then(() => { throw new Error("SSH failed"); }); stream.sshExit.catch(() => {}); return stream; });
     await assert.rejects(method(baseParams(root, [entry], { memoryOnly: true, metricsOnly: true, compression: "none" })), /SSH failed/);
@@ -537,7 +540,7 @@ test("success waits for SSH exit after the tar trailer", async () => {
   assert.equal(result.fileCount, 1);
 });
 
-test("API cancel during the real SSH stream kills that one child", async (t) => {
+for (const [code, signal, proven] of [[0,null,true],[1,null,true],[255,null,false],[null,'SIGTERM',false]]) test("API cancel waits for actual SSH close " + (code ?? signal), async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "simple-sftp-mapped-live-cancel-"));
   keep(root);
   const { PassThrough } = require("node:stream");
@@ -611,12 +614,23 @@ test("API cancel during the real SSH stream kills that one child", async (t) => 
   const beforeExit = await methods["transfers.list"]({});
   assert.equal(beforeExit.settledOperations.some((row) => row.operationId === operationId), false);
   const rejected = assert.rejects(pending, /取消|阶段：transfer/);
-  sshProc.emitClose();
+  await new Promise(resolve => setImmediate(resolve));
+  sshProc.emitClose(code, signal);
   await rejected;
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(__test.listActiveTransfers().some((transfer) => transfer.operation === "映射批量下载"), false);
   const afterExit = await methods["transfers.list"]({});
-  assert.equal(afterExit.settledOperations.some((row) => row.operationId === operationId && row.status === "settled"), true);
+  assert.equal(afterExit.settledOperations.some((row) => row.operationId === operationId && row.status === "settled"), proven);
+  if (!proven) assert.ok(afterExit.operations.some(row => row.operationId === operationId && row.status === "outcomeUnknown"));
+});
+
+test("a local destination appearing under the file lease is rejected before starting SSH", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../extension.js"), "utf8");
+  const scope = {assertMappedLocalDestinations() { throw Error("new local target"); }};
+  require('node:vm').runInNewContext(source.slice(source.indexOf("async function downloadMappedPathsInternal("),
+    source.indexOf("function openMappedDownloadStream(")), scope);
+  await assert.rejects(scope.downloadMappedPathsInternal({ localPath: "fixture", sftp: server(), plan: {memoryOnly:false} }),
+    e => e.message === "new local target" && e.apiData?.notStarted === true);
 });
 
 test("ancestor junction swapped after the first file is rejected before the second write", async () => {
@@ -632,15 +646,21 @@ test("ancestor junction swapped after the first file is rejected before the seco
   payload.sshExit = Promise.resolve({ sshCode: 0 });
   __test.setMappedDownloadTransport(() => payload);
   const method = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
-  const originalRename = fs.renameSync;
-  fs.renameSync = function patched(from, to) {
-    const result = originalRename.call(fs, from, to);
-    if (String(to).endsWith(`${path.sep}a.csv`)) {
-      const nested = path.join(root, "nested");
-      originalRename(nested, `${nested}-moved`);
-      fs.symlinkSync(outside, nested, "junction");
+  const originalOpen = fs.promises.open;
+  let swapped = false;
+  fs.promises.open = async function patched(file, flags, mode) {
+    const handle = await originalOpen.call(fs.promises, file, flags, mode);
+    if (file === path.join(root, "nested", "a.csv") && flags === "wx") {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        const nested = path.join(root, "nested");
+        fs.renameSync(nested, `${nested}-moved`);
+        fs.symlinkSync(outside, nested, "junction");
+        swapped = true;
+      };
     }
-    return result;
+    return handle;
   };
   try {
     await assert.rejects(method(baseParams(root, [
@@ -648,8 +668,9 @@ test("ancestor junction swapped after the first file is rejected before the seco
       { remotePath: "results/b.csv", localRelativePath: "nested/b.csv" },
     ])), /符号链接|越出项目根目录/);
   } finally {
-    fs.renameSync = originalRename;
+    fs.promises.open = originalOpen;
   }
+  assert.equal(swapped, true);
   assert.equal(fs.readFileSync(path.join(outside, "b.csv"), "utf8"), "outside-original");
   assert.equal(fs.existsSync(path.join(outside, "a.csv")), false);
 });
@@ -734,7 +755,7 @@ test("a truncated gzip footer fails without replacing the current metrics file",
 });
 
 test('case distinct remote files survive memory mapping while Windows destinations remain protected', async () => {
-  __test.setTransferSettlementTestContext({instanceId:'case-memory',globalState:{get:(_,fallback)=>fallback,update:async()=>{}}});
+  __test.setTransferSettlementTestContext({instanceId:'case-memory'});
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mapped-case-'));
   const bodies=[Buffer.from('upper'),Buffer.from('lower')];
   const entries=['A.csv','a.csv'].map((name,index)=>({remotePath:'results/'+name,localRelativePath:'out/'+name,

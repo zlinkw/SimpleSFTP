@@ -260,7 +260,7 @@ test("project-bound Worker transfer resolves both endpoints on the local host", 
   assert.ok(start >= 0 && end > start);
   const calls = [];
   const sandbox = { require, Promise, Math, Number, Buffer, FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
-    partitionTransferPaths: __test.partitionTransferPaths,
+    partitionTransferPaths: __test.partitionTransferPaths, requiresHostRelay: __test.requiresHostRelay,
     relayTarFilesCore: async (from, to, paths) => calls.push({ from, to, paths }),
     currentRemoteTransferGuard: () => { throw Error("must not resolve destination on the source Worker"); } };
   vm.createContext(sandbox);
@@ -280,6 +280,7 @@ test("direct batch sends the guard header separately from the NUL file list", as
   const calls = [], header = Buffer.from("guard-header\n"), guard = { header, command: "checked-destination-command" };
   const sandbox = { require, Promise, Math, Number, Buffer, FPSYNC_PARALLEL_STREAMS: 2, FPSYNC_MAX_BATCH_BYTES: 512 * 1024 * 1024,
     partitionTransferPaths: __test.partitionTransferPaths, directTarBatchCommand: __test.directTarBatchCommand,
+    requiresHostRelay: __test.requiresHostRelay,
     transferCompression: __test.transferCompression, shellQuote: value => "'" + value + "'", stagedTarUnpackingCommand: () => "receive",
     currentRemoteTransferGuard: () => guard,
     runRemoteBatchSsh: async (_source, command, paths, _timeout, options) => { calls.push({ command, paths, input: options.stdinData }); },
