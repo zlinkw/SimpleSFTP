@@ -7661,10 +7661,7 @@ function createLocalApiMethods() {
           if (!metadataRead) await finishTransferOperation(operationId);
         } catch (error) {
           if (name !== "sync.downloadMappedPaths") throw error;
-          const failure = mappedFailure || new Error("映射下载的结算回执未能保存", { cause: error });
-          failure.apiData = { ...(controller.mappedPublication ? { publication: controller.mappedPublication } : {}),
-            ...failure.apiData, settlementUnknown: true };
-          throw failure;
+          throw mappedSettlementFailure(mappedFailure, error, controller.mappedPublication);
         }
       }
     };
@@ -9399,8 +9396,33 @@ async function downloadMappedPathsCore(options = {}) {
   if (!plan.memoryOnly) assertMappedLocalDestinations(options.localPath, plan);
   const resources = [fileResourceInput("映射下载", sftp.remotePath, plan.entries.map(entry => entry.remotePath), remoteResourceServer(sftp), "read")];
   if (!plan.memoryOnly) resources.push(fileResourceInput("映射下载", options.localPath, plan.entries.map(entry => entry.localRelativePath), "local"));
-  return withFileResourceLeases(resources,
+  const run = plan.memoryOnly ? withFileResourceLeases : withMappedDownloadLease;
+  return run(resources,
     () => withTransferCapacity(options, () => downloadMappedPathsInternal({ ...options, plan, sftp }), memoryRead ? memoryResultCapacity : transferCapacity));
+}
+
+async function withMappedDownloadLease(resources, work) {
+  // A failed lease release can replace the operation's error, including its partial writes.
+  let primary, finished = false;
+  try {
+    return await withFileResourceLeases(resources, async () => {
+      try { return await work(); }
+      catch (error) { primary = error; throw error; }
+      finally { finished = true; }
+    });
+  } catch (error) {
+    if (!finished || error === primary) throw error;
+    throw mappedSettlementFailure(primary, error, transferContext.getStore()?.mappedPublication);
+  }
+}
+
+function mappedSettlementFailure(primary, error, publication) {
+  const failure = primary || new Error("映射下载的结算回执未能保存", { cause: error });
+  failure.apiData = {
+    ...failure.apiData, ...(publication ? { publication } : {}), settlementUnknown: true,
+    settlementErrors: [...(failure.apiData?.settlementErrors || []), formatError(error)],
+  };
+  return failure;
 }
 
 function mappedDownloadPublication(plan, written, review, retainedStaging, cancelled = false) {
@@ -9448,8 +9470,10 @@ async function downloadMappedPathsInternal(options = {}) {
   const controller = transferContext.getStore();
   const attachPublication = (error) => {
     if (!plan.memoryOnly) {
-      error.apiData = { ...error.apiData, publication: controller?.mappedPublication || mappedDownloadPublication(plan,
-        error.partial || [], error.partialTargets || [], retainedStaging, shouldCancel()) };
+      const publication = controller?.mappedPublication || mappedDownloadPublication(plan,
+        error.partial || [], error.partialTargets || [], retainedStaging, shouldCancel());
+      if (controller?.mappedPlan) controller.mappedPublication = publication;
+      error.apiData = { ...error.apiData, publication };
     }
     return error;
   };
@@ -9506,8 +9530,12 @@ async function downloadMappedPathsInternal(options = {}) {
       onFile: () => { progressState.completedFiles += 1; transferContext.getStore()?.updateProgress({ phase: "distributing", processedFiles: progressState.completedFiles }); },
     });
     let publication;
-    const written = plan.memoryOnly ? await extract() : await withFileResourceLease("指标文件分发", localPath, plan.entries.map(entry => entry.localRelativePath), "local", async () => {
-      const files = await extract();
+    const written = plan.memoryOnly ? await extract() : await withMappedDownloadLease([
+      fileResourceInput("指标文件分发", localPath, plan.entries.map(entry => entry.localRelativePath), "local"),
+    ], async () => {
+      let files;
+      try { files = await extract(); }
+      catch (error) { throw attachPublication(error); }
       // The lease can fail to settle after every destination has already been verified.
       publication = mappedDownloadPublication(plan, files, [], retainedStaging, shouldCancel());
       if (controller?.mappedPlan) controller.mappedPublication = publication;
@@ -9551,6 +9579,7 @@ async function downloadMappedPathsInternal(options = {}) {
       if (error && (stream.remoteReadExited === true || Number.isInteger(code) && code >= 0 && code < 255))
         error.remoteReadExited = true;
       if (!exit.ok && error && error.stage === "extract" && exit.error && exit.error.stage === "transfer") {
+        if (error.apiData?.settlementUnknown) exit.error.apiData = { ...exit.error.apiData, ...error.apiData };
         if (error.remoteReadExited) exit.error.remoteReadExited = true;
         if (error.partialResiduals) exit.error.partialResiduals = error.partialResiduals;
         if (error.partial) exit.error.partial = error.partial;

@@ -331,13 +331,27 @@ test("mapped download writes distinct local paths from one tar stream", async ()
   });
 });
 
-test("cancellation after reading staging stops the next write and reports only this request", async () => {
+for (const settlementFails of [false, true]) test(settlementFails
+  ? "cancellation preserves the partial result across nested settlement errors"
+  : "cancellation after reading staging stops the next write and reports only this request", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-publication-"));
   const method = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
   const entry = name => ({ remotePath: "results/" + name, localRelativePath: "out/" + name });
   const token = { isCancellationRequested: false, onCancellationRequested() {} };
   __test.setMappedDownloadTransport(() => tarStream([{ name: "mapped/0", body: "unrelated" }]));
   await method(baseParams(root, [entry("other.txt")]));
+  if (settlementFails) {
+    const { HostOperationLeaseManager } = require("../host-operation-lease.js");
+    const run = HostOperationLeaseManager.prototype.run;
+    t.mock.method(HostOperationLeaseManager.prototype, "run", async function(input, work) {
+      try { return await run.call(this, input, work); }
+      catch (error) {
+        if (input.actionType === "指标文件分发") throw new Error("fixture inner settlement");
+        if (input.actionType === "映射下载") throw new Error("fixture outer settlement");
+        throw error;
+      }
+    });
+  }
   const files = ["a.txt", "b.txt", "c.txt"].map(entry);
   __test.setMappedDownloadTransport(() => tarStream(files.map((_, i) => ({ name: "mapped/" + i, body: "data" }))));
   const open = fs.promises.open;
@@ -355,6 +369,15 @@ test("cancellation after reading staging stops the next write and reports only t
   };
   try {
     await assert.rejects(method(baseParams(root, files, { token })), error => {
+      assert.match(error.message, /取消/);
+      assert.equal(error.stage, "extract");
+      if (settlementFails) {
+        assert.equal(error.apiData.settlementUnknown, true);
+        assert.deepEqual(error.apiData.settlementErrors, ["fixture inner settlement", "fixture outer settlement"]);
+      } else {
+        assert.equal(error.apiData.settlementUnknown, undefined);
+        assert.equal(error.apiData.settlementErrors, undefined);
+      }
       assert.deepEqual(error.apiData.publication, {
         completed: ["out/a.txt"], needsReview: ["out/b.txt"], notWritten: ["out/c.txt"], cancelled: true,
         retainedStaging: { files: 3, bytes: 12, unverified: 0 }
