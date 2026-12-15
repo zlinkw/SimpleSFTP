@@ -70,6 +70,27 @@ test('directory and file listing errors keep choices in this window until explic
   assert.equal(state.writes, 1);
 });
 
+test('invalid folders and Windows file names return to the current scope without saving or listing outside it', async () => {
+  const { box, state } = fixture();
+  const directories = ['/project/chosen', '/outside', '/outside', '/project/list'];
+  const listed = [];
+  box.pickRemoteDirectory = async () => directories.shift();
+  box.listRemoteFiles = async (_target, dir) => {
+    listed.push(dir);
+    return [{name:'invalid:name.csv', sizeBytes:1}];
+  };
+  state.picks.push({id:'folder'}, {id:'folder'}, {id:'file'}, {id:'file'}, items => items, items => {
+    assert.equal(items.find(item => item.id === 'remove').description, 'chosen');
+    assert.equal(state.writes, 0);
+    return {id:'save'};
+  });
+  const result = await box.configureDownloadScopeCore({});
+  assert.deepEqual(listed, ['/project/list']);
+  assert.deepEqual(Array.from(result.scope.paths), ['chosen']);
+  assert.equal(state.warnings.filter(([message]) => message.includes("远端浏览失败")).length, 3);
+  assert.equal(state.writes, 1);
+});
+
 test('download scope editing acquires only the download scope settings file', async () => {
   const {box}=fixture(), local='C:\\project';
   box.withHostOperationLease=async (action,label,root,work,resources)=>{

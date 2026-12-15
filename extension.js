@@ -2616,7 +2616,8 @@ async function selectTransferCompression(options, source, destination, paths, si
   if (cancelled()) throw new Error("传输已取消");
   const probe = (target) => runCompressionProbe(target, "command -v zstd >/dev/null 2>&1 && printf supported || printf unavailable").then(value => String(value).trim() === "supported");
   if (requested === "zstd") {
-    if (gzipOnly) throw new Error("映射下载支持 auto、gzip 或 none；此通道不支持 zstd。");
+    if (gzipOnly) throw Object.assign(new Error("映射下载支持 auto、gzip 或 none；此通道不支持 zstd。"),
+      { apiData: { notStarted: true } });
     const supported = await Promise.all([probe(source), probe(destination)]);
     if (cancelled()) throw new Error("传输已取消");
     if (!supported.every(Boolean)) throw new Error("来源和目标 Worker 必须都支持 zstd；未开始传输。");
@@ -4718,19 +4719,21 @@ async function configureDownloadScopeCore(options = {}) {
         if (!picked?.length) continue;
         const removed = new Set(picked.map((item) => item.label));
         next.paths = next.paths.filter((relative) => !removed.has(relative));
-      } else if (action.id === "folder") {
-        const selected = await browseStep(() => pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true }));
-        if (!selected) continue;
-        next.paths = [...new Set([...next.paths, relativeRemoteScopePath(sftp.remotePath, selected)])].sort((a, b) => a.localeCompare(b));
-      } else if (action.id === "file") {
-        const selectedDir = await browseStep(() => pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true }));
-        if (!selectedDir) continue;
-        const files = await browseStep(() => listRemoteFiles(sftp, selectedDir));
-        if (!files) continue;
-        const picked = await vscode.window.showQuickPick(files.map((file) => ({ label: file.name, description: formatBytes(file.sizeBytes), file })), { title: `选择远端文件：${selectedDir}`, canPickMany: true, ignoreFocusOut: true });
-        if (!picked?.length) continue;
-        const selectedPaths = picked.map((item) => relativeRemoteScopePath(sftp.remotePath, `${selectedDir}/${item.file.name}`));
-        next.paths = [...new Set([...next.paths, ...selectedPaths])].sort((a, b) => a.localeCompare(b));
+      } else if (action.id === "folder" || action.id === "file") {
+        const selectedPaths = await browseStep(async () => {
+          const selectedDir = await pickRemoteDirectory(action.id === "folder"
+            ? { remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true }
+            : { remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true });
+          if (!selectedDir) return;
+          const relativeDir = relativeRemoteScopePath(sftp.remotePath, selectedDir);
+          if (action.id === "folder") return [relativeDir];
+          const directory = path.posix.join(sftp.remotePath, relativeDir);
+          const files = await listRemoteFiles(sftp, directory);
+          const picked = await vscode.window.showQuickPick(files.map((file) => ({ label: file.name, description: formatBytes(file.sizeBytes), file })),
+            { title: `选择远端文件：${directory}`, canPickMany: true, ignoreFocusOut: true });
+          return picked?.map((item) => relativeRemoteScopePath(sftp.remotePath, `${directory}/${item.file.name}`));
+        });
+        if (selectedPaths?.length) next.paths = [...new Set([...next.paths, ...selectedPaths])].sort((a, b) => a.localeCompare(b));
       }
     }
   } catch (error) {
@@ -9466,8 +9469,9 @@ async function downloadMappedPathsInternal(options = {}) {
   let stream;
   let sshExitSeen = null;
   let retainedStaging = { bytes: 0, files: 0, unverified: 0 };
-  const shouldCancel = () => Boolean(options.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled");
   const controller = transferContext.getStore();
+  const shouldCancel = () => Boolean(options.token?.isCancellationRequested || controller?.status === "cancelled"
+    || stream?.cancelled || cancelledTransferOperations.has(controller?.operationId));
   const attachPublication = (error) => {
     if (!plan.memoryOnly) {
       const publication = controller?.mappedPublication || mappedDownloadPublication(plan,
@@ -9578,14 +9582,14 @@ async function downloadMappedPathsInternal(options = {}) {
       const code = exit.ok ? exit.value?.sshCode : exit.error?.sshCode;
       if (error && (stream.remoteReadExited === true || Number.isInteger(code) && code >= 0 && code < 255))
         error.remoteReadExited = true;
-      if (!exit.ok && error && error.stage === "extract" && exit.error && exit.error.stage === "transfer") {
+      if (!exit.ok && !stream.closedByExtractor && error && error.stage === "extract" && exit.error && exit.error.stage === "transfer") {
         if (error.apiData?.settlementUnknown) exit.error.apiData = { ...exit.error.apiData, ...error.apiData };
         if (error.remoteReadExited) exit.error.remoteReadExited = true;
         if (error.partialResiduals) exit.error.partialResiduals = error.partialResiduals;
         if (error.partial) exit.error.partial = error.partial;
         if (error.partialTargets) exit.error.partialTargets = error.partialTargets;
         if (error.partialTargets?.length) exit.error.message += ` ${error.partialTargets.length} 个新建目标待检查。`;
-        if (error.partialResiduals?.length) exit.error.message += ` 本次保留 ${error.partialResiduals.length} 个暂存文件。`;
+        exit.error.message += mappedStagingNotice(retainedStaging);
         throw attachPublication(exit.error);
       }
     }
@@ -9679,7 +9683,10 @@ function openMappedDownloadStream({ sftp, plan, localPath, timeoutMs, token, tra
     try { sshProc.kill(); } catch {}
     finishFailure(error);
   };
-  controller.onCancel((reason) => fail(new Error(reason || "传输已取消")));
+  controller.onCancel((reason) => {
+    output.cancelled = true;
+    fail(new Error(reason || "传输已取消"));
+  });
   if (token) {
     if (token.isCancellationRequested) fail(new Error("传输已取消"));
     else if (typeof token.onCancellationRequested === "function") {
@@ -9709,7 +9716,10 @@ function openMappedDownloadStream({ sftp, plan, localPath, timeoutMs, token, tra
     if (sshProc.stdout && !sshProc.stdout.destroyed && typeof sshProc.stdout.resume === "function") sshProc.stdout.resume();
   });
   output.on("close", () => {
-    if (!settled) fail(new Error("传输已取消"));
+    if (!settled) {
+      output.closedByExtractor = true;
+      fail(new Error("传输已取消"));
+    }
   });
   sshProc.on("close", (code, signal) => {
     clearTimeout(timer);
@@ -9762,7 +9772,8 @@ function createMappedDownloadRequest(sftp, plan) {
     maxBatchBytes: plan.maxBatchBytes,
     compression: plan.compression || "none",
   }), "utf8");
-  if (payload.length > 1024 * 1024) throw new Error("映射下载请求超过 1 MiB 上限，未启动 SSH。");
+  if (payload.length > 1024 * 1024) throw Object.assign(new Error("映射下载请求超过 1 MiB 上限，未启动 SSH。"),
+    { apiData: { notStarted: true } });
   return payload;
 }
 
@@ -9885,6 +9896,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
       }
     }
     onRetainedStaging(summary);
+    return summary;
   };
   const failExtract = (message, extra = {}) => {
     const error = new Error(`${message}。阶段：解包。已写入的文件保留，目标状态和暂存占用见 publication。`);
@@ -10039,12 +10051,16 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
     original.partialResiduals = cleanupFailures;
     original.partialTargets = partialTargets.slice();
     if (partialTargets.length) original.message += ` ${partialTargets.length} 个新建目标待检查。`;
-    if (cleanupFailures.length) original.message += ` 本次保留 ${cleanupFailures.length} 个暂存文件。`;
-    reportStaging();
+    original.message += mappedStagingNotice(reportStaging());
     throw original;
   }
   reportStaging();
   return written;
+}
+
+function mappedStagingNotice(summary) {
+  return (summary?.files ? ` 本次保留 ${summary.files} 个暂存文件。` : "")
+    + (summary?.unverified ? ` 另有 ${summary.unverified} 个暂存位置待核对。` : "");
 }
 
 // Compatibility entry: report recoverable slots; never delete incomplete data automatically.

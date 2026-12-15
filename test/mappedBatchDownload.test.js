@@ -331,16 +331,21 @@ test("mapped download writes distinct local paths from one tar stream", async ()
   });
 });
 
-for (const settlementFails of [false, true]) test(settlementFails
-  ? "cancellation preserves the partial result across nested settlement errors"
-  : "cancellation after reading staging stops the next write and reports only this request", async t => {
+for (const [mode, name] of [
+  ["token", "cancellation after reading staging stops the next write and reports only this request"],
+  ["settlement", "cancellation preserves the partial result across nested settlement errors"],
+  ["operation", "cancellation stops writes while the operation cancellation receipt is pending"],
+]) test(name, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-publication-"));
-  const method = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
+  const methods = __test.createLocalApiMethods();
+  const method = methods["sync.downloadMappedPaths"];
+  const operationId = "mapped-publication-" + path.basename(root);
+  let cancellation;
   const entry = name => ({ remotePath: "results/" + name, localRelativePath: "out/" + name });
   const token = { isCancellationRequested: false, onCancellationRequested() {} };
   __test.setMappedDownloadTransport(() => tarStream([{ name: "mapped/0", body: "unrelated" }]));
   await method(baseParams(root, [entry("other.txt")]));
-  if (settlementFails) {
+  if (mode === "settlement") {
     const { HostOperationLeaseManager } = require("../host-operation-lease.js");
     const run = HostOperationLeaseManager.prototype.run;
     t.mock.method(HostOperationLeaseManager.prototype, "run", async function(input, work) {
@@ -361,17 +366,19 @@ for (const settlementFails of [false, true]) test(settlementFails
       const read = handle.read.bind(handle);
       handle.read = async (...params) => {
         const result = await read(...params);
-        token.isCancellationRequested = true;
+        if (mode === "operation") cancellation = methods["transfers.cancel"]({ operationId });
+        else token.isCancellationRequested = true;
         return result;
       };
     }
     return handle;
   };
   try {
-    await assert.rejects(method(baseParams(root, files, { token })), error => {
+    await assert.rejects(method(baseParams(root, files, { token, _operationId: operationId })), error => {
       assert.match(error.message, /取消/);
+      assert.match(error.message, /本次保留 3 个暂存文件/);
       assert.equal(error.stage, "extract");
-      if (settlementFails) {
+      if (mode === "settlement") {
         assert.equal(error.apiData.settlementUnknown, true);
         assert.deepEqual(error.apiData.settlementErrors, ["fixture inner settlement", "fixture outer settlement"]);
       } else {
@@ -384,6 +391,7 @@ for (const settlementFails of [false, true]) test(settlementFails
       });
       return true;
     });
+    if (mode === "operation") assert.equal((await cancellation).cancelled, true);
   } finally { fs.promises.open = open; }
   assert.equal(fs.readFileSync(path.join(root, "out/a.txt"), "utf8"), "data");
   assert.equal(fs.statSync(path.join(root, "out/b.txt")).size, 0);
@@ -414,6 +422,56 @@ test("cancellation after the archive trailer leaves the existing file and reusab
     return true;
   });
   assert.equal(fs.readFileSync(target, "utf8"), "before");
+});
+
+test("mapped download settles unsupported compression and oversized manifests before SSH starts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-start-"));
+  const entries = [{ remotePath: "results/a.csv", localRelativePath: "out/a.csv" }];
+  const methods = __test.createLocalApiMethods();
+  let launches = 0;
+  const largePlan = __test.normalizeMappedDownloadEntries({ compression: "none",
+    entries: Array.from({ length: 128 }, (_, index) => ({
+      remotePath: ("目录".repeat(60) + "/").repeat(23) + index + ".csv", localRelativePath: index + ".csv",
+    })) });
+  __test.setMappedDownloadTransport(() => __test.openMappedDownloadStream({
+    sftp: server(), plan: largePlan, localPath: root,
+    spawnImpl() { launches++; throw new Error("unexpected SSH"); },
+  }));
+  for (const [compression, message] of [["zstd", /不支持 zstd/], ["none", /超过 1 MiB/]]) {
+    const operationId = "mapped-start-" + compression;
+    await assert.rejects(methods["sync.downloadMappedPaths"](baseParams(root, entries, { compression, _operationId: operationId })), error => {
+      assert.match(error.message, message);
+      assert.equal(error.apiData.notStarted, true);
+      assert.deepEqual(error.apiData.publication.notWritten, ["out/a.csv"]);
+      return true;
+    });
+    const state = await methods["transfers.list"]({});
+    assert.ok(state.settledOperations.some(row => row.operationId === operationId && row.status === "settled"));
+  }
+  assert.equal(launches, 0);
+});
+
+test("mapped download keeps the local error when rejecting the archive stops a live SSH stream", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-stop-"));
+  const params = baseParams(root, [{ remotePath: "results/a.csv", localRelativePath: "out/a.csv" }]);
+  const plan = __test.normalizeMappedDownloadEntries(params);
+  let stopped = false;
+  __test.setMappedDownloadTransport(() => __test.openMappedDownloadStream({
+    sftp: server(), plan, localPath: root,
+    spawnImpl() {
+      const proc = fakeSsh([tarHeader("undeclared.csv", 0)], 0, { holdClose: true });
+      proc.kill = () => { stopped = true; queueMicrotask(() => proc.emitClose(1)); };
+      return proc;
+    },
+  }));
+  await assert.rejects(__test.createLocalApiMethods()["sync.downloadMappedPaths"](params), error => {
+    assert.equal(error.stage, "extract");
+    assert.match(error.message, /未通过映射校验/);
+    assert.equal(error.apiData.publication.cancelled, false);
+    assert.deepEqual(error.apiData.publication.notWritten, ["out/a.csv"]);
+    return true;
+  });
+  assert.equal(stopped, true);
 });
 
 test("mapped download rejects unsafe entries before opening a stream", async () => {
@@ -650,7 +708,8 @@ test("success waits for SSH exit after the tar trailer", async () => {
   assert.equal(result.fileCount, 1);
 });
 
-for (const [code, signal, proven] of [[0,null,true],[1,null,true],[255,null,false],[null,'SIGTERM',false]]) test("API cancel waits for actual SSH close " + (code ?? signal), async (t) => {
+for (const [code, signal, proven, byChild] of [[0,null,true],[1,null,true],[255,null,false],[null,'SIGTERM',false],[0,null,true,true]])
+test(byChild ? "cancellation by SSH transfer ID marks the mapped request cancelled" : "API cancel waits for actual SSH close " + (code ?? signal), async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "simple-sftp-mapped-live-cancel-"));
   keep(root);
   const { PassThrough } = require("node:stream");
@@ -715,7 +774,8 @@ for (const [code, signal, proven] of [[0,null,true],[1,null,true],[255,null,fals
   let readyTimer;
   try { await Promise.race([spawnReady, new Promise((_, reject) => { readyTimer = setTimeout(() => reject(new Error("test SSH spawn timed out")), 5000); })]); }
   finally { clearTimeout(readyTimer); }
-  const cancellation = await methods["transfers.cancel"]({ operationId });
+  const child = __test.listActiveTransfers().find(item => item.operationId === operationId && item.operation === "映射批量下载");
+  const cancellation = await methods["transfers.cancel"](byChild ? { transferId: child.id } : { operationId });
   assert.equal(cancellation.status, "cancelling");
   assert.equal(cancellation.settled, false);
   assert.equal(sshCalls, 1);
@@ -723,7 +783,12 @@ for (const [code, signal, proven] of [[0,null,true],[1,null,true],[255,null,fals
   assert.equal(__test.listActiveTransfers().some((transfer) => transfer.operation === "映射批量下载"), true);
   const beforeExit = await methods["transfers.list"]({});
   assert.equal(beforeExit.settledOperations.some((row) => row.operationId === operationId), false);
-  const rejected = assert.rejects(pending, /取消|阶段：transfer/);
+  const rejected = assert.rejects(pending, error => {
+    assert.match(error.message, /取消|阶段：transfer/);
+    assert.equal(error.apiData.publication.cancelled, true);
+    assert.deepEqual(error.apiData.publication.notWritten, ["out/a.csv", "out/b.csv"]);
+    return true;
+  });
   await new Promise(resolve => setImmediate(resolve));
   sshProc.emitClose(code, signal);
   await rejected;
