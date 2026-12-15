@@ -7246,7 +7246,7 @@ function createLocalApiMethods() {
       const localPath = String(params.localPath || "").trim();
       if (!localPath) throw new Error("缺少本地项目目录 localPath。");
       if (!params.server || typeof params.server !== "object") throw new Error("必须明确指定来源 Worker。");
-      const plan = normalizeMappedDownloadEntries(params);
+      const plan = transferContext.getStore()?.mappedPlan || normalizeMappedDownloadEntries(params);
       const sftp = apiTransferSftp({ ...params, localPath });
       if (!sftp.host || !sftp.remotePath) throw new Error("必须明确指定来源 Worker 的主机和远端项目目录。");
       const previewEntries = plan.entries.map((entry) => ({
@@ -7273,16 +7273,7 @@ function createLocalApiMethods() {
         pathRequired: true,
         detail: previewEntries.map((entry) => `${entry.remotePath} -> ${entry.localRelativePath}`).join("\n"),
       });
-      let result;
-      try {
-        result = await downloadMappedPaths({ ...params, apiMode: true, localPath, sftp, plan });
-      } catch (error) {
-        if (!plan.memoryOnly && !error.apiData?.publication) {
-          error.apiData = { ...error.apiData, publication: mappedDownloadPublication(plan, [], [],
-            { files: 0, bytes: 0, unverified: 0 }, Boolean(params.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled")) };
-        }
-        throw error;
-      }
+      const result = await downloadMappedPaths({ ...params, apiMode: true, localPath, sftp, plan });
       publishLocalApiEvent("sync.downloadMappedPaths", {
         localPath,
         remotePath: sftp.remotePath,
@@ -7613,8 +7604,10 @@ function createLocalApiMethods() {
       const cancelRead = () => controller.cancel("API_READ_CANCELLED");
       readSignal?.addEventListener("abort", cancelRead, { once: true });
       if (readSignal?.aborted) cancelRead();
-      let mappedFailure, mappedPublication;
+      let mappedFailure;
       try {
+        if (name === "sync.downloadMappedPaths" && params.memoryOnly !== true)
+          controller.mappedPlan = normalizeMappedDownloadEntries(params);
         if (cancelledTransferOperations.has(operationId)) throw new Error(cancelledTransferOperations.get(operationId));
         const codeInventory = name === "sync.projectInventory" && ["code-sync", "code-readiness"].includes(params.inventoryPurpose)
           && Array.isArray(params.scopePaths) && params.scopePaths.length > 0 && !params.scopePaths.includes(".");
@@ -7633,12 +7626,8 @@ function createLocalApiMethods() {
             return apiRouteController.run(controller, () => method(expectedUploadTarget
               ? { ...params, expectedTransferTarget: expectedUploadTarget } : params));
           }, pool));
-        if (name === "sync.downloadMappedPaths") mappedPublication = result?.publication;
         if (controller.status === "cancelled") {
-          const error = new Error("传输已取消，执行结果待确认");
-          if (name === "sync.downloadMappedPaths" && result?.publication)
-            error.apiData = { publication: { ...result.publication, cancelled: true } };
-          throw error;
+          throw new Error("传输已取消，执行结果待确认");
         }
         if (name === "sync.projectInventory" || memoryRead) return { ...result, queryTiming: {
           capacityQueuedAt: controller.capacityQueuedAt, capacityGrantedAt: controller.capacityGrantedAt,
@@ -7651,7 +7640,13 @@ function createLocalApiMethods() {
       } catch (error) {
         if (name === "sync.downloadMappedPaths" && error instanceof Error) {
           mappedFailure = error;
-          if (controller.status === "cancelled" && error.apiData?.publication) error.apiData.publication.cancelled = true;
+          if (controller.mappedPlan) {
+            const publication = error.apiData?.publication || controller.mappedPublication ||
+              mappedDownloadPublication(controller.mappedPlan, [], [], { files: 0, bytes: 0, unverified: 0 });
+            if (controller.status === "cancelled" || params.token?.isCancellationRequested || cancelledTransferOperations.has(operationId))
+              publication.cancelled = true;
+            error.apiData = { ...error.apiData, publication };
+          }
         }
         throw error;
       } finally {
@@ -7667,7 +7662,7 @@ function createLocalApiMethods() {
         } catch (error) {
           if (name !== "sync.downloadMappedPaths") throw error;
           const failure = mappedFailure || new Error("映射下载的结算回执未能保存", { cause: error });
-          failure.apiData = { ...(mappedPublication ? { publication: mappedPublication } : {}),
+          failure.apiData = { ...(controller.mappedPublication ? { publication: controller.mappedPublication } : {}),
             ...failure.apiData, settlementUnknown: true };
           throw failure;
         }
@@ -9450,9 +9445,10 @@ async function downloadMappedPathsInternal(options = {}) {
   let sshExitSeen = null;
   let retainedStaging = { bytes: 0, files: 0, unverified: 0 };
   const shouldCancel = () => Boolean(options.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled");
+  const controller = transferContext.getStore();
   const attachPublication = (error) => {
     if (!plan.memoryOnly) {
-      error.apiData = { ...error.apiData, publication: mappedDownloadPublication(plan,
+      error.apiData = { ...error.apiData, publication: controller?.mappedPublication || mappedDownloadPublication(plan,
         error.partial || [], error.partialTargets || [], retainedStaging, shouldCancel()) };
     }
     return error;
@@ -9509,7 +9505,14 @@ async function downloadMappedPathsInternal(options = {}) {
       },
       onFile: () => { progressState.completedFiles += 1; transferContext.getStore()?.updateProgress({ phase: "distributing", processedFiles: progressState.completedFiles }); },
     });
-    const written = plan.memoryOnly ? await extract() : await withFileResourceLease("指标文件分发", localPath, plan.entries.map(entry => entry.localRelativePath), "local", extract);
+    let publication;
+    const written = plan.memoryOnly ? await extract() : await withFileResourceLease("指标文件分发", localPath, plan.entries.map(entry => entry.localRelativePath), "local", async () => {
+      const files = await extract();
+      // The lease can fail to settle after every destination has already been verified.
+      publication = mappedDownloadPublication(plan, files, [], retainedStaging, shouldCancel());
+      if (controller?.mappedPlan) controller.mappedPublication = publication;
+      return files;
+    });
     if (written.length !== plan.entries.length) {
       const missing = plan.entries.filter((entry) => !written.some((item) => item.remotePath === entry.remotePath));
       const error = new Error(`映射下载未完成：缺少 ${missing.map((entry) => entry.remotePath).join("、") || "未知条目"}。阶段：解包。下一步：核对远端文件是否仍是普通文件后重试这一批。`);
@@ -9524,8 +9527,7 @@ async function downloadMappedPathsInternal(options = {}) {
     }
     return {
       ok: true,
-      ...(plan.memoryOnly ? { memoryOnly: true } :
-        { publication: mappedDownloadPublication(plan, written, [], retainedStaging, shouldCancel()) }),
+      ...(plan.memoryOnly ? { memoryOnly: true } : { publication }),
       localPath,
       remotePath: sftp.remotePath,
       host: sftp.host,

@@ -269,6 +269,27 @@ test.afterEach(() => {
   __test.setMappedDownloadTransport(null);
 });
 
+test("cancellation before transfer admission reports just this request without starting SSH", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-before-admission-"));
+  keep(root);
+  let starts = 0;
+  __test.setMappedDownloadTransport(() => { starts++; return tarStream([]); });
+  const download = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
+  for (const name of ["a.csv", "b.csv"]) {
+    const entries = [{ remotePath: "results/" + name, localRelativePath: "out/" + name }];
+    await assert.rejects(download(baseParams(root, entries, { token: { isCancellationRequested: true } })), error => {
+      assert.match(error.message, /取消/);
+      assert.deepEqual(error.apiData?.publication, {
+        completed: [], needsReview: [], notWritten: ["out/" + name], cancelled: true,
+        retainedStaging: { files: 0, bytes: 0, unverified: 0 },
+      });
+      return true;
+    });
+  }
+  assert.equal(starts, 0);
+  assert.equal(fs.existsSync(path.join(root, "out")), false);
+});
+
 test("mapped download writes distinct local paths from one tar stream", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "simple-sftp-mapped-"));
   keep(root);
