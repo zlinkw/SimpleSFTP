@@ -304,6 +304,72 @@ test("mapped download writes distinct local paths from one tar stream", async ()
   assert.equal(fs.readFileSync(path.join(root, "notes", "other.txt"), "utf8"), "gamma");
   assert.equal(result.entries[0].remotePath.includes("run-a"), true);
   assert.equal(result.entries[0].localRelativePath.includes("run-a.csv"), true);
+  assert.deepEqual(result.publication, {
+    completed: result.entries.map(item => item.localRelativePath), notWritten: [], needsReview: [], cancelled: false,
+    retainedStaging: { files: 3, bytes: result.byteCount, unverified: 0 }
+  });
+});
+
+test("cancellation after reading staging stops the next write and reports only this request", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-publication-"));
+  const method = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
+  const entry = name => ({ remotePath: "results/" + name, localRelativePath: "out/" + name });
+  const token = { isCancellationRequested: false, onCancellationRequested() {} };
+  __test.setMappedDownloadTransport(() => tarStream([{ name: "mapped/0", body: "unrelated" }]));
+  await method(baseParams(root, [entry("other.txt")]));
+  const files = ["a.txt", "b.txt", "c.txt"].map(entry);
+  __test.setMappedDownloadTransport(() => tarStream(files.map((_, i) => ({ name: "mapped/" + i, body: "data" }))));
+  const open = fs.promises.open;
+  fs.promises.open = async function(file, flags, ...args) {
+    const handle = await open.call(this, file, flags, ...args);
+    if (flags === "r" && path.basename(file).startsWith(".b.txt.simple-sftp-partial-")) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...params) => {
+        const result = await read(...params);
+        token.isCancellationRequested = true;
+        return result;
+      };
+    }
+    return handle;
+  };
+  try {
+    await assert.rejects(method(baseParams(root, files, { token })), error => {
+      assert.deepEqual(error.apiData.publication, {
+        completed: ["out/a.txt"], needsReview: ["out/b.txt"], notWritten: ["out/c.txt"], cancelled: true,
+        retainedStaging: { files: 3, bytes: 12, unverified: 0 }
+      });
+      return true;
+    });
+  } finally { fs.promises.open = open; }
+  assert.equal(fs.readFileSync(path.join(root, "out/a.txt"), "utf8"), "data");
+  assert.equal(fs.statSync(path.join(root, "out/b.txt")).size, 0);
+  assert.equal(fs.existsSync(path.join(root, "out/c.txt")), false);
+  assert.equal(fs.readdirSync(path.join(root, "simple_cluster/.simple-sftp-staging")).length, 4);
+});
+
+test("cancellation after the archive trailer leaves the existing file and reusable staging intact", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-before-rename-"));
+  const target = path.join(root, "kept.txt");
+  fs.writeFileSync(target, "before", "utf8");
+  const token = { isCancellationRequested: false, onCancellationRequested() {} };
+  __test.setMappedDownloadTransport(() => {
+    const stream = tarStream([{ name: "mapped/0", body: "after" }]);
+    stream.sshExit = new Promise(resolve => stream.once("end", () => {
+      token.isCancellationRequested = true;
+      resolve({ sshCode: 0 });
+    }));
+    return stream;
+  });
+  const method = __test.createLocalApiMethods()["sync.downloadMappedPaths"];
+  await assert.rejects(method(baseParams(root, [{ remotePath: "results/a.txt", localRelativePath: "kept.txt" }],
+    { overwrite: true, token })), error => {
+    assert.deepEqual(error.apiData.publication, {
+      completed: [], needsReview: [], notWritten: ["kept.txt"], cancelled: true,
+      retainedStaging: { files: 1, bytes: 5, unverified: 0 }
+    });
+    return true;
+  });
+  assert.equal(fs.readFileSync(target, "utf8"), "before");
 });
 
 test("mapped download rejects unsafe entries before opening a stream", async () => {

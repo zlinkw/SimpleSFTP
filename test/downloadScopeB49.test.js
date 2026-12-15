@@ -45,6 +45,31 @@ test('multiple scope edits save together and cancellation preserves the old scop
   assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{},target,false,true).extensions), ['.json']);
 });
 
+test('directory and file listing errors keep choices in this window until explicit save', async () => {
+  const { box, state } = fixture();
+  let browse = 0;
+  box.pickRemoteDirectory = async () => {
+    if (++browse === 2) throw Error("fixture directory error");
+    return "/project/chosen";
+  };
+  box.listRemoteFiles = async () => { throw Error("fixture listing error"); };
+  state.inputs.push(".json");
+  state.picks.push({id:"extensions"}, {id:"folder"}, {id:"folder"}, {id:"file"}, items => {
+    assert.equal(state.writes, 0);
+    assert.equal(items.find(row => row.id === "remove").description, "chosen");
+    assert.equal(items.find(row => row.id === "extensions").description, ".json");
+    return {id:"save"};
+  });
+  const result = await box.configureDownloadScopeCore({});
+  assert.deepEqual(Array.from(result.scope.paths), ["chosen"]);
+  assert.deepEqual(Array.from(result.scope.extensions), [".json"]);
+  assert.equal(state.warnings.filter(([message]) => message.includes("远端浏览失败")).length, 2);
+  assert.equal(state.writes, 1);
+  state.picks.push({id:"file"}, {id:"cancel"});
+  assert.equal((await box.configureDownloadScopeCore({})).cancelled, true);
+  assert.equal(state.writes, 1);
+});
+
 test('download scope editing acquires only the download scope settings file', async () => {
   const {box}=fixture(), local='C:\\project';
   box.withHostOperationLease=async (action,label,root,work,resources)=>{

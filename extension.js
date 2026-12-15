@@ -4645,6 +4645,13 @@ async function configureDownloadScopeCore(options = {}) {
     }
 
     let next = { ...current, paths: [...current.paths] };
+    const browseStep = async (read) => {
+      try { return await read(); }
+      catch {
+        void vscode.window.showWarningMessage("远端浏览失败，已保留本次选择。");
+        return null;
+      }
+    };
     for (;;) {
       const action = await vscode.window.showQuickPick([
         { label: "$(folder-opened) 添加远端文件夹", description: "浏览远端项目", id: "folder" },
@@ -4712,13 +4719,14 @@ async function configureDownloadScopeCore(options = {}) {
         const removed = new Set(picked.map((item) => item.label));
         next.paths = next.paths.filter((relative) => !removed.has(relative));
       } else if (action.id === "folder") {
-        const selected = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true });
+        const selected = await browseStep(() => pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "选择允许下载的远端文件夹", showHiddenTopLevel: true }));
         if (!selected) continue;
         next.paths = [...new Set([...next.paths, relativeRemoteScopePath(sftp.remotePath, selected)])].sort((a, b) => a.localeCompare(b));
       } else if (action.id === "file") {
-        const selectedDir = await pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true });
+        const selectedDir = await browseStep(() => pickRemoteDirectory({ remoteBase: sftp.remotePath, sftp, title: "进入远端文件所在目录", showHiddenTopLevel: true }));
         if (!selectedDir) continue;
-        const files = await listRemoteFiles(sftp, selectedDir);
+        const files = await browseStep(() => listRemoteFiles(sftp, selectedDir));
+        if (!files) continue;
         const picked = await vscode.window.showQuickPick(files.map((file) => ({ label: file.name, description: formatBytes(file.sizeBytes), file })), { title: `选择远端文件：${selectedDir}`, canPickMany: true, ignoreFocusOut: true });
         if (!picked?.length) continue;
         const selectedPaths = picked.map((item) => relativeRemoteScopePath(sftp.remotePath, `${selectedDir}/${item.file.name}`));
@@ -7265,7 +7273,16 @@ function createLocalApiMethods() {
         pathRequired: true,
         detail: previewEntries.map((entry) => `${entry.remotePath} -> ${entry.localRelativePath}`).join("\n"),
       });
-      const result = await downloadMappedPaths({ ...params, apiMode: true, localPath, sftp, plan });
+      let result;
+      try {
+        result = await downloadMappedPaths({ ...params, apiMode: true, localPath, sftp, plan });
+      } catch (error) {
+        if (!plan.memoryOnly && !error.apiData?.publication) {
+          error.apiData = { ...error.apiData, publication: mappedDownloadPublication(plan, [], [],
+            { files: 0, bytes: 0, unverified: 0 }, Boolean(params.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled")) };
+        }
+        throw error;
+      }
       publishLocalApiEvent("sync.downloadMappedPaths", {
         localPath,
         remotePath: sftp.remotePath,
@@ -7596,6 +7613,7 @@ function createLocalApiMethods() {
       const cancelRead = () => controller.cancel("API_READ_CANCELLED");
       readSignal?.addEventListener("abort", cancelRead, { once: true });
       if (readSignal?.aborted) cancelRead();
+      let mappedFailure, mappedPublication;
       try {
         if (cancelledTransferOperations.has(operationId)) throw new Error(cancelledTransferOperations.get(operationId));
         const codeInventory = name === "sync.projectInventory" && ["code-sync", "code-readiness"].includes(params.inventoryPurpose)
@@ -7615,7 +7633,13 @@ function createLocalApiMethods() {
             return apiRouteController.run(controller, () => method(expectedUploadTarget
               ? { ...params, expectedTransferTarget: expectedUploadTarget } : params));
           }, pool));
-        if (controller.status === "cancelled") throw new Error("传输已取消，执行结果待确认");
+        if (name === "sync.downloadMappedPaths") mappedPublication = result?.publication;
+        if (controller.status === "cancelled") {
+          const error = new Error("传输已取消，执行结果待确认");
+          if (name === "sync.downloadMappedPaths" && result?.publication)
+            error.apiData = { publication: { ...result.publication, cancelled: true } };
+          throw error;
+        }
         if (name === "sync.projectInventory" || memoryRead) return { ...result, queryTiming: {
           capacityQueuedAt: controller.capacityQueuedAt, capacityGrantedAt: controller.capacityGrantedAt,
           capacityWaitMs: controller.capacityWaitMs, processStartedAt: controller.processStartedAt,
@@ -7624,16 +7648,29 @@ function createLocalApiMethods() {
         } };
         const observation = transferOperationLedger.get(operationId)?.taskObservation;
         return observation && result && typeof result === "object" ? { ...result, taskObservation: observation } : result;
+      } catch (error) {
+        if (name === "sync.downloadMappedPaths" && error instanceof Error) {
+          mappedFailure = error;
+          if (controller.status === "cancelled" && error.apiData?.publication) error.apiData.publication.cancelled = true;
+        }
+        throw error;
       } finally {
         readSignal?.removeEventListener("abort", cancelRead);
-        if (controller.cleanupBackground) {
-          void controller.cleanupBackground.catch(error => console.error("后台清理处理失败", error)).finally(() => controller.dispose());
-        } else {
-          // The next write may target the exact file just checked by this read.
-          // Keep its receipt visible until the final controller has settled.
-          await controller.dispose();
+        try {
+          if (controller.cleanupBackground) {
+            void controller.cleanupBackground.catch(error => console.error("后台清理处理失败", error)).finally(() => controller.dispose());
+          } else {
+            // Keep the read receipt visible until the final controller has settled.
+            await controller.dispose();
+          }
+          if (!metadataRead) await finishTransferOperation(operationId);
+        } catch (error) {
+          if (name !== "sync.downloadMappedPaths") throw error;
+          const failure = mappedFailure || new Error("映射下载的结算回执未能保存", { cause: error });
+          failure.apiData = { ...(mappedPublication ? { publication: mappedPublication } : {}),
+            ...failure.apiData, settlementUnknown: true };
+          throw failure;
         }
-        if (!metadataRead) await finishTransferOperation(operationId);
       }
     };
   }
@@ -9371,6 +9408,17 @@ async function downloadMappedPathsCore(options = {}) {
     () => withTransferCapacity(options, () => downloadMappedPathsInternal({ ...options, plan, sftp }), memoryRead ? memoryResultCapacity : transferCapacity));
 }
 
+function mappedDownloadPublication(plan, written, review, retainedStaging, cancelled = false) {
+  const done = new Set(written.map(item => item.localRelativePath));
+  const uncertain = new Set(review);
+  const completed = [], notWritten = [], needsReview = [];
+  for (const { localRelativePath, localFullPath } of plan.entries) {
+    const target = uncertain.has(localFullPath) ? needsReview : done.has(localRelativePath) ? completed : notWritten;
+    target.push(localRelativePath);
+  }
+  return { completed, notWritten, needsReview, retainedStaging, cancelled };
+}
+
 async function downloadMappedPathsInternal(options = {}) {
   const localPath = String(options.localPath || "").trim();
   let plan = options.plan || normalizeMappedDownloadEntries(options);
@@ -9400,6 +9448,15 @@ async function downloadMappedPathsInternal(options = {}) {
   report(`校验 ${plan.entries.length} 个映射，准备单批最多 ${plan.maxBatchBytes} 字节的${plan.compression === "gzip" ? "gzip 压缩" : "无压缩"}打包`);
   let stream;
   let sshExitSeen = null;
+  let retainedStaging = { bytes: 0, files: 0, unverified: 0 };
+  const shouldCancel = () => Boolean(options.token?.isCancellationRequested || transferContext.getStore()?.status === "cancelled");
+  const attachPublication = (error) => {
+    if (!plan.memoryOnly) {
+      error.apiData = { ...error.apiData, publication: mappedDownloadPublication(plan,
+        error.partial || [], error.partialTargets || [], retainedStaging, shouldCancel()) };
+    }
+    return error;
+  };
   const watchSshExit = () => {
     if (!stream || !stream.sshExit || typeof stream.sshExit.then !== "function" || sshExitSeen) return;
     sshExitSeen = stream.sshExit.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
@@ -9417,7 +9474,7 @@ async function downloadMappedPathsInternal(options = {}) {
         timeoutMs: transferTimeoutMs(sftp, options),
         transferId: options.transferId,
         signal: {
-          cancelled: () => Boolean(options.token && options.token.isCancellationRequested || transferContext.getStore()?.status === "cancelled"),
+          cancelled: shouldCancel,
         },
       }));
       stream = transportResult;
@@ -9443,7 +9500,8 @@ async function downloadMappedPathsInternal(options = {}) {
       maxFileBytes: plan.maxFileBytes,
       maxBatchBytes: plan.maxBatchBytes,
       overwrite: plan.overwrite,
-      shouldCancel: () => Boolean(options.token && options.token.isCancellationRequested || transferContext.getStore()?.status === "cancelled"),
+      shouldCancel,
+      onRetainedStaging: summary => { retainedStaging = summary; },
       onFileBytes: (bytes) => {
         progressState.transferredBytes += bytes;
         transferContext.getStore()?.updateProgress({ phase: "distributing", processedBytes: progressState.transferredBytes });
@@ -9466,7 +9524,8 @@ async function downloadMappedPathsInternal(options = {}) {
     }
     return {
       ok: true,
-      ...(plan.memoryOnly ? { memoryOnly: true } : {}),
+      ...(plan.memoryOnly ? { memoryOnly: true } :
+        { publication: mappedDownloadPublication(plan, written, [], retainedStaging, shouldCancel()) }),
       localPath,
       remotePath: sftp.remotePath,
       host: sftp.host,
@@ -9494,13 +9553,13 @@ async function downloadMappedPathsInternal(options = {}) {
         if (error.partialResiduals) exit.error.partialResiduals = error.partialResiduals;
         if (error.partial) exit.error.partial = error.partial;
         if (error.partialTargets) exit.error.partialTargets = error.partialTargets;
-        if (error.partialTargets?.length) exit.error.message += ` 新建目标可能不完整或身份已变化，请检查：${error.partialTargets.join("、")}。`;
-        if (error.partialResiduals?.length) exit.error.message += ` 暂存保留：${error.partialResiduals.join("、")}。`;
-        throw exit.error;
+        if (error.partialTargets?.length) exit.error.message += ` ${error.partialTargets.length} 个新建目标待检查。`;
+        if (error.partialResiduals?.length) exit.error.message += ` 本次保留 ${error.partialResiduals.length} 个暂存文件。`;
+        throw attachPublication(exit.error);
       }
     }
     if (plan.memoryOnly && error) { delete error.partial; delete error.partialResiduals; }
-    if (error && error.stage) throw error;
+    if (error && error.stage) throw attachPublication(error);
     const wrapped = error instanceof Error ? error : new Error(String(error || "映射下载失败"));
     wrapped.stage = wrapped.stage || stage.name;
     if (!wrapped.nextStep) {
@@ -9513,7 +9572,7 @@ async function downloadMappedPathsInternal(options = {}) {
     if (!/阶段：/.test(wrapped.message)) {
       wrapped.message = `映射下载失败。阶段：${wrapped.stage}。${wrapped.message} 下一步：${wrapped.nextStep}`;
     }
-    throw wrapped;
+    throw attachPublication(wrapped);
   }
 }
 
@@ -9762,21 +9821,42 @@ async function extractMappedMetricsToMemory({ stream, byArchiveName, maxFileByte
   }
   if (pending.size) throw new Error("指标 tar 缺少声明文件");
   if (stream.sshExit) await stream.sshExit;
+  if (shouldCancel?.()) throw new Error("指标读取已取消");
   return written;
 }
 
-async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFileBytes, maxBatchBytes = MAPPED_DOWNLOAD_DEFAULT_MAX_BATCH_BYTES, overwrite, onFileBytes, onFile, shouldCancel }) {
+async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFileBytes, maxBatchBytes = MAPPED_DOWNLOAD_DEFAULT_MAX_BATCH_BYTES, overwrite, onFileBytes, onFile, shouldCancel, onRetainedStaging }) {
   const pending = new Map(byArchiveName);
   const written = [];
   const staged = [];
   const residuals = [];
+  const stagePaths = new Set();
   const partialTargets = [];
   const reader = createTarByteReader(stream);
   const root = path.resolve(localPath);
   let zeroBlocks = 0;
   let archiveBytes = 0;
+  const reportStaging = () => {
+    if (!onRetainedStaging) return;
+    const summary = { bytes: 0, files: 0, unverified: 0 };
+    for (const staging of stagePaths) {
+      try {
+        assertMappedAncestorChain(root, path.relative(root, staging).split(path.sep).join("/"));
+        const stat = fs.lstatSync(staging);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !Number.isSafeInteger(summary.bytes + stat.size)) {
+          summary.unverified++;
+          continue;
+        }
+        summary.bytes += stat.size;
+        summary.files++;
+      } catch (error) {
+        if (error.code !== "ENOENT") summary.unverified++;
+      }
+    }
+    onRetainedStaging(summary);
+  };
   const failExtract = (message, extra = {}) => {
-    const error = new Error(`${message}。阶段：解包。已完成文件保留；可能不完整或身份已变化的目标见 partialTargets，暂存见 partialResiduals。`);
+    const error = new Error(`${message}。阶段：解包。已写入的文件保留，目标状态和暂存占用见 publication。`);
     error.stage = "extract";
     error.partial = written.slice();
     error.partialResiduals = residuals.slice();
@@ -9811,6 +9891,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
       }
       archiveBytes += parsed.size;
       if (archiveBytes > maxBatchBytes) throw failExtract("映射批次超过未压缩字节上限");
+      if (shouldCancel?.()) throw failExtract("传输已取消");
       const destination = target.localFullPath;
       const parent = path.dirname(destination);
       fs.mkdirSync(parent, { recursive: true });
@@ -9824,6 +9905,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
       }
       const staging = mappedStagingPath(root, destination);
       residuals.push(staging);
+      stagePaths.add(staging);
       const handle = openMappedStagingStream(staging);
       trackTransferResource(handle);
       let received = 0;
@@ -9858,6 +9940,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
     if (zeroBlocks < 2 || pending.size) throw failExtract("映射归档缺少完整尾部或声明文件");
     if (stream && stream.sshExit && typeof stream.sshExit.then === "function") await stream.sshExit;
     for (const item of staged) {
+      if (shouldCancel?.()) throw failExtract("传输已取消");
       assertMappedAncestorChain(root, item.target.localRelativePath);
       if (overwrite) {
         fs.renameSync(item.staging, item.destination);
@@ -9872,9 +9955,11 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
           if (!openedInfo.isFile() || openedInfo.nlink !== 1 || openedInfo.size !== item.size
             || openedInfo.dev !== stageInfo.dev || openedInfo.ino !== stageInfo.ino)
             throw new Error(`已验证暂存文件发生变化：${item.target.localRelativePath}`);
+          if (shouldCancel?.()) throw new Error("传输已取消");
           assertMappedAncestorChain(root, item.target.localRelativePath);
           destination = await fs.promises.open(item.destination, "wx", stageInfo.mode & 0o777);
           partialTargets.push(item.destination);
+          if (shouldCancel?.()) throw new Error("传输已取消");
           const digest = crypto.createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
           let copied = 0;
           while (copied < item.size) {
@@ -9883,6 +9968,7 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
             if (!bytesRead) throw new Error("已验证暂存文件读取中断");
             digest.update(buffer.subarray(0, bytesRead));
             for (let offset = 0; offset < bytesRead;) {
+              if (shouldCancel?.()) throw new Error("传输已取消");
               const { bytesWritten } = await destination.write(buffer, offset, bytesRead - offset);
               if (!bytesWritten) throw new Error("本机目标写入中断");
               offset += bytesWritten;
@@ -9921,10 +10007,12 @@ async function extractMappedTarStream({ stream, byArchiveName, localPath, maxFil
     const cleanupFailures = cleanupMappedStagingFiles(root, residuals);
     original.partialResiduals = cleanupFailures;
     original.partialTargets = partialTargets.slice();
-    if (partialTargets.length) original.message += ` 新建目标可能不完整或身份已变化，请检查：${partialTargets.join("、")}。`;
-    if (cleanupFailures.length) original.message += ` 暂存保留供同目标重试复用：${cleanupFailures.join("、")}`;
+    if (partialTargets.length) original.message += ` ${partialTargets.length} 个新建目标待检查。`;
+    if (cleanupFailures.length) original.message += ` 本次保留 ${cleanupFailures.length} 个暂存文件。`;
+    reportStaging();
     throw original;
   }
+  reportStaging();
   return written;
 }
 
