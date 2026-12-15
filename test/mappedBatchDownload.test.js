@@ -10,6 +10,7 @@ const originalLoad = Module._load;
 Module._load = function (request, ...args) {
   return request === "vscode" ? {
     TreeItem: class {},
+    QuickPickItemKind: { Separator: -1 },
     ProgressLocation: { Notification: 1 },
     window: {
       withProgress: (_options, operation) => operation({ report: () => undefined }),
@@ -27,6 +28,17 @@ Module._load = originalLoad;
 const BLOCK = 512;
 
 test.beforeEach(() => __test.setTransferSettlementTestContext({ instanceId: "mapped-download-test" }));
+
+test("preview separates existing files, conflicting destinations and unchecked local paths", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-preview-"));
+  fs.writeFileSync(path.join(root, "present.txt"), "untouched", "utf8");
+  const entries = ["present.txt", "new.txt", "case.txt", "case.txt", "../outside.txt"];
+  const items = __test.downloadPreviewItems(root, entries.map(file => ({ path: file, sizeBytes: 5 })));
+  assert.deepEqual(items.filter(item => item.kind === -1).map(item => item.label),
+    ["本地已存在 · 1", "新目标 · 1", "同名目标 · 2", "待核对 · 1"]);
+  assert.equal(items.find(item => item.label === "new.txt").detail, path.join(root, "new.txt"));
+  assert.equal(fs.readFileSync(path.join(root, "present.txt"), "utf8"), "untouched");
+});
 
 test("wrapper memory review accepts TSV JSONL YAML and binary results without disk output", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mapped-wrapper-review-"));
@@ -329,6 +341,14 @@ test("mapped download writes distinct local paths from one tar stream", async ()
     completed: result.entries.map(item => item.localRelativePath), notWritten: [], needsReview: [], cancelled: false,
     retainedStaging: { files: 3, bytes: result.byteCount, unverified: 0 }
   });
+  const list = __test.createLocalApiMethods()["transfers.list"];
+  const scoped = await list({ includePublications: true, consumerRoot: root });
+  const settled = scoped.settledOperations.find(row => row.origin?.method === "sync.downloadMappedPaths" && row.origin.consumerRoot === root);
+  assert.ok(settled?.operationId);
+  assert.deepEqual(scoped.publications, [{ operationId: settled.operationId, operationInstanceId: "mapped-download-test",
+    publication: result.publication }]);
+  assert.equal((await list({ consumerRoot: root })).publications, undefined);
+  assert.deepEqual((await list({ includePublications: true, consumerRoot: path.dirname(root) })).publications, []);
 });
 
 for (const [mode, name] of [
@@ -795,6 +815,13 @@ test(byChild ? "cancellation by SSH transfer ID marks the mapped request cancell
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(__test.listActiveTransfers().some((transfer) => transfer.operation === "映射批量下载"), false);
   const afterExit = await methods["transfers.list"]({});
+  assert.equal(afterExit.publications, undefined);
+  const scoped = await methods["transfers.list"]({ includePublications: true, consumerRoot: root });
+  const publication = scoped.publications.find(item => item.operationId === operationId);
+  assert.equal(publication.operationInstanceId, "mapped-download-test");
+  assert.deepEqual(publication.publication.notWritten, ["out/a.csv", "out/b.csv"]);
+  assert.equal(publication.publication.cancelled, true);
+  assert.deepEqual((await methods["transfers.list"]({ includePublications: true, consumerRoot: path.join(root, "other") })).publications, []);
   assert.equal(afterExit.settledOperations.some((row) => row.operationId === operationId && row.status === "settled"), proven);
   if (!proven) assert.ok(afterExit.operations.some(row => row.operationId === operationId && row.status === "outcomeUnknown"));
 });

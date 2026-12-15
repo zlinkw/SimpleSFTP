@@ -161,6 +161,9 @@ const activeTransfers = new Map();
 const cancelledTransferOperations = new Map();
 const activeUploadOperations = new Map();
 const transferOperationLedger = new Map();
+// Publication paths live only with this window's ledger row. Do not persist
+// them or include them in unrelated transfer enumerations.
+const mappedPublications = new WeakMap();
 // One-round approvals are issued only by the native confirmation below.
 const codeTakeoverApprovals = new Map();
 const activeTransferResources = new Map();
@@ -212,8 +215,8 @@ function activate(context) {
   const uploadSelectionCommand = vscode.commands.registerCommand("simpleSftp.uploadExplorerSelection", uploadExplorerSelection);
   const browseDownloadCommand = vscode.commands.registerCommand("simpleSftp.downloadSelection", () =>
     withSelectedWorkspace({}, options => downloadRemoteSelection(options)));
-  const previewDownloadCommand = vscode.commands.registerCommand("simpleSftp.previewDownloadScope", () =>
-    withSelectedWorkspace({}, options => previewDownloadScope(options)));
+  const previewDownloadCommand = vscode.commands.registerCommand("simpleSftp.previewDownloadScope", (options) =>
+    withSelectedWorkspace({ localPath: options?.localPath }, selected => previewDownloadScope(selected)));
   context.subscriptions.push(vscode.commands.registerCommand("simpleSftp.downloadPaths", async (options = {}) => {
     await localApiReady;
     if (!localApiServer || localApiServer.disposed) throw new Error("SimpleSFTP 当前窗口 API 未就绪。");
@@ -4787,13 +4790,39 @@ async function previewDownloadScope(options = {}) {
     const scope = readTargetDownloadScope(localPath, options, sftp);
     const files = await listDownloadPreview(sftp, scope);
     const bytes = files.reduce((sum, file) => sum + file.sizeBytes, 0);
-    await vscode.window.showQuickPick(files.map(file => ({ label: file.path, description: `${formatBytes(file.sizeBytes)}${file.kind === "symlink" ? " · 符号链接" : ""}` })),
+    await vscode.window.showQuickPick(downloadPreviewItems(localPath, files),
       { title: `下载预览 ${localPath} ← ${sftp.host}:${sftp.remotePath}：${files.length} 项，${formatBytes(bytes)}`, placeHolder: scope ? "已保存的下载范围" : "整项目内置规则", ignoreFocusOut: true });
     return { ok: true, files, count: files.length, sizeBytes: bytes };
   } catch (error) {
     vscode.window.showErrorMessage(`预览下载范围失败：${formatError(error)}`);
     return { ok: false, error: formatError(error) };
   }
+}
+
+function downloadPreviewItems(localPath, files) {
+  const targets = new Map();
+  const items = files.map(file => {
+    const full = path.resolve(localPath, file.path);
+    const key = process.platform === "win32" ? full.toLowerCase() : full;
+    targets.set(key, (targets.get(key) || 0) + 1);
+    const item = { label: file.path, description: `${formatBytes(file.sizeBytes)}${file.kind === "symlink" ? " · 符号链接" : ""}`, detail: full };
+    try {
+      if (file.path.includes("\\") || file.path.split("/").includes("..")) throw new Error("远端相对路径无效");
+      assertSafeScopedLocalPaths(localPath, [file.path]);
+      try { fs.lstatSync(full); return { key, item, group: "本地已存在" }; }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      return { key, item, group: "新目标" };
+    } catch (error) {
+      return { key, item: { ...item, detail: formatError(error) }, group: "待核对" };
+    }
+  });
+  const groups = new Map();
+  for (const { key, item, group } of items) {
+    const label = targets.get(key) > 1 ? "同名目标" : group;
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(item);
+  }
+  return [...groups].flatMap(([label, entries]) => [{ kind: vscode.QuickPickItemKind.Separator, label: `${label} · ${entries.length}` }, ...entries]);
 }
 
 async function listDownloadPreview(sftp, scope) {
@@ -5429,7 +5458,18 @@ function listActiveTransfers() {
 
 async function transferListSnapshot(params = {}) {
   const operationState = await listTransferOperationState({ includeScopes: params.includeScopes === true });
+  const publications = [];
+  if (params.includePublications === true && typeof params.consumerRoot === "string" && params.consumerRoot) {
+    for (const row of transferOperationLedger.values()) {
+      const publication = mappedPublications.get(row);
+      const root = row.origin?.consumerRoot || row.origin?.localPath;
+      if (publication && root && path.relative(root, params.consumerRoot) === "") {
+        publications.push({ operationId: row.operationId, operationInstanceId: row.operationInstanceId, publication });
+      }
+    }
+  }
   return { ok: true, instanceId: operationState.instanceId, scopeProjectionVersion: operationState.scopeProjectionVersion,
+    ...(params.includePublications === true ? { publications } : {}),
     scopeComplete: operationState.scopeComplete, pendingScopes: operationState.pendingScopes, transfers: listActiveTransfers(), operations: operationState.operations,
     settledOperations: operationState.settledOperations, busy: currentTransferBusySnapshot() };
 }
@@ -7649,11 +7689,14 @@ function createLocalApiMethods() {
             if (controller.status === "cancelled" || params.token?.isCancellationRequested || cancelledTransferOperations.has(operationId))
               publication.cancelled = true;
             error.apiData = { ...error.apiData, publication };
+            controller.mappedPublication = publication;
           }
         }
         throw error;
       } finally {
         readSignal?.removeEventListener("abort", cancelRead);
+        const mappedRow = controller.mappedPublication && transferOperationLedger.get(operationId);
+        if (mappedRow) mappedPublications.set(mappedRow, controller.mappedPublication);
         try {
           if (controller.cleanupBackground) {
             void controller.cleanupBackground.catch(error => console.error("后台清理处理失败", error)).finally(() => controller.dispose());
@@ -10972,6 +11015,7 @@ module.exports = {
     createTransferPreview,
     createTransferController,
     createLocalApiMethods,
+    downloadPreviewItems,
     setTransferSettlementTestContext(options = {}) {
       if (Object.hasOwn(options, "cleanupApi")) cleanupFileApi = options.cleanupApi;
       transferRecoveryTestHooks = options.recoveryHooks || null;
