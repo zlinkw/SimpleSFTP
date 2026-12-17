@@ -8,6 +8,7 @@ read-only (staleReport) for the confirmed managed-deletion executor; a full pair
 with TRANSFER_STAGE_PENDING until that confirmed cleanup happens.
 """
 import base64
+import errno
 import fcntl
 import hashlib
 import json
@@ -469,7 +470,69 @@ def exactly(stream, size):
         result.extend(data)
     return bytes(result)
 
-def receive(root, request, stream):
+CREATE_ONLY_PROTOCOL = "staged-link-v1"
+CREATE_ONLY_STAGE = "create-only-0.part"
+OPERATION_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,192}$")
+
+def receive_create_only(root, request, stream):
+    # The dedicated entry and envelope are both required; legacy receive cannot
+    # accidentally process this payload even on an older companion (no entries).
+    if (not isinstance(request, dict) or request.get("mode") != "receiveCreateOnly"
+            or request.get("createOnly") is not True or request.get("createOnlyProtocol") != CREATE_ONLY_PROTOCOL
+            or request.get("root") != root or "entries" in request):
+        raise ValueError("CREATE_ONLY_INVALID_REQUEST")
+    manifest = request.get("createOnlyManifest")
+    entries = manifest.get("entries") if isinstance(manifest, dict) else None
+    if (not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict)
+            or not isinstance(entries[0].get("path"), str)
+            or type(entries[0].get("size")) is not int or entries[0]["size"] < 0
+            or not isinstance(entries[0].get("sha256"), str)):
+        raise ValueError("CREATE_ONLY_SINGLE_REGULAR_FILE_REQUIRED")
+    if (not isinstance(request.get("logicalKey"), str) or not IDENTITY_TOKEN.fullmatch(request["logicalKey"])
+            or not isinstance(request.get("generation"), str) or not IDENTITY_TOKEN.fullmatch(request["generation"])):
+        raise ValueError("CREATE_ONLY_INVALID_REQUEST")
+    for key in ("operationId", "operationInstanceId"):
+        if not isinstance(request.get(key), str) or not OPERATION_TOKEN.fullmatch(request[key]):
+            raise ValueError("CREATE_ONLY_INVALID_REQUEST")
+    logical_key = hashlib.sha256(("create-only/" + CREATE_ONLY_PROTOCOL + "/" + request["logicalKey"]).encode("ascii")).hexdigest()
+    receipt = {
+        "operationId": request["operationId"], "operationInstanceId": request["operationInstanceId"],
+        "generation": request["generation"], "path": entries[0]["path"], "size": entries[0]["size"], "sha256": entries[0]["sha256"],
+    }
+    try:
+        if os.link not in os.supports_dir_fd or os.link not in os.supports_follow_symlinks or not getattr(os, "O_NOFOLLOW", 0):
+            raise ValueError("CREATE_ONLY_UNSUPPORTED")
+        return receive(root, {"logicalKey": logical_key, "generation": request["generation"], "entries": entries},
+                       stream, create_only=receipt)
+    except ValueError as exc:
+        code = str(exc)
+        if code in ("CREATE_ONLY_TARGET_EXISTS", "CREATE_ONLY_UNSUPPORTED"):
+            sys.stderr.write("SIMPLE_CREATE_ONLY_REFUSED " + json.dumps(dict(receipt, code=code), ensure_ascii=True, separators=(",", ":")) + "\n")
+            sys.stderr.flush()
+        raise
+
+def publish_create_only(slot_fd, parent_fd, leaf, expected_source):
+    source = os.stat(CREATE_ONLY_STAGE, dir_fd=slot_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(source.st_mode) or source.st_nlink != 1 or
+            (source.st_dev, source.st_ino, source.st_size) != expected_source):
+        raise ValueError("CREATE_ONLY_STAGING_CHANGED")
+    try:
+        # link(2) atomically creates the final directory entry iff absent.
+        # Do not unlink or rename either alias on failure or success.
+        os.link(CREATE_ONLY_STAGE, leaf, src_dir_fd=slot_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+    except FileExistsError as exc:
+        raise ValueError("CREATE_ONLY_TARGET_EXISTS") from exc
+    except (NotImplementedError, TypeError) as exc:
+        raise ValueError("CREATE_ONLY_UNSUPPORTED") from exc
+    except OSError as exc:
+        if exc.errno in (errno.EXDEV, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM):
+            raise ValueError("CREATE_ONLY_UNSUPPORTED") from exc
+        # Unknown transport/kernel error: callback must never replay blindly.
+        raise ValueError("CREATE_ONLY_OUTCOME_UNKNOWN") from exc
+
+def receive(root, request, stream, *, create_only=None):
+    if request.get("createOnly", False) is not False or "createOnlyManifest" in request:
+        raise ValueError("CREATE_ONLY_DEDICATED_RECEIVER_REQUIRED")
     if os.path.realpath(root) != root or root in ("/", ""):
         raise ValueError("PARENT_CD_FAILED: invalid root")
     logical_key, generation = request_scope(request)
@@ -488,6 +551,10 @@ def receive(root, request, stream):
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stage_fd = slot_fd = lock_fd = None
     state = {"identity": logical_key, "generation": generation, "status": "preparing", "entries": entries}
+    if create_only is not None:
+        state["createOnly"] = create_only
+    owns_create_state = published = False
+    source_facts = None
     try:
         stage_fd = staging_directory(root_fd)
         try:
@@ -496,7 +563,11 @@ def receive(root, request, stream):
             if str(admission_error).startswith("TRANSFER_STAGE_PENDING"):
                 emit_pending_stage_facts(root, logical_key, generation)
             raise
+        if create_only is not None and read_journal(slot_fd) is not None:
+            # A retry must not replace the generation's previous authoritative or unknown receipt.
+            raise ValueError("CREATE_ONLY_STAGING_EXISTS")
         journal(slot_fd, state)
+        owns_create_state = create_only is not None
         seen = set()
         long_name = None
         pax = {}
@@ -549,10 +620,17 @@ def receive(root, request, stream):
                 raise ValueError("staged size mismatch")
             if size > int(item.get("size") if item.get("size") is not None else 128 * 1024 * 1024):
                 raise ValueError("unknown-size entry exceeds limit")
-            fd = open_file(slot_fd, str(item["index"]) + ".part", os.O_WRONLY | os.O_CREAT)
+            if create_only is None:
+                fd = open_file(slot_fd, str(item["index"]) + ".part", os.O_WRONLY | os.O_CREAT)
+            else:
+                try:
+                    fd = open_file(slot_fd, CREATE_ONLY_STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except FileExistsError as exc:
+                    raise ValueError("CREATE_ONLY_STAGING_EXISTS") from exc
             digest = hashlib.sha256()
             with os.fdopen(fd, "wb") as output:
-                output.truncate(0)
+                if create_only is None:
+                    output.truncate(0)
                 remaining = size
                 while remaining:
                     block = exactly(stream, min(CHUNK, remaining))
@@ -562,6 +640,9 @@ def receive(root, request, stream):
                     report_progress("unpacking", len(block))
                 output.flush()
                 os.fsync(output.fileno())
+                if create_only is not None:
+                    written = os.fstat(output.fileno())
+                    source_facts = (written.st_dev, written.st_ino, written.st_size)
             exactly(stream, (-size) % BLOCK)
             if digest.hexdigest() != item["sha256"]:
                 raise ValueError("staged SHA256 mismatch")
@@ -577,26 +658,53 @@ def receive(root, request, stream):
             try:
                 parts = name.split("/")
                 for part in parts[:-1]:
-                    next_fd = folder(parent_fd, part)
+                    # The create-only receiver never creates/reuses a target
+                    # directory on the caller's behalf; use a proved existing parent.
+                    next_fd = (folder(parent_fd, part) if create_only is None else
+                               os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd))
                     os.close(parent_fd)
                     parent_fd = next_fd
-                try:
+                if create_only is not None:
+                    publish_create_only(slot_fd, parent_fd, parts[-1], source_facts)
+                    published = True
                     target = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-                    # os.replace below swaps only the directory entry, never writes through the existing inode, so a legal multi-link regular target (scientific pending alias) publishes while its aliases keep their exact inode and bytes.
-                    if not stat.S_ISREG(target.st_mode) or target.st_nlink < 1:
-                        raise ValueError("unsafe publication target")
-                except FileNotFoundError:
-                    pass
-                os.replace(str(item["index"]) + ".part", parts[-1], src_dir_fd=slot_fd, dst_dir_fd=parent_fd)
+                    if not stat.S_ISREG(target.st_mode) or (target.st_dev, target.st_ino, target.st_size) != source_facts:
+                        raise ValueError("CREATE_ONLY_OUTCOME_UNKNOWN")
+                else:
+                    try:
+                        target = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+                        # os.replace below swaps only the directory entry, never writes through the existing inode, so a legal multi-link regular target (scientific pending alias) publishes while its aliases keep their exact inode and bytes.
+                        if not stat.S_ISREG(target.st_mode) or target.st_nlink < 1:
+                            raise ValueError("unsafe publication target")
+                    except FileNotFoundError:
+                        pass
+                    os.replace(str(item["index"]) + ".part", parts[-1], src_dir_fd=slot_fd, dst_dir_fd=parent_fd)
                 os.fsync(parent_fd)
                 report_progress("publishing", file_count=1)
             finally:
                 os.close(parent_fd)
-        journal(slot_fd, {"identity": logical_key, "generation": generation, "status": "committed", "count": len(expected)})
+        committed = {"identity": logical_key, "generation": generation, "status": "committed", "count": len(expected)}
+        if create_only is not None:
+            committed["createOnly"] = create_only
+        journal(slot_fd, committed)
         report_progress("publishing", force=True)
-        sys.stderr.write("SIMPLE_STAGE_COMMITTED " + leaf + "\n")
+        if create_only is None:
+            sys.stderr.write("SIMPLE_STAGE_COMMITTED " + leaf + "\n")
+        else:
+            sys.stderr.write("SIMPLE_CREATE_ONLY_COMMITTED " + json.dumps(create_only, ensure_ascii=True, separators=(",", ":")) + "\n")
+            sys.stderr.flush()
     except BaseException as exc:
-        if slot_fd is not None:
+        if create_only is not None and (published or str(exc) == "CREATE_ONLY_OUTCOME_UNKNOWN"):
+            # Neither fsync/journal failure nor a missing receipt authorizes
+            # re-publication. Retain both aliases and any prior proof.
+            state.update(status="outcomeUnknown", error="CREATE_ONLY_OUTCOME_UNKNOWN")
+            if owns_create_state:
+                try:
+                    journal(slot_fd, state)
+                except Exception:
+                    pass
+            raise ValueError("CREATE_ONLY_OUTCOME_UNKNOWN") from exc
+        if slot_fd is not None and (create_only is None or owns_create_state):
             state.update(status="failed", error=str(exc)[:512])
             journal(slot_fd, state)
         raise
@@ -770,7 +878,11 @@ if __name__ == "__main__":
     if len(data) > MAX_METADATA or not decoder.eof:
         raise ValueError("staging manifest exceeds limit")
     request = json.loads(data)
-    if request.get("mode") in ("readChunk", "readChunks"):
+    if request.get("mode") == "receiveCreateOnly":
+        receive_create_only(request.get("root"), request, sys.stdin.buffer)
+    elif request.get("createOnly", False) is not False or "createOnlyManifest" in request:
+        raise ValueError("CREATE_ONLY_DEDICATED_RECEIVER_REQUIRED")
+    elif request.get("mode") in ("readChunk", "readChunks"):
         if request["mode"] == "readChunks":
             for offset in range(int(request["offset"]), int(request["entries"][0]["size"]), LARGE_CHUNK):
                 source_chunk(dict(request, offset=offset), sys.stdout.buffer)

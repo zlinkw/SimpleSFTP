@@ -652,7 +652,7 @@ function startLocalApiServer(context) {
     discoveryPath: path.join(APPDATA, "SimpleSFTP", "api.json"),
     getWorkspace: currentApiWorkspace,
     methods: createLocalApiMethods(),
-    methodOptions: API_METHOD_CAPABILITIES,
+    methodOptions: publishedTransferMethodOptions(),
     takeChatConfirmation: (id, method, params) => {
       const provider = vscode.extensions.getExtension("simple-local.simple-experiment");
       if (!provider?.isActive || typeof provider.exports?.takeChatConfirmation !== "function") throw Error("CHAT_CONFIRMATION_UNAVAILABLE");
@@ -1699,7 +1699,7 @@ async function projectInventory(options = {}) {
   if (options.managedCodeManifest === true) {
     const previous = await withFileResourceLeases([fileResourceInput("读取代码同步清单", source.remotePath,
       ["simple_cluster/code_sync_manifest.json", "zlk_cluster/code_sync_manifest.json"], remoteResourceServer(source), "read")],
-      () => readRemoteCodeManifest(source));
+      () => readRemoteCodeManifest(source, { nonInteractive: true }));
     if (previous && (!previous.manifest || typeof previous.manifest !== "object"
       || !previous.manifest.files || typeof previous.manifest.files !== "object" || Array.isArray(previous.manifest.files)
       || Object.keys(previous.manifest.files).some(file => !isSafeRemoteManagedPath(file))))
@@ -3699,6 +3699,8 @@ function projectUploadServer(localBase) {
 }
 
 async function uploadFiles(options = {}) {
+  const createOnly = uploadCreateOnlyRequested(options);
+  if (createOnly) verifiedCreateOnlyReceiverCode();
   const localPath = resolveLocalWorkspacePath(options.localBase || options.localPath, "上传指定文件");
   if (!transferContext.getStore()?.operationId) {
     const operationId = String(options.transferId || nextTransferId("upload-files"));
@@ -3708,6 +3710,7 @@ async function uploadFiles(options = {}) {
       const scope = uploadFilesTransferScope("upload.files", options, target);
       await beginTransferOperation(operationId, "", true, transferRequestKey("upload.files", options), undefined, scope,
         { method: "upload.files", localPath, host: target.host, port: target.port, remotePath: target.remotePath, username: target.username || "",
+          ...(createOnly ? { createOnly: true } : {}),
           ...(options.server?.id ? { id: String(options.server.id) } : {}),
           ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding } : {}) });
       let controller;
@@ -3743,6 +3746,7 @@ function setUploadOperationStage(operationId, stage) {
 }
 
 async function uploadFilesCore(options = {}) {
+  let sealedSource;
   try {
     const localBase = resolveLocalWorkspacePath(options.localBase || options.localPath, "上传指定文件");
     if (!localBase) throw new Error("请先打开工作区，或传入 localBase。");
@@ -3752,8 +3756,12 @@ async function uploadFilesCore(options = {}) {
     const files = Array.isArray(options.files) ? options.files : [];
     if (!files.length && !options.manifest) throw new Error("没有要上传的文件。");
     const targets = uploadFileTargets(options, localBase);
+    const protectedTarget = createOnlyUploadTarget(options, localBase, sftp, targets);
+    const receiverCode = protectedTarget ? verifiedCreateOnlyReceiverCode() : undefined;
+    if (protectedTarget)
+      sealedSource = await sealCreateOnlyUploadSource({ fullPath: protectedTarget.localPath, size: fs.lstatSync(protectedTarget.localPath).size });
     setUploadOperationStage(options.transferId, "confirming-path");
-    const detail = options.workspaceUploadUri
+    const detail = protectedTarget ? createOnlyUploadDetail(protectedTarget, sftp) : options.workspaceUploadUri
       ? targets.map(item => `${item.relativePath} → ${path.posix.join(sftp.remotePath, item.relativePath)}`).join("\n")
       : filesSummary(options.files, localBase);
     await confirmTransferPath({ localPath: localBase, sftp, operation: "上传指定文件", detail, options });
@@ -3769,7 +3777,8 @@ async function uploadFilesCore(options = {}) {
         throw new Error(`本地文件不存在：${localPath || "-"}`);
       }
       relativePaths.push(relativePath);
-      uploadPlanFiles.push({ relativePath, fullPath: localPath, size: fs.statSync(localPath).size });
+      uploadPlanFiles.push({ relativePath, fullPath: localPath, size: sealedSource ? sealedSource.stat.size : fs.statSync(localPath).size,
+        ...(sealedSource ? { sealedSource } : {}) });
     }
     if (options.manifest) {
       const content = Buffer.from(`${JSON.stringify(options.manifest, null, 2)}\n`, "utf8");
@@ -3778,7 +3787,7 @@ async function uploadFilesCore(options = {}) {
       uploadPlanFiles.push({ relativePath: "runtime_manifest.json", content, size: content.length });
     }
     const frozenScope = transferContext.getStore()?.uploadFilesScope;
-    if (frozenScope && JSON.stringify(frozenScope) !== JSON.stringify(uploadFilesScopeForPaths(sftp, relativePaths)))
+    if ((protectedTarget && !frozenScope) || (frozenScope && JSON.stringify(frozenScope) !== JSON.stringify(uploadFilesScopeForPaths(sftp, relativePaths, protectedTarget))))
       throw new Error("上传目标或文件范围已变化，未启动传输。");
     setUploadOperationStage(options.transferId, "transferring");
     const stats = await runUploadWithProgress({ ...options, localPath: localBase, sftp }, `上传指定文件 -> ${sftp.remotePath}`, (token, progress) => runLocalTarUpload({
@@ -3790,6 +3799,7 @@ async function uploadFilesCore(options = {}) {
         token,
         transferId: options.transferId,
         progress,
+        ...(protectedTarget ? { createOnlyUpload: { receiverCode, target: protectedTarget } } : {}),
       }));
     setUploadOperationStage(options.transferId, "transfer-complete");
     return {
@@ -3798,6 +3808,7 @@ async function uploadFilesCore(options = {}) {
       remotePath: sftp.remotePath,
       files: relativePaths,
       stats: stats,
+      ...(protectedTarget ? { createOnly: true, createOnlyReceipt: stats.createOnlyReceipt } : {}),
       uploadedAt: new Date().toISOString(),
     };
   } catch (error) {
@@ -3805,6 +3816,8 @@ async function uploadFilesCore(options = {}) {
     const message = `上传指定文件失败：${formatError(error)}`;
     vscode.window.showErrorMessage(message);
     return { ok: false, error: message };
+  } finally {
+    if (sealedSource) await sealedSource.handle.close();
   }
 }
 
@@ -4123,7 +4136,7 @@ function managedCodePathInScope(file, scopePaths, excludedPaths) {
     && !(excludedPaths || []).some(scope => under(file, scope));
 }
 
-async function readRemoteCodeManifest(sftp) {
+async function readRemoteCodeManifest(sftp, { nonInteractive = false } = {}) {
   const remoteRoot = `${String(sftp.remotePath).replace(/\/+$/, "")}`;
   const managedDirs = [
     { dir: "simple_cluster", legacy: false },
@@ -4132,7 +4145,7 @@ async function readRemoteCodeManifest(sftp) {
   for (const managedDir of managedDirs) {
     const manifestPath = `${remoteRoot}/${managedDir.dir}/code_sync_manifest.json`;
     const quoted = shellQuote(manifestPath);
-    const stdout = await runSsh(sftp, `if [ -L ${quoted} ]; then exit 74; elif [ -e ${quoted} ]; then printf 'PRESENT\n'; cat -- ${quoted}; else printf 'ABSENT\n'; fi`, 20000, { foregroundRead: true });
+    const stdout = await runSsh(sftp, `if [ -L ${quoted} ]; then exit 74; elif [ -e ${quoted} ]; then [ -f ${quoted} ] || exit 74; printf 'PRESENT\n'; cat -- ${quoted}; else printf 'ABSENT\n'; fi`, 20000, { foregroundRead: true, nonInteractive });
     const text = String(stdout || "");
     if (text === "ABSENT\n") continue;
     if (text.startsWith("PRESENT\n")) {
@@ -5154,9 +5167,16 @@ async function withFileResourceLeases(inputs, work, localOrigin) {
       if (row) { row.resourceLeaseKeys = row.resourceLeaseKeys.filter(value => value !== key); await persistTransferOperationLedger(row); }
       return result.value;
     } catch (error) {
-      // A foreground read's SSH exit is authoritative; connection loss and writer failures are not.
+      // An exact create-only refusal is recorded only after the receiver exits with
+      // a matching refusal receipt. Other writer failures remain unknown.
+      const refusedCreateOnly = error?.apiData?.notPublished === true &&
+        row?.origin?.createOnly === true && row?.transferScope?.createOnly === true &&
+        row?.recovery?.kind === "create-only-refused" &&
+        row.recovery.proof === error.apiData.createOnlyRefusal &&
+        row.recovery.proof?.operationId === operationId &&
+        row.recovery.proof?.operationInstanceId === row.operationInstanceId;
       const provenStopped = row && !row.outcomeUnknown && transferOperationResourceCount(operationId) === 0 &&
-        (error?.apiData?.notStarted === true || !input.resources.some(resource => resource.server !== "local")
+        (error?.apiData?.notStarted === true || refusedCreateOnly || !input.resources.some(resource => resource.server !== "local")
           || error?.remoteReadExited === true && input.resources.every(resource => resource.access === "read"
             || input.actionType === "映射下载" && resource.server === "local"));
       if (admitted && provenStopped) await hostOperationLease.resolvePendingTransfer(key, operationId);
@@ -5483,7 +5503,7 @@ async function showTransfers() {
       const wire = row.phase === "transferring";
       const bytes = wire ? row.transferredBytes : row.processedBytes;
       const progress = Number.isFinite(bytes) ? `${wire ? "已传输" : "阶段已处理"} ${bytes}${wire && Number.isFinite(row.totalBytes) ? "/" + row.totalBytes : ""} 字节${!wire && Number.isFinite(row.processedFiles) ? ` · ${row.processedFiles} 个文件` : ""}` : "进度未报告";
-      return { label: direction, description: `${op} · ${row.phase || row.status || "阶段未知"} · ${progress}`,
+      return { label: direction, description: `${op} · ${row.phase || row.status || "阶段未知"}${row.stalled === true ? " · 停滞（等待进展）" : ""} · ${progress}`,
         detail: `本地：${row.localPath || "未知"} · 远端：${row.host || "未知"}:${row.remotePath || "未知"}`, transferId: row.id };
     });
     const known = new Set(snapshot.transfers.map(row => row.operationId).filter(Boolean));
@@ -5717,8 +5737,14 @@ function transferRequestKey(method, params) {
   const localPath = String((method === "upload.files" ? params.localBase || params.localPath : params.localPath || params.localBase)
     || params.workspacePath || "").trim().replace(/[\\/]+/g, "/");
   const boundTarget = params.projectBinding !== undefined ? resolveProjectBoundUpload(localPath, { ...params, server: params.server || params.source }) : undefined;
+  const protectedSftp = method === "upload.files" && uploadCreateOnlyRequested(params)
+    ? boundTarget || resolveUploadSftp(localPath, params) : undefined;
+  const protectedTarget = protectedSftp ? {
+    ...createOnlyUploadTarget(params, localPath, protectedSftp), server: remoteResourceServer(protectedSftp), root: protectedSftp.remotePath,
+  } : undefined;
   const identity = {
     method,
+    ...(protectedTarget ? { createOnly: true, protectedTarget } : {}),
     ...(params.projectBinding !== undefined ? { projectBound: true } : {}),
     ...(boundTarget ? { boundTarget: { host: boundTarget.host, port: boundTarget.port,
       username: boundTarget.username, remotePath: boundTarget.remotePath, sshBinding: boundTarget.sshBinding,
@@ -5735,6 +5761,143 @@ function transferRequestKey(method, params) {
     target: params.target && { id: params.target.id, host: params.target.host, remotePath: params.target.remotePath, port: params.target.port, username: params.target.username },
   };
   return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+
+function uploadCreateOnlyRequested(params) {
+  if (params.createOnly !== undefined && typeof params.createOnly !== "boolean")
+    throw createOnlyUploadError("CREATE_ONLY_INVALID", "createOnly 必须为布尔值。", { notStarted: true });
+  return params.createOnly === true;
+}
+
+function createOnlyUploadError(code, message, data = {}) {
+  const error = new Error(message);
+  error.code = code;
+  error.apiData = { ...data, code, retryable: false };
+  return error;
+}
+
+function createOnlyUploadTarget(params, localBase, sftp, targets = uploadFileTargets(params, localBase)) {
+  if (!uploadCreateOnlyRequested(params)) return undefined;
+  if (!Array.isArray(params.files) || params.files.length !== 1 || params.manifest != null || targets.length !== 1 ||
+      targets[0].manifest || !sftp?.host || typeof sftp.remotePath !== "string" || sftp.remotePath === "/" ||
+      !sftp.remotePath.startsWith("/") || path.posix.normalize(sftp.remotePath) !== sftp.remotePath || /[\\\x00-\x1f]/.test(sftp.remotePath))
+    throw createOnlyUploadError("CREATE_ONLY_INVALID", "防覆盖上传仅支持一个明确的本地文件和一个远端文件。", { notStarted: true });
+  const { localPath, relativePath } = targets[0];
+  if (!path.isAbsolute(localPath) || !path.isAbsolute(localBase))
+    throw createOnlyUploadError("CREATE_ONLY_INVALID", "防覆盖上传需要绝对本机文件位置。", { notStarted: true });
+  const relative = path.relative(localBase, localPath);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) ||
+      path.relative(localBase, fs.realpathSync(localBase)) || path.relative(localPath, fs.realpathSync(localPath)) ||
+      !fs.lstatSync(localPath).isFile())
+    throw createOnlyUploadError("CREATE_ONLY_INVALID", "防覆盖上传源须为工作区内无路径重定向的单个普通文件。", { notStarted: true });
+  return { localPath: path.resolve(localPath), relativePath };
+}
+
+function createOnlyUploadDetail(target, sftp) {
+  return "仅在目标不存在时创建；禁止覆盖且不回退到普通上传。\n" +
+    target.localPath + " → " + path.posix.join(sftp.remotePath, target.relativePath);
+}
+
+function createOnlyUploadIdentity(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+}
+
+async function sealCreateOnlyUploadSource(file) {
+  const stat = await fs.promises.lstat(file.fullPath);
+  if (!stat.isFile() || stat.size !== file.size ||
+      path.relative(file.fullPath, await fs.promises.realpath(file.fullPath)))
+    throw createOnlyUploadError("CREATE_ONLY_SOURCE_CHANGED", "确认后的上传源已变化。", { notStarted: true });
+  const handle = await fs.promises.open(file.fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const id = createOnlyUploadIdentity(stat);
+    if (createOnlyUploadIdentity(await handle.stat()) !== id) throw createOnlyUploadError("CREATE_ONLY_SOURCE_CHANGED", "上传源身份已变化。", { notStarted: true });
+    const hash = crypto.createHash("sha256");
+    const chunkSize = 1024 * 1024, chunkDigests = [];
+    let bytes = 0;
+    while (bytes < stat.size) {
+      const block = Buffer.allocUnsafe(Math.min(chunkSize, stat.size - bytes));
+      for (let offset = 0; offset < block.length;) {
+        const read = (await handle.read(block, offset, block.length - offset, bytes + offset)).bytesRead;
+        if (!read) throw createOnlyUploadError("CREATE_ONLY_SOURCE_CHANGED", "上传源读取不足。", { notStarted: true });
+        offset += read;
+      }
+      hash.update(block);
+      chunkDigests.push(crypto.createHash("sha256").update(block).digest("hex"));
+      bytes += block.length;
+    }
+    if (bytes !== stat.size || createOnlyUploadIdentity(await handle.stat()) !== id ||
+        createOnlyUploadIdentity(await fs.promises.lstat(file.fullPath)) !== id ||
+        path.relative(file.fullPath, await fs.promises.realpath(file.fullPath)))
+      throw createOnlyUploadError("CREATE_ONLY_SOURCE_CHANGED", "上传源在固定内容时发生变化。", { notStarted: true });
+    return { handle, stat, sha256: hash.digest("hex"), chunkSize, chunkDigests };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+function verifiedCreateOnlyReceiverCode() {
+  let source;
+  try { source = fs.readFileSync(path.join(__dirname, "staged-tar-receive.py"), "utf8"); }
+  catch { throw createOnlyUploadError("CREATE_ONLY_UNSUPPORTED", "当前 SimpleSFTP 未提供防覆盖接收器。", { notStarted: true }); }
+  if (!/^def receive_create_only[ \t]*\(/m.test(source))
+    throw createOnlyUploadError("CREATE_ONLY_UNSUPPORTED", "当前 SimpleSFTP 未提供防覆盖专用接收入口。", { notStarted: true });
+  return require("node:zlib").deflateSync(Buffer.from(source, "utf8")).toString("base64");
+}
+
+function createOnlyReceiverCommand(request, receiverCode = verifiedCreateOnlyReceiverCode()) {
+  const body = Buffer.from(JSON.stringify(request), "utf8");
+  if (body.length > 65536) throw createOnlyUploadError("CREATE_ONLY_INVALID", "防覆盖上传清单超出上限。", { notStarted: true });
+  const payload = require("node:zlib").deflateRawSync(body).toString("base64");
+  // The module's ordinary __main__ dispatch is deliberately never executed.
+  const loader = [
+    "import base64,json,sys,zlib",
+    "scope={'__name__':'simple_sftp_create_only'}",
+    "code=zlib.decompress(base64.b64decode(sys.argv[1]))",
+    "exec(compile(code,'simple_sftp_create_only','exec'),scope)",
+    "entry=scope.get('receive_create_only')",
+    "if not callable(entry): raise SystemExit('CREATE_ONLY_UNSUPPORTED')",
+    "request=json.loads(zlib.decompress(base64.b64decode(sys.argv[2]),-15))",
+    "entry(request['root'],request,sys.stdin.buffer)",
+  ].join("\n");
+  return "python3 -c " + shellQuote(loader) + " " + shellQuote(receiverCode) + " " + shellQuote(payload);
+}
+
+function createOnlyUploadReceipt(lines, request, sshCode) {
+  const committed = "SIMPLE_CREATE_ONLY_COMMITTED ", refused = "SIMPLE_CREATE_ONLY_REFUSED ";
+  const identity = { operationId: request.operationId, operationInstanceId: request.operationInstanceId,
+    generation: request.generation, ...request.createOnlyManifest.entries[0] };
+  const matches = (candidate, fields) => candidate && Object.keys(candidate).length === fields && Object.keys(identity).every(key => candidate[key] === identity[key]);
+  const receipts = lines.filter(line => line.startsWith(committed) || line.startsWith(refused));
+  if (receipts.length === 1) {
+    const accepted = receipts[0].startsWith(committed);
+    let value;
+    try { value = JSON.parse(receipts[0].slice(accepted ? committed.length : refused.length)); } catch { /* No proof. */ }
+    if (matches(value, 6) && accepted && sshCode === 0) return identity;
+    if (matches(value, 7) && !accepted && Number.isInteger(sshCode) && sshCode > 0 && sshCode !== 255 &&
+        ["CREATE_ONLY_TARGET_EXISTS", "CREATE_ONLY_UNSUPPORTED"].includes(value.code))
+      throw createOnlyUploadError(value.code, "远端已明确拒绝防覆盖上传，未公布目标文件。", { notPublished: true, createOnlyRefusal: { ...identity, code: value.code } });
+  }
+  throw createOnlyUploadError("CREATE_ONLY_OUTCOME_UNKNOWN", "防覆盖上传未取得可核实的终态，保留原操作并核查，不自动重发。", { settlementUnknown: true });
+}
+
+function createOnlyUploadGeneration(operationId, operationInstanceId) {
+  return transferScope64(JSON.stringify(["upload.files:create-only", operationId, operationInstanceId]));
+}
+
+function recordCreateOnlyUploadResult(request, proof, kind) {
+  const row = transferOperationLedger.get(request.operationId);
+  if (!row || row.operationInstanceId !== request.operationInstanceId || row.origin?.createOnly !== true ||
+      row.transferScope?.createOnly !== true || row.outcomeUnknown || row.status === "settled")
+    throw createOnlyUploadError("CREATE_ONLY_OUTCOME_UNKNOWN", "防覆盖上传的原结算身份已变化，不自动重发。", { settlementUnknown: true });
+  row.recovery = { kind, proof };
+}
+
+function publishedTransferMethodOptions() {
+  try { verifiedCreateOnlyReceiverCode(); }
+  catch { return API_METHOD_CAPABILITIES; }
+  return { ...API_METHOD_CAPABILITIES, "upload.files": { ...API_METHOD_CAPABILITIES["upload.files"], createOnly: 1 } };
 }
 
 function fpsyncTransferScope(method, params) {
@@ -5773,17 +5936,19 @@ function uploadFilesTransferScope(method, params, target) {
   if (method !== "upload.files") return undefined;
   const localBase = resolveLocalWorkspacePath(params.localBase || params.localPath, "上传指定文件");
   const sftp = target || resolveUploadSftp(localBase, params);
-  const paths = uploadFileTargets(params, localBase).map(item => item.relativePath);
-  return uploadFilesScopeForPaths(sftp, paths);
+  const targets = uploadFileTargets(params, localBase);
+  const protectedTarget = createOnlyUploadTarget(params, localBase, sftp, targets);
+  return uploadFilesScopeForPaths(sftp, targets.map(item => item.relativePath), protectedTarget);
 }
-function uploadFilesScopeForPaths(sftp, paths) {
+function uploadFilesScopeForPaths(sftp, paths, protectedTarget) {
   const root = path.posix.normalize(String(sftp?.remotePath || ""));
   if (!sftp?.host || !root.startsWith("/")) return undefined;
   const unique = [...new Set(paths)].sort();
   if (!unique.length) return undefined;
   const server = remoteResourceServer(sftp);
   return { stage: [server, root, "upload-files:" + crypto.createHash("sha256").update(JSON.stringify(unique)).digest("hex")],
-    resources: unique.map(file => ({ server, path: path.posix.join(root, file) })) };
+    resources: unique.map(file => ({ server, path: path.posix.join(root, file) })),
+    ...(protectedTarget ? { createOnly: true, source: protectedTarget.localPath, target: protectedTarget.relativePath } : {}) };
 }
 
 function workspaceUploadTransferScope(params, origin, operationId) {
@@ -6336,6 +6501,21 @@ async function reconcileTransferOperationCore(params) {
   const hasLocalWork = () => transferOperationResourceCount(operationId) > 0 || activeUploadOperations.has(operationId)
     || [...activeTransfers.values()].some(transfer => transfer.operationId === operationId)
     || (row.operationInstanceId === currentTransferApiInstanceId() && !row.requestDone);
+  if (row.origin?.createOnly === true || row.transferScope?.createOnly === true) {
+    // The generic upload probe can verify process exit, not create-only publication.
+    if (hasLocalWork() || row.status !== "settled" || !row.persisted || row.resourceLeaseKeys?.length)
+      return receipt("outcomeUnknown", "防覆盖上传尚无已保存的专用终态，保留原范围，不重发。");
+    const { kind, proof } = row.recovery || {};
+    if (!proof || proof.operationId !== row.operationId || proof.operationInstanceId !== row.operationInstanceId ||
+        proof.generation !== createOnlyUploadGeneration(row.operationId, row.operationInstanceId) ||
+        !row.transferScope?.createOnly || proof.path !== row.transferScope.target ||
+        !Number.isSafeInteger(proof.size) || proof.size < 0 || !/^[0-9a-f]{64}$/.test(proof.sha256))
+      return receipt("outcomeUnknown", "缺少可核对的防覆盖专用回执；不使用普通退出探针或重新上传。");
+    if (kind === "create-only-committed") return { ...receipt("settled"), createOnly: true, createOnlyReceipt: proof };
+    if (kind === "create-only-refused" && ["CREATE_ONLY_TARGET_EXISTS", "CREATE_ONLY_UNSUPPORTED"].includes(proof.code))
+      return { ...receipt("settled"), createOnly: true, createOnlyRefusal: proof };
+    return receipt("outcomeUnknown", "防覆盖上传结果未经核实，不重发。");
+  }
   const readKey = row.resourceLeaseKeys?.[0];
   const keyAvailable = key => ![...transferOperationLedger.values()].some(other => other !== row && other.resourceLeaseKeys?.includes(key));
   const uniqueReadKey = () => row.resourceLeaseKeys.length === 1 && row.resourceLeaseKeys[0] === readKey
@@ -6595,6 +6775,7 @@ function runUploadWithProgress(options, title, operation) {
     const parent = transferContext.getStore();
     const controller = createTransferController({ id: nextTransferId(title), operation: title, localPath: options.localPath || "", remotePath: options.sftp?.remotePath || "", host: options.sftp?.host || "", observeOnlyIdle: true });
     controller.operationId = options._operationId || parent?.operationId || controller.id;
+    controller.uploadFilesScope = parent?.uploadFilesScope;
     controller.taskObservationRequired = options._taskObservationRequired === true || parent?.taskObservationRequired === true;
     controller.codeTakeoverKeys = parent?.codeTakeoverKeys;
     controller.codeTakeoverOwners = parent?.codeTakeoverOwners;
@@ -6617,7 +6798,7 @@ async function confirmTransferPath({ localPath, sftp, operation, detail, options
   const remembered = extensionContext && extensionContext.globalState
     ? extensionContext.globalState.get(PATH_CONFIRMATIONS_STATE, [])
     : [];
-  if (!options.requireTargetPreview && Array.isArray(remembered) && remembered.includes(key)) return true;
+  if (options.createOnly !== true && !options.requireTargetPreview && Array.isArray(remembered) && remembered.includes(key)) return true;
   const preview = createTransferPreview({ localPath, sftp, operation, detail });
 
   if (options && options.apiMode) {
@@ -6650,8 +6831,9 @@ async function confirmTransferPath({ localPath, sftp, operation, detail, options
       preview.detail ? `文件范围：${preview.detail}` : "",
       "",
       "请确认本地宿主位置和远端预期位置均正确后再继续。",
-    ].filter(Boolean).join("\n"), { modal: true }, "仅本次继续", "此后该路径不再提醒", "取消"); } finally { waiting?.resume(); }
-  if (answer === "此后该路径不再提醒") {
+    ].filter(Boolean).join("\n"), { modal: true }, "仅本次继续",
+    ...(options.createOnly === true ? ["取消"] : ["此后该路径不再提醒", "取消"])); } finally { waiting?.resume(); }
+  if (answer === "此后该路径不再提醒" && options.createOnly !== true) {
     if (extensionContext && extensionContext.globalState) {
       const next = [...new Set([...(Array.isArray(remembered) ? remembered : []), key])].slice(-100);
       await extensionContext.globalState.update(PATH_CONFIRMATIONS_STATE, next);
@@ -7454,6 +7636,8 @@ function createLocalApiMethods() {
       return result;
     },
     "upload.files": async (params = {}) => {
+      const createOnly = uploadCreateOnlyRequested(params);
+      if (createOnly) verifiedCreateOnlyReceiverCode();
       if (!Array.isArray(params.files) && !params.manifest) {
         throw new Error("缺少上传文件列表 files 或 manifest。");
       }
@@ -7466,6 +7650,7 @@ function createLocalApiMethods() {
         sftp,
         localPath: localBase,
         pathRequired: true,
+        ...(createOnly ? { createOnly: true, detail: createOnlyUploadDetail(createOnlyUploadTarget(params, localBase, sftp), sftp) } : {}),
       });
       const result = await uploadFiles({ ...params, apiMode: true, expectedTransferTarget: sftp });
       publishLocalApiEvent("upload.files", {
@@ -7540,6 +7725,10 @@ function createLocalApiMethods() {
   for (const [name, method] of Object.entries(methods)) {
     if (!/^(sync[.]|upload[.]|download[.]|remote[.]|files[.]cleanup[.])/.test(name)) continue;
     methods[name] = async (params = {}) => {
+      const createOnly = uploadCreateOnlyRequested(params);
+      if (createOnly && name !== "upload.files")
+        throw createOnlyUploadError("CREATE_ONLY_INVALID", "createOnly 只能用于 upload.files。", { notStarted: true });
+      if (createOnly) verifiedCreateOnlyReceiverCode();
       const sshTargets = params.projectBinding !== undefined
         ? [resolveProjectBoundUpload(params.localPath, { ...params, server: params.server || params.source })]
         : [params.source, params.destination].filter(target => target?.projectBoundTarget === true)
@@ -7593,7 +7782,7 @@ function createLocalApiMethods() {
         const localBase = resolveLocalWorkspacePath(params.localBase || params.localPath, "上传指定文件");
         const target = resolveUploadSftp(localBase, params);
         expectedUploadTarget = target;
-        origin = { method: name, consumerRoot: localBase, resolvedUploadTarget: true, targets: [{
+        origin = { method: name, consumerRoot: localBase, resolvedUploadTarget: true, ...(createOnly ? { createOnly: true } : {}), targets: [{
           host: target.host, port: target.port, remotePath: target.remotePath, username: target.username || "",
           ...(params.server?.id ? { id: String(params.server.id) } : {}),
           ...(target.projectBoundTarget ? { projectBoundTarget: true, sshBinding: target.sshBinding } : {}),
@@ -7624,7 +7813,8 @@ function createLocalApiMethods() {
       const codeTakeover = name === "upload.workspace" ? validatedCodeTakeover(params, origin) : { ids: [], keys: [], owners: [] };
       const uploadScope = uploadFilesTransferScope(name, params, expectedUploadTarget);
       const workspaceScope = name === "upload.workspace" ? workspaceUploadTransferScope(params, origin, operationId) : undefined;
-      if (!metadataRead) await beginTransferOperation(operationId, params._operationInstanceId, remoteMutation, params._requestKey || transferRequestKey(name, params), recoveryContext, fpsyncTransferScope(name, params) || uploadScope || workspaceScope, origin, codeTakeover.ids);
+      const requestKey = (!createOnly && params._requestKey) || transferRequestKey(name, params);
+      if (!metadataRead) await beginTransferOperation(operationId, params._operationInstanceId, remoteMutation, requestKey, recoveryContext, fpsyncTransferScope(name, params) || uploadScope || workspaceScope, origin, codeTakeover.ids);
       // 只读身份只能由生产事实成立：本次路由不进入持久写事务（metadataRead）、不是远端变更方法，
       // 且对外能力表显式声明它只读。任一条件缺失就按普通（可能写入）传输计忙。
       const readObserver = metadataRead === true && remoteMutation === false
@@ -7638,7 +7828,7 @@ function createLocalApiMethods() {
       controller.metadataOwner = metadataOwner;
       controller.codeTakeoverKeys = codeTakeover.keys;
       controller.codeTakeoverOwners = codeTakeover.owners;
-      controller.resourceRequestKey = params._requestKey || transferRequestKey(name, params);
+      controller.resourceRequestKey = requestKey;
       controller.resourceRecoveryContext = recoveryContext;
       controller.resourceOrigin = origin;
       controller.uploadFilesScope = uploadScope;
@@ -7715,18 +7905,18 @@ function createLocalApiMethods() {
   return methods;
 }
 
-function requireApiConfirmation(params, { method, operation, sftp, localPath, pathRequired, detail }) {
-  const preview = buildApiConfirmationPreview({ method, operation, sftp, localPath, pathRequired, detail, mappedDownload: params && params.mappedDownload });
+function requireApiConfirmation(params, { method, operation, sftp, localPath, pathRequired, detail, createOnly }) {
+  const preview = buildApiConfirmationPreview({ method, operation, sftp, localPath, pathRequired, detail, createOnly, mappedDownload: params && params.mappedDownload });
   const requires = [];
   if (params.confirm !== true) requires.push("confirm");
-  if (pathRequired && params.pathConfirmed !== true && !isRememberedTransferPath(localPath, sftp)) {
+  if (pathRequired && params.pathConfirmed !== true && (createOnly === true || !isRememberedTransferPath(localPath, sftp))) {
     requires.push("pathConfirmed");
   }
   if (requires.length) throw confirmationRequired({ ...preview, requires });
   return true;
 }
 
-function buildApiConfirmationPreview({ method, operation, sftp, localPath, pathRequired, detail, mappedDownload }) {
+function buildApiConfirmationPreview({ method, operation, sftp, localPath, pathRequired, detail, mappedDownload, createOnly }) {
   return {
     method,
     operation,
@@ -7735,6 +7925,7 @@ function buildApiConfirmationPreview({ method, operation, sftp, localPath, pathR
       ...(pathRequired ? ["pathConfirmed"] : []),
     ],
     ...(mappedDownload ? { mappedDownload } : {}),
+    ...(createOnly === true ? { createOnly: true } : {}),
     target: createTransferPreview({
       localPath,
       sftp,
@@ -8739,12 +8930,13 @@ async function cleanupFileTransport(request) {
   return result;
 }
 
-async function runSsh(sftp, command, timeout, { foregroundRead = false } = {}) {
+async function runSsh(sftp, command, timeout, { foregroundRead = false, nonInteractive = false } = {}) {
   if (sftp.sshBinding) await assertBoundSshIdentity(sftp.sshBinding);
   currentApiRequestContext()?.signal?.throwIfAborted();
   currentApiRequestContext()?.assertCurrent?.();
+  const args = getSshArgs(sftp, command);
   return new Promise((resolve, reject) => {
-    const child = execFile("ssh", getSshArgs(sftp, command), { timeout: 0, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("ssh", foregroundRead && nonInteractive ? ["-n", "-o", "BatchMode=yes", ...args] : args, { timeout: 0, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         const failure = new Error(stderr || error.message);
         failure.stderr = stderr;
@@ -9017,6 +9209,18 @@ function hashUploadPlanChunks(files, chunkSize = 500) {
   return { algorithm: "sha256", chunkSize, chunks, combinedChecksum: hash.digest("hex") };
 }
 
+function uploadPlanVerification(chunkedChecksum, manifestContent) {
+  return {
+    method: "chunked-sha256",
+    ...chunkedChecksum,
+    manifestSha256: crypto.createHash("sha256").update(manifestContent, "utf8").digest("hex"),
+    scope: "upload-plan-metadata",
+    combinedChecksumScope: "paths-and-sizes",
+    manifestSha256Scope: "paths-only",
+    verifiesFileBytes: false,
+  };
+}
+
 function getUploadBaselineMs(localPath, sftp) {
   const state = readUploadState(localPath);
   const targetKey = sftp && transferPathConfirmationKey(localPath, sftp);
@@ -9225,7 +9429,7 @@ function runLocalTarUpload(options) {
     plan.files.map(file => file.relativePath), remoteResourceServer(options.sftp)), ...sources],
     () => withTransferCapacity({ server: options.sftp }, () => runLocalTarUploadCore({ ...options, uploadPlan: plan })));
 }
-async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, timeoutMs, token, transferId, progress, assertCanStart }) {
+async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, timeoutMs, token, transferId, progress, assertCanStart, createOnlyUpload }) {
   const plan = uploadPlan || createWorkspaceUploadPlan(localPath, sftp);
   const manifestContent = `${plan.files.map((file) => tarEntryPath(file.relativePath)).join("\n")}\n`;
   const chunkedChecksum = hashUploadPlanChunks(plan.files);
@@ -9237,9 +9441,28 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
   if (destination === "/") throw new Error("上传目标不能是服务器根目录。");
   const guardTarget = plan.files.length ? sftp : { ...sftp, remotePath: path.posix.dirname(destination) };
   const guardPaths = plan.files.length ? plan.files.map(file => file.relativePath) : [path.posix.basename(destination)];
-  const guarded = currentRemoteTransferGuard(guardTarget, guardPaths, createRemoteExtractCommand(sftp.remotePath));
+  let createOnlyRequest, extractCommand;
+  if (createOnlyUpload) {
+    const row = transferOperationLedger.get(String(parent?.operationId || ""));
+    const file = plan.files[0], scoped = parent?.uploadFilesScope;
+    if (plan.files.length !== 1 || !file?.sealedSource || !scoped?.createOnly || scoped.source !== file.fullPath ||
+        scoped.target !== file.relativePath || createOnlyUpload.target.localPath !== file.fullPath ||
+        createOnlyUpload.target.relativePath !== file.relativePath || !row?.operationId || !row.operationInstanceId ||
+        verifiedCreateOnlyReceiverCode() !== createOnlyUpload.receiverCode)
+      throw createOnlyUploadError("CREATE_ONLY_UNSUPPORTED", "防覆盖上传的文件、操作身份或接收器已变化，未开始远端写入。", { notStarted: true });
+    const operationId = row.operationId, operationInstanceId = row.operationInstanceId;
+    createOnlyRequest = {
+      mode: "receiveCreateOnly", createOnly: true, createOnlyProtocol: "staged-link-v1",
+      root: sftp.remotePath, operationId, operationInstanceId,
+      logicalKey: transferScope64(JSON.stringify(["upload.files:create-only", sftp.remotePath, file.relativePath])),
+      generation: createOnlyUploadGeneration(operationId, operationInstanceId),
+      createOnlyManifest: { entries: [{ path: file.relativePath, size: file.size, sha256: file.sealedSource.sha256 }] },
+    };
+    extractCommand = createOnlyReceiverCommand(createOnlyRequest, createOnlyUpload.receiverCode);
+  } else extractCommand = createRemoteExtractCommand(sftp.remotePath);
+  const guarded = currentRemoteTransferGuard(guardTarget, guardPaths, extractCommand);
   const remoteCommand = guarded.command;
-  const observer = startRemoteFileProgress({ source: sftp, files: plan.files, launch: spawn, sshArgs: getSshArgs, quote: shellQuote,
+  const observer = createOnlyRequest ? { stop() {} } : startRemoteFileProgress({ source: sftp, files: plan.files, launch: spawn, sshArgs: getSshArgs, quote: shellQuote,
     onProgress: value => {
       parent?.updateProgress({ phase: "transferring", scope: "remote-files", processedBytes: value.writtenBytes, processedFiles: value.writtenFiles, ...value });
       progress?.report?.({ message: `远端已写入 ${value.writtenBytes}/${value.totalBytes} 字节，${value.writtenFiles}/${value.totalFiles} 个文件；内容待核验` });
@@ -9283,6 +9506,8 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
     let sshCode;
     let sshStderr = "";
     let refused, pipeError, admitted = false, inputFinished = false;
+    const createOnlyLines = [];
+    let truncatedCreateOnlyLine = false;
     let cancelListener;
     let tokenDisposable;
     let timer;
@@ -9301,6 +9526,13 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
       stopController(false);
       // EOF lets the remote tar process report its exit before retry is permitted.
       try { sshProc.stdin.end(); } catch { try { sshProc.kill(); } catch {} }
+      if (createOnlyRequest) {
+        const failure = createOnlyUploadError("CREATE_ONLY_OUTCOME_UNKNOWN", "防覆盖上传中断，需核对原操作，不自动重发。", { settlementUnknown: true });
+        failure.cause = error;
+        markTransferOperationUnknown(createOnlyRequest.operationId, failure.message);
+        reject(failure);
+        return;
+      }
       try {
         reject(classifySftpFailure(error, sftp, {
           command: remoteCommand,
@@ -9315,6 +9547,27 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
       if (settled || sshCode === undefined || sshCode === 0 && !inputFinished) return;
       settled = true;
       stopController();
+      let createOnlyReceipt;
+      if (createOnlyRequest) {
+        try {
+          if (pipeError && sshCode === 0 || truncatedCreateOnlyLine || unpackBuffer.trim().startsWith("SIMPLE_CREATE_ONLY_"))
+            throw createOnlyUploadError("CREATE_ONLY_OUTCOME_UNKNOWN", "防覆盖上传的信道终态不完整，未自动重发。", { settlementUnknown: true });
+          createOnlyReceipt = createOnlyUploadReceipt(createOnlyLines, createOnlyRequest, sshCode);
+          recordCreateOnlyUploadResult(createOnlyRequest, createOnlyReceipt, "create-only-committed");
+        } catch (error) {
+          if (error.apiData?.createOnlyRefusal) {
+            try { recordCreateOnlyUploadResult(createOnlyRequest, error.apiData.createOnlyRefusal, "create-only-refused"); }
+            catch (persistenceError) { error = persistenceError; }
+          }
+          if (sshCode === 65 && refused && !admitted && !createOnlyLines.length && !truncatedCreateOnlyLine &&
+              !unpackBuffer.trim().startsWith("SIMPLE_CREATE_ONLY_"))
+            error = createOnlyUploadError(refused, "远端任务检查在文件写入前拒绝防覆盖上传。", { notStarted: true });
+          if (error.apiData?.settlementUnknown) markTransferOperationUnknown(createOnlyRequest.operationId, error.message);
+          error.apiData = { ...error.apiData, sshExitCode: sshCode, sshStderr: sshStderr.slice(-4000) };
+          reject(error);
+          return;
+        }
+      }
       if (sshCode !== 0) {
         const failure = new Error(formatProcessFailure({
           operation,
@@ -9344,11 +9597,9 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
         durationMs: Date.now() - startedAt,
         ...(transferOperationLedger.get(String(parent?.operationId || ""))?.taskObservation
           ? { taskObservation: transferOperationLedger.get(String(parent.operationId)).taskObservation } : {}),
-        verification: {
-          method: "chunked-sha256",
-          ...chunkedChecksum,
-          manifestSha256: crypto.createHash("sha256").update(manifestContent, "utf8").digest("hex"),
-        },
+        verification: createOnlyReceipt ? { method: "create-only-sha256", verifiesFileBytes: true, ...createOnlyReceipt }
+          : uploadPlanVerification(chunkedChecksum, manifestContent),
+        ...(createOnlyReceipt ? { createOnlyReceipt } : {}),
       });
     };
 
@@ -9368,8 +9619,13 @@ async function runLocalTarUploadCore({ localPath, sftp, uploadPlan, operation, t
     sshProc.stderr.on("data", (chunk) => {
       unpackBuffer += chunk.toString("utf8");
       const lines = unpackBuffer.split("\n"); unpackBuffer = lines.pop() || "";
+      if (createOnlyRequest && unpackBuffer.length > 8192) { truncatedCreateOnlyLine = true; unpackBuffer = ""; }
       for (const name of lines) {
         const line = name.trim();
+        if (createOnlyRequest && line.startsWith("SIMPLE_CREATE_ONLY_")) {
+          if (line.length > 8192) truncatedCreateOnlyLine = true;
+          else if (createOnlyLines.length < 2) createOnlyLines.push(line);
+        }
         if (recordTaskObservation(line, parent?.operationId)) admitted = true;
         const prefix = "SIMPLE_TASK_ADMISSION_REFUSED ";
         if (line.startsWith(prefix)) {
@@ -10712,10 +10968,16 @@ function classifyTransportFailure(error, context = {}) {
     classified.diagnosis = "传输超时；先核对 SSH IP、端口和网络，再检查目标负载或增大超时。";
     return classified;
   }
-  if (/permission denied \(publickey|authentication failed|host key verification failed|invalid format\)/.test(combined)) {
+  if (/host key verification failed|remote host identification has changed/.test(combined)) {
+    classified.category = "ssh_host_key_failed";
+    classified.retryable = false;
+    classified.diagnosis = "SSH 主机身份校验失败；核对目标地址与已信任的主机密钥。";
+    return classified;
+  }
+  if (/permission denied \((?:publickey|password|keyboard-interactive)|authentication failed|invalid format\)/.test(combined)) {
     classified.category = "ssh_auth_failed";
     classified.retryable = false;
-    classified.diagnosis = "SSH 认证、密钥或 host key 验证失败；先用同一 alias 手动连接验证。";
+    classified.diagnosis = "SSH 认证或密钥失败；先用同一 alias 核对认证方式。";
     return classified;
   }
   if (/local forward|forwarding failed|channel .* not opened/.test(combined)) {

@@ -5,6 +5,31 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const source = fs.readFileSync(path.join(__dirname, '../extension.js'), 'utf8');
 const slice = (a, b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)));
 
+test('only an exact recorded create-only refusal releases the stopped writer lease', async () => {
+  for (const [sameProof, active, expectedRelease] of [[true, 0, true], [false, 0, false], [true, 1, false]]) {
+    const context = new AsyncLocalStorage();
+    const proof = { operationId: 'op', operationInstanceId: 'instance', code: 'CREATE_ONLY_TARGET_EXISTS' };
+    const row = { operationInstanceId: 'instance', origin: { createOnly: true }, transferScope: { createOnly: true },
+      recovery: { kind: 'create-only-refused', proof }, resourceLeaseKeys: [] };
+    let releases = 0;
+    const box = { crypto, path, transferContext: context, currentApiRequestContext: () => undefined,
+      transferOperationLedger: new Map([['op', row]]), transferOperationResourceCount: () => active,
+      persistTransferOperationLedger: async () => {}, settleTransferOperation: async () => {},
+      markTransferOperationUnknown: () => { row.outcomeUnknown = true; },
+      hostOperationLease: { run: (_input, work) => work(),
+        runPendingTransfer: (_key, _input, work, admit) => { admit(); return work(); },
+        resolvePendingTransfer: async () => { releases++; } } };
+    vm.runInNewContext(slice('async function withFileResourceLeases(', '\nfunction remoteResourceServer('), box);
+    const error = Object.assign(Error('refused'), { apiData: { notPublished: true, createOnlyRefusal: sameProof ? proof : { ...proof } } });
+    await assert.rejects(context.run({ operationId: 'op' }, () => box.withFileResourceLeases(
+      [{ hostProjectPath: '/project', resources: [{ server: 'worker:22', target: '/project/file', access: 'write' }] }],
+      async () => { throw error; })), /refused/);
+    assert.equal(releases, expectedRelease ? 1 : 0);
+    assert.equal(Boolean(row.outcomeUnknown), !expectedRelease);
+    assert.equal(row.resourceLeaseKeys.length, expectedRelease ? 0 : 1);
+  }
+});
+
 test('a failed foreground read releases its lease only with an authoritative SSH exit', async () => {
   for (const [code, signal, readOnly, expectedReleased] of [[1, null, true, true], [254, null, true, true],
     [255, null, true, false], [null, 'SIGTERM', true, false], [1, null, false, false]]) {
@@ -78,6 +103,137 @@ test('unscoped and managed inventories require the exact foreground SSH exit bef
     }
     await assert.rejects(box.runSsh(target, 'other command', 120000), error => !error.remoteReadExited);
   }
+});
+
+test('managed manifest exit before stdio close leaves the original read pending and late close settles only its lease', async () => {
+  const context = new AsyncLocalStorage(), original = { resourceLeaseKeys: [] }, newer = { resourceLeaseKeys: [] };
+  const ledger = new Map([['original', original], ['newer', newer]]);
+  const children = new Map(), releases = [], finished = [];
+  const box = { path, crypto, transferContext: context, transferOperationLedger: ledger,
+    currentApiRequestContext: () => undefined, directSyncTarget: value => value,
+    remoteResourceServer: () => 'worker:22', shellQuote: String,
+    fileResourceInput: (actionType, _root, _paths, server, access) => ({ actionType, resources: [{ server, access }] }),
+    transferOperationResourceCount: id => Number(children.has(id)),
+    persistTransferOperationLedger: async () => {}, settleTransferOperation: async () => {},
+    hostOperationLease: { run: (_input, work) => work(),
+      runPendingTransfer: (_key, _input, work, admit) => { admit(); return work(); },
+      resolvePendingTransfer: async key => { releases.push(key); } },
+    getSshArgs: () => [], classifySftpFailure: error => error,
+    watchTransferProcess: () => ({ receive() {} }),
+    execFile: (_file, _args, _options, callback) => {
+      const id = context.getStore().operationId, child = new EventEmitter();
+      assert.ok(!children.has(id), 'must not launch a replay of an existing request');
+      children.set(id, child);
+      child.once('close', () => {
+        children.delete(id);
+        callback(Object.assign(Error('manifest read failed'), { code: 74 }), '', 'manifest read failed');
+      });
+      return child;
+    } };
+  vm.runInNewContext(slice('async function projectInventory(', 'async function projectFileStats(') +
+    slice('async function readRemoteCodeManifest(', 'async function inspectRemoteManagedFiles(') +
+    slice('async function withFileResourceLeases(', '\nfunction remoteResourceServer(') +
+    slice('async function runSsh(', '\nasync function handleSavedDocument('), box);
+  const read = (id, row) => context.run({ operationId: id, metadataOwner: { instanceId: 'current', receipt: row } },
+    () => box.projectInventory({ source: { host: 'worker', remotePath: '/project' }, managedCodeManifest: true }));
+  const observe = id => read(id, ledger.get(id)).then(
+    () => assert.fail('manifest error cannot settle as success'),
+    error => { assert.equal(error.message, 'manifest read failed'); finished.push(id); },
+  );
+  const oldResult = observe('original');
+  await new Promise(setImmediate);
+  const child = children.get('original');
+  const [oldKey] = original.resourceLeaseKeys;
+  assert.ok(oldKey.startsWith('transfer:original:'));
+  child.exitCode = 74;
+  child.emit('exit', 74, null);
+  await new Promise(setImmediate);
+  assert.deepEqual(finished, []);
+  assert.deepEqual(releases, []);
+  assert.deepEqual(Array.from(original.resourceLeaseKeys), [oldKey]);
+  await assert.rejects(read('original', { resourceLeaseKeys: [] }), /身份已变化/);
+  assert.equal(children.get('original'), child);
+  const newResult = observe('newer');
+  await new Promise(setImmediate);
+  const [newKey] = newer.resourceLeaseKeys;
+  assert.ok(newKey.startsWith('transfer:newer:'));
+  child.emit('close', 74, null);
+  await oldResult;
+  assert.deepEqual(finished, ['original']);
+  assert.deepEqual(releases, [oldKey]);
+  assert.deepEqual(Array.from(newer.resourceLeaseKeys), [newKey]);
+  const newChild = children.get('newer');
+  newChild.exitCode = 74;
+  newChild.emit('close', 74, null);
+  await newResult;
+  assert.deepEqual(releases, [oldKey, newKey]);
+});
+
+test('only managed inventory uses non-interactive no-stdin SSH and fails closed on unsafe manifests', async () => {
+  const target = { host: 'worker', remotePath: '/project' };
+  const modern = "/project/simple_cluster/code_sync_manifest.json";
+  const legacy = "/project/zlk_cluster/code_sync_manifest.json";
+  const calls = [];
+  let entries = {}, transportFailure = false;
+  const box = {
+    directSyncTarget: value => value, shellQuote: value => "'" + value + "'",
+    isSafeRemoteManagedPath: value => value === 'input',
+    withFileResourceLeases: (_inputs, work) => work(), fileResourceInput: () => {},
+    remoteResourceServer: () => 'worker:22', currentApiRequestContext: () => undefined,
+    getSshArgs: (sftp, command) => ['--', sftp.host, command],
+    classifySftpFailure: error => error, watchTransferProcess: () => ({ receive() {} }),
+    execFile: (program, args, options, callback) => {
+      const command = args.at(-1);
+      calls.push({ program, args, options });
+      const ssh = new EventEmitter();
+      const manifest = [modern, legacy].find(file => command.includes("'" + file + "'"));
+      let stdout = 'other response', stderr = '', code = 0;
+      if (manifest) {
+        const quoted = "'" + manifest + "'";
+        assert.ok(command.indexOf('[ -L ' + quoted + ' ]; then exit 74') >= 0);
+        assert.ok(command.includes('elif [ -e ' + quoted + ' ]; then [ -f ' + quoted + ' ] || exit 74;'));
+        assert.ok(command.indexOf('[ -f ' + quoted + ' ]') < command.indexOf('cat -- ' + quoted));
+        const entry = entries[manifest];
+        if (transportFailure) { code = 255; stderr = 'connection lost'; }
+        else if (entry === undefined) stdout = 'ABSENT\n';
+        else if (entry === 'regular') stdout = 'PRESENT\n{"files":{"input":{}}}';
+        else { code = 74; stderr = entry; }
+      }
+      setImmediate(() => {
+        ssh.exitCode = code;
+        callback(code ? Object.assign(Error(stderr), { code }) : null, stdout, stderr);
+      });
+      return ssh;
+    }
+  };
+  vm.runInNewContext(slice('async function projectInventory(', 'async function projectFileStats(') +
+    slice('async function readRemoteCodeManifest(', 'async function inspectRemoteManagedFiles(') +
+    slice('async function runSsh(', '\nasync function handleSavedDocument('), box);
+  const read = () => box.projectInventory({ source: target, managedCodeManifest: true });
+  entries = { [modern]: 'regular' };
+  assert.deepEqual(Object.keys((await read()).managedCodeManifest), ['input']);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Array.from(calls[0].args.slice(0, 5)), ['-n', '-o', 'BatchMode=yes', '--', 'worker']);
+  assert.equal(calls[0].program, 'ssh');
+  assert.equal(calls[0].options.timeout, 0);
+  entries = { [legacy]: 'regular' };
+  assert.deepEqual(Object.keys((await read()).managedCodeManifest), ['input']);
+  entries = {};
+  assert.equal((await read()).managedCodeManifest, null);
+  for (const kind of ['FIFO', 'device', 'directory', 'symlink']) {
+    entries = { [modern]: kind, [legacy]: 'regular' };
+    const count = calls.length;
+    await assert.rejects(read(), error => error.message === kind && error.remoteReadExited === true);
+    assert.equal(calls.length, count + 1, 'unsafe modern manifest must not fall back');
+  }
+  transportFailure = true;
+  await assert.rejects(read(), error => /connection lost/.test(error.message) && !error.remoteReadExited);
+  transportFailure = false;
+  entries = { [modern]: 'regular' };
+  await box.readRemoteCodeManifest(target);
+  assert.deepEqual(Array.from(calls.at(-1).args.slice(0, 2)), ['--', 'worker']);
+  await box.runSsh(target, 'other command', 120000, { foregroundRead: true });
+  assert.deepEqual(Array.from(calls.at(-1).args), ['--', 'worker', 'other command']);
 });
 
 function metadataApi() {

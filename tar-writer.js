@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
 const { Buffer } = require("node:buffer");
 
 const BLOCK_SIZE = 512;
@@ -28,7 +29,7 @@ async function writeTarEntriesToStream({ localPath, files, stream, onFileBytes }
       await write(stream, file.content);
       if (onFileBytes) onFileBytes(file.content.length);
       await write(stream, padBlock(file.content.length));
-    } else await writeLocalFileEntry(stream, localPath, relativePath, file.fullPath || path.join(localPath, relativePath), onFileBytes);
+    } else await writeLocalFileEntry(stream, localPath, relativePath, file.fullPath || path.join(localPath, relativePath), onFileBytes, file.sealedSource);
   }
   await write(stream, Buffer.alloc(BLOCK_SIZE * 2));
 }
@@ -42,7 +43,7 @@ async function writeLocalDirectoryEntry(stream, localPath, relativePath) {
   await write(stream, header);
 }
 
-async function writeLocalFileEntry(stream, localPath, relativePath, fullPath, onFileBytes) {
+async function writeLocalFileEntry(stream, localPath, relativePath, fullPath, onFileBytes, sealedSource) {
   const stat = await fs.promises.lstat(fullPath);
   if (stat.isSymbolicLink()) throw new Error(`上传清单包含符号链接：${relativePath}`);
   if (!stat.isFile()) throw new Error(`上传清单包含非普通文件：${relativePath}`);
@@ -53,24 +54,47 @@ async function writeLocalFileEntry(stream, localPath, relativePath, fullPath, on
     size: stat.size,
     mtime: stat.mtimeMs / 1000,
   });
+  const identity = info => [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  if (sealedSource && (identity(stat) !== identity(sealedSource.stat) ||
+      path.relative(fullPath, await fs.promises.realpath(fullPath))))
+    throw new Error("防覆盖上传源在确认后发生变化。");
   await write(stream, header);
 
-  const handle = await fs.promises.open(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-  const identity = info => [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  const handle = sealedSource?.handle || await fs.promises.open(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   let input;
   let bytes = 0;
   try {
     if (identity(await handle.stat()) !== identity(stat)) throw new Error("上传源身份发生变化");
-    input = handle.createReadStream({ highWaterMark: 128 * 1024, autoClose: false, end: Math.max(0, stat.size - 1) });
-    if (stat.size > 0) for await (const chunk of input) {
-      bytes += chunk.length;
-      await write(stream, chunk);
-      if (onFileBytes) onFileBytes(chunk.length);
+    if (sealedSource) {
+      const { chunkSize, chunkDigests } = sealedSource;
+      if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 1024 * 1024 ||
+          !Array.isArray(chunkDigests) || chunkDigests.length !== Math.ceil(stat.size / chunkSize))
+        throw new Error("防覆盖上传缺少固定源分块校验。");
+      for (let index = 0; bytes < stat.size; index++) {
+        const chunk = Buffer.allocUnsafe(Math.min(chunkSize, stat.size - bytes));
+        for (let offset = 0; offset < chunk.length;) {
+          const read = (await handle.read(chunk, offset, chunk.length - offset, bytes + offset)).bytesRead;
+          if (!read) throw new Error("防覆盖上传源读取不足。");
+          offset += read;
+        }
+        if (createHash("sha256").update(chunk).digest("hex") !== chunkDigests[index])
+          throw new Error("防覆盖上传源内容变化；未发送不匹配分块。");
+        bytes += chunk.length;
+        await write(stream, chunk);
+        if (onFileBytes) onFileBytes(chunk.length);
+      }
+    } else {
+      input = handle.createReadStream({ highWaterMark: 128 * 1024, autoClose: false, end: Math.max(0, stat.size - 1) });
+      if (stat.size > 0) for await (const chunk of input) {
+        bytes += chunk.length;
+        await write(stream, chunk);
+        if (onFileBytes) onFileBytes(chunk.length);
+      }
     }
     if (bytes !== stat.size || identity(await handle.stat()) !== identity(stat) || identity(await fs.promises.lstat(fullPath)) !== identity(stat)) throw new Error("上传源在读取期间发生变化");
   } finally {
     input?.destroy();
-    await handle.close();
+    if (!sealedSource) await handle.close();
   }
   const padding = (BLOCK_SIZE - (stat.size % BLOCK_SIZE)) % BLOCK_SIZE;
   if (padding) await write(stream, Buffer.alloc(padding));

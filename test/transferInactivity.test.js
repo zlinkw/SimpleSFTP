@@ -8,7 +8,7 @@ function fixture(options={}) {
   const start=source.indexOf('function createTransferController('), end=source.indexOf('function transferTimeoutMs(',start);
   const events=[];
   const context={ProgressInactivity:options.ProgressInactivity||ProgressInactivity,Date,Set,Object,Number,Math,queueMicrotask,maybeSettleTransferOperation:async()=>{},
-    transferContext:{getStore:()=>undefined},activeTransfers:new Map(),localApiServer:{publish:e=>events.push(e)}};
+    transferContext:{getStore:()=>undefined},activeTransfers:new Map(),transferOperationLedger:new Map(),localApiServer:{publish:e=>events.push(e)}};
   vm.createContext(context);
   vm.runInContext(source.slice(start,end)+'; this.create=createTransferController; this.list=listActiveTransfers;',context);
   return {...context,events};
@@ -53,6 +53,47 @@ test('file SSH watcher preserves a silent child while control requests retain bo
   monitor.dispose();child.emit('close',0);
  }
 });
+test('G03 fake foreground cancellation kills once and never settles before stdio close', () => {
+ const {EventEmitter}=require('node:events');
+ const source=fs.readFileSync(require.resolve('../extension.js'),'utf8');
+ const part=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
+ const f=fixture(), c=f.create({id:'controller',operation:'sync.projectInventory'});
+ c.operationId='synthetic-original';
+ const tracked=new Map(), settled=[], outcomes=[], errors=[];
+ const box={ProgressInactivity,Date,Set,Map,String,Boolean,Number,JSON,Error,
+  transferContext:{getStore:()=>c},currentApiRequestContext:()=>undefined,
+  activeTransferResources:tracked,transferOperationLedger:new Map(),
+  markTransferOperationUnknown:(...args)=>outcomes.push(args),
+  maybeSettleTransferOperation:id=>settled.push(id)};
+ vm.runInNewContext(part('function trackTransferResource(','async function maybeSettleTransferOperation(')+
+  part('function watchTransferProcess(','\nconst remoteRuntimePrograms')+'; this.watch=watchTransferProcess;',box);
+ const child=new EventEmitter(), replacement=new EventEmitter();
+ child.pid=42; child.stderr=new EventEmitter();
+ const kills=[];
+ child.kill=()=>kills.push('original');
+ replacement.kill=()=>kills.push('replacement');
+ tracked.set('synthetic-replacement',new Set([replacement]));
+ try {
+  box.watch(child,err=>errors.push(err.message),true,[],false,{stdoutBytesArePayload:false});
+  assert.ok(tracked.get('synthetic-original').has(child));
+  assert.equal(c.cancel('synthetic user cancel'),true);
+  assert.equal(c.cancel('duplicate'),false);
+  assert.deepEqual(kills,['original']);
+  assert.deepEqual(errors,['synthetic user cancel']);
+  child.emit('exit',null,'SIGTERM');
+  assert.ok(tracked.get('synthetic-original').has(child));
+  assert.deepEqual(settled,[]);
+  child.emit('close',null,'SIGTERM');
+  child.emit('close',null,'SIGTERM');
+  assert.deepEqual(settled,['synthetic-original']);
+  assert.equal(tracked.has('synthetic-original'),false);
+  assert.ok(tracked.get('synthetic-replacement').has(replacement));
+  assert.deepEqual(outcomes,[]);
+  assert.deepEqual(kills,['original']);
+  assert.deepEqual(errors,['synthetic user cancel']);
+ } finally {c.dispose();}
+});
+
 test('transfer list and events expose true counters and phases; cancellation reaches listeners',()=>{
   const f=fixture();const c=f.create({id:'t',operation:'upload'});let cancels=0;
   c.onCancel(()=>cancels++);

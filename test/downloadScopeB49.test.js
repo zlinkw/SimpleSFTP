@@ -70,6 +70,25 @@ test('directory and file listing errors keep choices in this window until explic
   assert.equal(state.writes, 1);
 });
 
+test('a failed browse retains the draft for preview and cancellation leaves the saved scope unchanged', async () => {
+  const {box,state}=fixture(), target={host:'worker',remotePath:'/project'};
+  box.writeTargetDownloadScope('C:\\project',{},target,{paths:['keep.txt'],extensions:['.txt'],maxFileSizeMB:8});
+  state.writes=0;
+  box.pickRemoteDirectory=async()=>'/project/newdir';
+  box.listRemoteFiles=async()=>{throw Error('fixture listing error');};
+  state.picks.push({id:'folder'}, {id:'file'}, {id:'preview'}, (items,options)=>{
+    assert.equal(options.title,'已选远端下载路径');
+    assert.deepEqual(Array.from(items,item=>item.label),['keep.txt','newdir']);
+    assert.equal(state.writes,0);
+    return undefined;
+  }, {id:'cancel'});
+  const result=await box.configureDownloadScopeCore({});
+  assert.equal(result.cancelled,true);
+  assert.equal(state.writes,0);
+  assert.deepEqual(Array.from(box.readTargetDownloadScope('C:\\project',{},target,false,true).paths),['keep.txt']);
+  assert.equal(state.warnings.filter(([message])=>message.includes('远端浏览失败')).length,1);
+});
+
 test('invalid folders and Windows file names return to the current scope without saving or listing outside it', async () => {
   const { box, state } = fixture();
   const directories = ['/project/chosen', '/outside', '/outside', '/project/list'];

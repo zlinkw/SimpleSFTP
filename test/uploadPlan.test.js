@@ -106,6 +106,34 @@ test("upload file list is checksummed in bounded chunks", () => {
   assert.match(verification.combinedChecksum, /^[a-f0-9]{64}$/);
 });
 
+test("upload receipt labels same-path equal-length content changes as metadata only", () => {
+  const newline = String.fromCharCode(10);
+  const sandbox = { crypto, toTarPath: (value) => value };
+  vm.createContext(sandbox);
+  vm.runInContext([
+    extractFunction("hashUploadPlanChunks"),
+    extractFunction("uploadPlanVerification"),
+    "this.makeReceipt = (files, manifest) => uploadPlanVerification(hashUploadPlanChunks(files), manifest);",
+  ].join(newline), sandbox);
+
+  const first = Buffer.from("seed: 42" + newline);
+  const second = Buffer.from("seed: 43" + newline);
+  const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+  assert.equal(first.length, second.length);
+  assert.notEqual(sha256(first), sha256(second));
+  const manifest = "plans/synthetic.yaml" + newline;
+  const makeReceipt = (content) => sandbox.makeReceipt(
+    [{ relativePath: "plans/synthetic.yaml", size: content.length }], manifest);
+  const receipt = makeReceipt(first);
+  assert.deepEqual(receipt, makeReceipt(second));
+  assert.equal(receipt.method, "chunked-sha256");
+  assert.equal(receipt.manifestSha256, sha256(Buffer.from(manifest)));
+  assert.equal(receipt.scope, "upload-plan-metadata");
+  assert.equal(receipt.combinedChecksumScope, "paths-and-sizes");
+  assert.equal(receipt.manifestSha256Scope, "paths-only");
+  assert.equal(receipt.verifiesFileBytes, false);
+});
+
 test("managed upload transfers only files failing remote content verification", () => {
   const localPath = fs.mkdtempSync(path.join(os.tmpdir(), "simple-sftp-delta-"));
   try {
